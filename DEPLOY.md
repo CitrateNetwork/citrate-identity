@@ -89,14 +89,27 @@ again.
 | `ISSUER_URL` | **yes** | `https://auth.citrate.ai` — public HTTPS, no localhost |
 | `ISSUER_HOST` | **yes** | `auth.citrate.ai` — the host Caddy gets a cert for |
 | `COOKIE_KEYS` | **yes** | comma-separated, each **≥32 chars**; `openssl rand -hex 32`. Rotate by **prepending** a new key |
+| `SESSION_IDLE_TTL_SECONDS` | optional | browser session ends after this long without a sign-in request. Default `1209600` (14 days, unchanged); proposed `43200` (12h) |
+| `SESSION_ABSOLUTE_TTL_SECONDS` | optional | browser session ends this long after the last sign-in. Default unset (no limit, unchanged); proposed `604800` (7d). Must be ≥ the idle value; both are capped at `2592000` (30 days); otherwise the authority refuses to boot |
+| `ACCOUNT_SESSION_CONTROLS` | optional | `1` = "Sign out" / "Sign out of all sessions" on `/account`, the per-account Session/Grant index in Redis, and `POST /logout {"everywhere":true}` ending them. Unset = none of it, as before |
+| `RP_LOGOUT_SEAMLESS` | optional | `1` = `/session/end` with a valid `id_token_hint` for the browser's own account signs out without a confirm click, and confirming always ends the whole browser session. Unset = panva's default confirm page |
+| `ORCHARD_SIGNED_OUT_URI` | optional | `1` = register `https://<orchard origin>/join?signed_out=1` as a post-logout URI for the `citrate-orchard-*` clients (needed before the landing site's `ORCHARD_OIDC_END_SESSION=1`). Unset = only `<origin>/` |
+| `OIDC_PROMPT_SELECT_ACCOUNT` | optional | `1` = accept `prompt=select_account` (shows the sign-in page so the member can pick the account). Unset = refused, as before |
+| `AUTH_ROOT_REDIRECT_URL` | optional | `https://www.citrate.ai/join` = `GET /` redirects there. Must be https; unset = `GET /` is a 404 |
 | `EXPLORER_ORIGIN` | **yes** | `https://explorer.citrate.ai` (CORS + redirect_uri) |
 | `DASHBOARD_ORIGIN` | **yes** | `https://dashboard.citrate.ai` |
 | `STUDIO_ORIGIN` | optional | only if studio runs as a hosted web origin |
 | `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` | **yes** | compose builds `DATABASE_URL` from these. (Or set `DATABASE_URL` directly for an external DB.) |
 | `REDIS_PASSWORD` | **yes** | compose builds `REDIS_URL` from it. (Or set `REDIS_URL` directly.) |
 | `KYC_WEBHOOK_SECRET` | **yes**\* | shared secret for `POST /kyc/_set`,`/kyc/_revoke`; unset = those endpoints disabled |
+| `KYC_STATUS_SECRETS` / `KYC_STATUS_SECRET` | for `GET /kyc/status` | per-caller status secrets `name:secret,…` (one per relying service, e.g. `membership:…,treasury-signer:…`) and/or one `KYC_STATUS_SECRET`. **No fallback to `KYC_WEBHOOK_SECRET`**: unset = `/kyc/status` disabled (503), and a status secret equal to the webhook secret also disables it |
 | `CITRATE_RPC_URL` | optional | chain-40204 RPC; enables EIP-1271 (Safe/contract-wallet) logins. EOA + WalletConnect work without it |
 | `WALLETCONNECT_PROJECT_ID` | optional | enables the login-page QR/mobile connector (not fail-closed) |
+| `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` | optional | LinkedIn app for `GET /oauth/linkedin/start` and `/oauth/linkedin/callback`; either unset = `/start` answers 503. Own 1Password item `identity.linkedin-relay`; see [`docs/OAUTH_LINKEDIN.md`](docs/OAUTH_LINKEDIN.md) |
+| `OAUTH_RELAY` | optional | `0` turns the OAuth token relay off (every `/oauth/relay/v1/*` route answers 503). Unset = on |
+| `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | optional | GitHub connections app for the relay. Either unset = GitHub relay answers 503, never called. Not the `CITRATE_AA_GITHUB_*` login app. Set from 1Password only; see [`docs/OAUTH_RELAY.md`](docs/OAUTH_RELAY.md) |
+| `NOTION_CLIENT_ID` / `NOTION_CLIENT_SECRET` | optional | Notion public integration for the relay; same rules as GitHub |
+| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | optional | Core Slack MCP user app for the relay (approved user scopes only); same rules as GitHub |
 
 \*`KYC_WEBHOOK_SECRET` is only needed when the KYC vendor webhook is wired; safe to
 set now so it's ready.
