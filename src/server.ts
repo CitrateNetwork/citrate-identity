@@ -2,6 +2,7 @@ import Provider from 'oidc-provider';
 import {
   assertProductionConfig,
   buildConfiguration,
+  envFlag,
   loadOrCreateJwks,
   siweDomainFromIssuer,
   ISSUER_URL,
@@ -37,8 +38,17 @@ import { verifyAaStackOnChain, formatAaStackProblems } from './aa/verify-stack.j
 import { mountStaticAssets } from './static-assets.js';
 import { mountPasswordRoutes } from './auth/password-routes.js';
 import { createRateLimiter, type RateLimiter } from './auth/rate-limit.js';
+import { mountLinkedInRelay } from './oauth-relay/linkedin.js';
+import { mountOAuthRelay, type OAuthRelayOptions } from './oauth-relay/routes.js';
 import { initAccountEpochStore, mountSessionEpochGuard } from './auth/account-epoch.js';
-import { mountWebauthnRoutes, RedisChallengeStore } from './auth/webauthn-routes.js';
+import {
+  ACCOUNT_REAUTH_CALLBACK_PATH,
+  ACCOUNT_REAUTH_CLIENT_ID,
+  mountAccountPasskeyRoutes,
+  mountWebauthnRoutes,
+  RedisChallengeStore,
+} from './auth/webauthn-routes.js';
+import { initAccountSessionIndex, trackAccountSessions } from './auth/account-sessions.js';
 import { mountGoogleRoutes } from './auth/google-routes.js';
 import { mountConfiguredOAuth2Providers } from './auth/oauth2-provider.js';
 import { initAuthStoresFromEnv } from './auth/stores.js';
@@ -150,6 +160,12 @@ export interface CreateProviderOptions {
    * Redis-backed limiter when `redis` is provided, else per-process.
    */
   rateLimiter?: RateLimiter;
+  /**
+   * L6-WP04 OAuth token relay seams (tests): outbound fetch, the environment the
+   * provider credentials and OAUTH_RELAY are read from, the logger, and budgets.
+   * Defaults: global fetch, process.env, console, RELAY_LIMITS.
+   */
+  oauthRelay?: OAuthRelayOptions;
 }
 
 /**
@@ -202,6 +218,21 @@ export async function createProvider(
   // HA / restart-safe: when a Redis client is provided, panva persists all
   // authority state via the RedisAdapter; otherwise its in-memory default (dev).
   const configuration = await buildConfiguration(options.redis);
+  // /account/reauth signs a member in again before adding a passkey. Same-origin
+  // with THIS issuer (so the redirect can only come back here), openid only, no
+  // refresh grant; its code is never exchanged.
+  configuration.clients = [
+    ...(configuration.clients ?? []),
+    {
+      client_id: ACCOUNT_REAUTH_CLIENT_ID,
+      token_endpoint_auth_method: 'none',
+      application_type: 'web',
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      redirect_uris: [`${new URL(issuer).origin}${ACCOUNT_REAUTH_CALLBACK_PATH}`],
+      scope: 'openid',
+    },
+  ];
   const provider = new Provider(issuer, configuration);
   // Behind a TLS-terminating proxy (auth.citrate.ai) we trust X-Forwarded-* so
   // discovery advertises https URLs and secure cookies behave.
@@ -248,6 +279,14 @@ export async function createProvider(
   // sessions before any route reads them.
   initAccountEpochStore(options.redis);
   mountSessionEpochGuard(provider);
+  // "Sign out of all sessions": index every saved Session/Grant by account so
+  // they can all be ended (auth/account-sessions.ts). Shared via Redis when wired.
+  // Behind ACCOUNT_SESSION_CONTROLS=1; off, nothing is indexed (as before).
+  const sessionControls = envFlag('ACCOUNT_SESSION_CONTROLS');
+  if (sessionControls) {
+    initAccountSessionIndex(options.redis);
+    trackAccountSessions(provider);
+  }
 
   // Hosted OAuth redirect bounce (GET /oauth/callback) for Citrate Core desktop
   // MCP sign-in: providers that reject the http-loopback redirect (Notion) point
@@ -255,6 +294,23 @@ export async function createProvider(
   // app's loopback listener. Stateless, no secret, no token exchange. See ADR-3 /
   // OAUTH_SETUP_RUNBOOK.md and src/oauth-bounce.ts.
   mountOAuthBounce(provider);
+
+  // L6-WP04: server-side OAuth token relay (POST /oauth/relay/v1/{provider}/
+  // token|refresh|revoke). Adds the provider client secret server side so the
+  // desktop build never holds one; signed-in desktop members only; per-IP and
+  // per-account budgets (Redis when wired). OAUTH_RELAY=0 turns it off.
+  // See src/oauth-relay/routes.ts and docs/OAUTH_RELAY.md.
+  const relayLimiter = options.rateLimiter ?? createRateLimiter(options.redis);
+  mountOAuthRelay(provider, { ...(options.oauthRelay ?? {}), rateLimiter: relayLimiter });
+  // LinkedIn social-identity relay (GET /oauth/linkedin/start|callback): the
+  // server-side code exchange returns only {handle, sub} to the loopback; the
+  // LinkedIn token never leaves this authority. State in Redis when wired.
+  // See src/oauth-relay/linkedin.ts and citrate-core docs/LINKEDIN_RELAY_SPEC.md.
+  mountLinkedInRelay(provider, {
+    ...(options.oauthRelay ?? {}),
+    rateLimiter: relayLimiter,
+    ...(options.redis ? { redis: options.redis } : {}),
+  });
 
   // SIWE login. The signing JWK is the same RS256 key the authority publishes
   // via JWKS, so direct-path ID tokens verify against `/jwks`. `keys[0]` is
@@ -345,6 +401,7 @@ export async function createProvider(
   // one-time nonce store SIWE uses (Redis in prod), so a proof can
   // never be replayed; canonical = first wallet per the ADR.
   mountIdentityRegistryRoutes(provider, {
+    rateLimiter: options.rateLimiter ?? createRateLimiter(options.redis),
     authority: siweDomainFromIssuer(issuer),
     chainId: CITRATE_CHAIN_ID,
     nonceStore: nonceStore ?? new InMemoryNonceStore(),
@@ -381,13 +438,21 @@ export async function createProvider(
     .split(',')
     .map((o) => o.trim())
     .filter((o) => o.length > 0);
+  const webauthnRp = {
+    rpId,
+    rpName: 'Citrate',
+    expectedOrigin: extraOrigins.length > 0 ? [issuer, ...extraOrigins] : issuer,
+  };
   mountWebauthnRoutes(provider, {
-    rp: {
-      rpId,
-      rpName: 'Citrate',
-      expectedOrigin: extraOrigins.length > 0 ? [issuer, ...extraOrigins] : issuer,
-    },
+    rp: webauthnRp,
     // PBA-L3a-013: challenges shared across instances when Redis is wired.
+    ...(options.redis ? { challengeStore: new RedisChallengeStore(options.redis) } : {}),
+    // Budgets on the passkey-signup email code (issuance + guesses).
+    rateLimiter: options.rateLimiter ?? createRateLimiter(options.redis),
+  });
+  // "Add a passkey" on the account page, for a member already signed in.
+  mountAccountPasskeyRoutes(provider, {
+    rp: webauthnRp,
     ...(options.redis ? { challengeStore: new RedisChallengeStore(options.redis) } : {}),
   });
 
@@ -483,7 +548,7 @@ export async function createProvider(
 
   // AUTHSPINE S1-WP3: the Account Hub (/account) — the universal authenticated
   // surface every RP links to (identity, wallet, KYC status + CTA, access tier).
-  mountAccountRoute(provider, { handoffStore });
+  mountAccountRoute(provider, { handoffStore, sessionControls });
 
   // AUTHSPINE S1-WP4: admin entitlement grant API (service-guarded; fail-closed
   // when ENTITLEMENTS_ADMIN_SECRET is unset). Grants/raises higher tiers + roles.
@@ -497,7 +562,7 @@ export async function createProvider(
   // IDP-S2 / TD-5 (authority side): POST /logout revokes the presented token,
   // ends its session, and publishes a `logout` on the session bus; GET
   // /sessions/events streams those events to subscribed relying parties (SSE).
-  mountLogoutRoutes(provider);
+  mountLogoutRoutes(provider, { endIndexedSessions: sessionControls });
 
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
