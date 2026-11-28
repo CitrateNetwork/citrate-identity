@@ -79,6 +79,8 @@ describe('GET /account: tier shown needs a verified email', () => {
         mw = fn;
       },
       Session: { get: async () => undefined },
+      issuer: 'http://127.0.0.1:3000',
+      cookieName: (n: string) => `_${n}`,
     } as unknown as Provider;
     mountAccountRoute(provider, {
       handoffStore: { issue: async () => 'n', consume: async (n: string) => (n === 'n' ? accountId : null) },
