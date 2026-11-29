@@ -1,14 +1,6 @@
 # 1Password template for the OAuth relay lines of /opt/citrate-identity/.env.
-# References only. `op inject` resolves them on the operator machine and the
-# result is piped straight into the droplet .env (docs/OAUTH_RELAY.md, Deploy
-# checklist). Never write the injected output to a file.
-#
-#   op inject -i deploy/oauth-relay.env.tpl | ssh <deploy-host> \
-#     'cd /opt/citrate-identity && umask 077 && \
-#      grep -Ev "^(GITHUB|NOTION|SLACK|LINKEDIN|ASANA|HUBSPOT)_CLIENT_(ID|SECRET)=" .env > .env.new && \
-#      cat >> .env.new && chmod 600 .env.new && mv .env.new .env'
-#
-# The ^ anchor leaves the CITRATE_AA_GITHUB_* login federation lines alone.
+# References only. Inject using the staged validation procedure in
+# docs/OAUTH_RELAY.md. Keep resolved values off the operator filesystem.
 # Field labels match the 1Password items as of 2026-11-28.
 
 # GitHub connections OAuth App (not the CITRATE_AA_GITHUB_* login app).
