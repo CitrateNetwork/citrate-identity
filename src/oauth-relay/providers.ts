@@ -40,8 +40,9 @@ export interface RevokeEndpoint {
   /**
    * `basic`: client_id:client_secret as HTTP Basic. `none`: the token itself
    * is the credential (Slack `auth.revoke`); no client secret is sent.
+   * `body`: client_id and client_secret are included in the encoded body.
    */
-  auth: 'basic' | 'none';
+  auth: ClientAuthStyle | 'none';
   /** The body field name the provider expects the token under. */
   tokenField: string;
   encoding: BodyEncoding;
@@ -159,8 +160,43 @@ const SLACK: RelayProvider = Object.freeze({
   answerPolicy: Object.freeze({ kind: 'slack_user' as const, approvedUserScopes: SLACK_APPROVED_USER_SCOPES }),
 });
 
+// These MCP apps are registered with the hosted callback. Pin the provider
+// endpoints from their published OAuth authorization server metadata.
+function mcpProvider(
+  id: string,
+  envPrefix: string,
+  tokenUrl: string,
+  revoke?: RevokeEndpoint,
+): RelayProvider {
+  return Object.freeze({
+    id,
+    envPrefix,
+    tokenUrl,
+    refreshUrl: tokenUrl,
+    revoke,
+    authStyle: 'body',
+    encoding: 'form',
+    headers: Object.freeze({ accept: 'application/json' }),
+    redirectUris: Object.freeze([HOSTED_BOUNCE_REDIRECT]),
+  });
+}
+
+const ASANA = mcpProvider('asana', 'ASANA', 'https://app.asana.com/-/oauth_token', Object.freeze({
+  url: () => 'https://app.asana.com/-/oauth_revoke',
+  method: 'POST',
+  auth: 'body',
+  // Asana accepts only the refresh token for revocation.
+  tokenField: 'token',
+  encoding: 'form',
+  headers: Object.freeze({ accept: 'application/json' }),
+}));
+
+// HubSpot's MCP issuer advertises no revocation endpoint. Do not substitute
+// the separate CRM OAuth API. Refresh responses carry the replacement token.
+const HUBSPOT = mcpProvider('hubspot', 'HUBSPOT', 'https://mcp.hubspot.com/oauth/v3/token');
+
 export const RELAY_PROVIDERS: ReadonlyMap<string, RelayProvider> = new Map(
-  [GITHUB, NOTION, SLACK].map((p) => [p.id, p] as const),
+  [GITHUB, NOTION, SLACK, ASANA, HUBSPOT].map((p) => [p.id, p] as const),
 );
 
 /** Exact-match lookup; anything else (case variants, `__proto__`) is unknown. */

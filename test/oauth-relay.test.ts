@@ -32,6 +32,10 @@ const GH_SECRET = 'fixture-gh-' + 's'.repeat(32); // test-only, not a credential
 const NOTION_ID = 'notion-test-client-id';
 const NOTION_SECRET = 'fixture-notion-' + 'n'.repeat(32); // test-only, not a credential
 const ENV_BOTH = {
+  ASANA_CLIENT_ID: 'asana-fixture-id',
+  ASANA_CLIENT_SECRET: 'asana-fixture-secret',
+  HUBSPOT_CLIENT_ID: 'hubspot-fixture-id',
+  HUBSPOT_CLIENT_SECRET: 'hubspot-fixture-secret',
   GITHUB_CLIENT_ID: GH_ID,
   GITHUB_CLIENT_SECRET: GH_SECRET,
   NOTION_CLIENT_ID: NOTION_ID,
@@ -194,7 +198,7 @@ let member: string;
 beforeAll(async () => {
   up = await startUpstream();
   log = captureLogger();
-  auth = await startAuthority({ fetch: seamFetch(up), env: ENV_BOTH, logger: log.logger });
+  auth = await startAuthority({ fetch: seamFetch(up), env: ENV_BOTH, logger: log.logger, limits: { perAccount: 1000, perIp: 1000 } });
   member = await mintAccessToken(auth.provider, 'member-shared');
 });
 
@@ -682,5 +686,54 @@ describe('oauth relay: #52 follow-ups', () => {
     const own = await post(auth, '/oauth/relay/v1/github/token', tokenBody());
     expect(own.status).toBe(401);
     expect(own.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+});
+
+
+describe('fixed MCP relay providers', () => {
+  it.each([
+    ['asana', 'https://app.asana.com/-/oauth_token'],
+    ['hubspot', 'https://mcp.hubspot.com/oauth/v3/token'],
+  ])('%s exchanges and refreshes with configured credentials', async (id, endpoint) => {
+    const prefix = `/oauth/relay/v1/${id}`;
+    expect((await post(auth, `${prefix}/token`, tokenBody(), member)).status).toBe(400);
+    expect(up.seen).toHaveLength(0);
+
+    up.reply = () => ({ status: 200, body: JSON.stringify({ refresh_token: 'replacement-fixture' }) });
+    const exchange = await post(auth, `${prefix}/token`, tokenBody({
+      redirect_uri: HOSTED_BOUNCE_REDIRECT,
+      client_secret: 'caller-supplied',
+    }), member);
+    expect(exchange.status).toBe(200);
+    const refresh = await post(auth, `${prefix}/refresh`, { refresh_token: 'old-fixture' }, member);
+    expect(await refresh.json()).toEqual({ refresh_token: 'replacement-fixture' });
+    expect(up.seen.map((request) => request.requestedUrl)).toEqual([endpoint, endpoint]);
+    expect(Object.fromEntries(new URLSearchParams(up.seen[0].body))).toMatchObject({
+      grant_type: 'authorization_code',
+      code_verifier: VERIFIER,
+      redirect_uri: HOSTED_BOUNCE_REDIRECT,
+      client_id: `${id}-fixture-id`,
+      client_secret: `${id}-fixture-secret`,
+    });
+    expect(Object.fromEntries(new URLSearchParams(up.seen[1].body))).toMatchObject({
+      grant_type: 'refresh_token',
+      refresh_token: 'old-fixture',
+      client_id: `${id}-fixture-id`,
+      client_secret: `${id}-fixture-secret`,
+    });
+  });
+
+  it('revokes an Asana refresh token and refuses unsupported HubSpot revocation', async () => {
+    const asana = await post(auth, '/oauth/relay/v1/asana/revoke', { token: 'refresh-fixture' }, member);
+    expect(await asana.json()).toEqual({ revoked: true, upstream_status: 200 });
+    expect(up.seen[0].requestedUrl).toBe('https://app.asana.com/-/oauth_revoke');
+    expect(Object.fromEntries(new URLSearchParams(up.seen[0].body))).toEqual({
+      token: 'refresh-fixture',
+      client_id: 'asana-fixture-id',
+      client_secret: 'asana-fixture-secret',
+    });
+    const hubspot = await post(auth, '/oauth/relay/v1/hubspot/revoke', { token: 'refresh-fixture' }, member);
+    expect(hubspot.status).toBe(400);
+    expect(up.seen).toHaveLength(1);
   });
 });

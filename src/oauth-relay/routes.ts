@@ -298,7 +298,12 @@ function revokeRequest(
   creds: ProviderCredentials,
   token: string,
 ): OutboundRequest {
-  const enc = encode(revoke.encoding, { [revoke.tokenField]: token });
+  const fields: Record<string, string> = { [revoke.tokenField]: token };
+  if (revoke.auth === 'body') {
+    fields.client_id = creds.clientId;
+    fields.client_secret = creds.clientSecret;
+  }
+  const enc = encode(revoke.encoding, fields);
   return {
     url: revoke.url(creds.clientId),
     method: revoke.method,
