@@ -236,7 +236,8 @@ the current identity `.env`.
    reference resolves the rotated credential before proceeding.
 3. Run the following from the operator checkout, substituting the approved host
    and identity directory. Allow one operator to update the file at a time.
-   The completion marker is emitted only when injection succeeds. The remote
+   First resolve any prior rollout and remove its named backup. The completion
+   marker is emitted only when injection succeeds. The remote
    script validates the exact twelve nonempty assignments, creates a mode-0600
    backup, and atomically replaces `.env`. It prints no values.
 
@@ -301,13 +302,29 @@ the current identity `.env`.
    - Unauthenticated POSTs to the GitHub, Slack, Asana, and HubSpot relay token
      routes return HTTP 401. Confirm health returns 200 and the hosted callback
      still returns 302.
-6. Record live QA from a consenting Core account. Check code exchange and a read
+6. After the deployment checks pass, delete the exact backup path printed in
+   step 3 using `rm -- "$backup"` on the deployment host. The backup contains
+   live-equivalent secrets. Keep it only while deciding whether to roll back.
+7. Record live QA from a consenting Core account. Check code exchange and a read
    through each MCP server, serialized refresh and replacement-token persistence
    for HubSpot, and refresh plus revocation for Asana. Record build and deployment
    identifiers and outcomes without credential values.
 
-If the update causes a regression, restore the protected backup as `.env`
-with mode 0600 and recreate the identity service at the last good revision.
+If the update causes a regression, set `backup` to the exact path printed in
+step 3 on the deployment host. Restore it atomically and recreate the identity
+service at the last good revision.
+
+```sh
+restore=$(mktemp .env.relay-restore.XXXXXX)
+if cat "$backup" > "$restore" && mv -f "$restore" .env; then
+  printf 'Previous environment restored. Recreate the last good service.\n'
+else
+  rm -f "$restore"
+  exit 1
+fi
+```
+
+Delete the backup after verifying the restored deployment.
 For emergency relay shutdown, set `OAUTH_RELAY=0` and recreate the service.
 The bounce, OIDC, SIWE, and KYC routes stay available.
 
