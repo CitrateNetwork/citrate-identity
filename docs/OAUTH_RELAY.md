@@ -222,51 +222,94 @@ live in 1Password only:
 
 ## Deploy checklist (operator)
 
-Secrets never pass through a terminal, a chat, a file on the operator machine or
-the shell history. They move from 1Password straight into the droplet `.env`.
+Keep resolved values off the operator filesystem, terminal, chat, and shell
+history. On the authorized deployment host, work in the directory containing
+the current identity `.env`.
 
-1. Register the provider apps (connections runbook, L6-WP21). GitHub callback
-   URL: `http://127.0.0.1:8975/oauth/callback`. Notion and Slack redirect URI:
-   `https://auth.citrate.ai/oauth/callback`. Store the values in the
-   1Password item above.
-2. Use the tracked template [`deploy/oauth-relay.env.tpl`](../deploy/oauth-relay.env.tpl),
-   which holds references only (it also carries the LinkedIn lines and keeps the
-   Notion lines commented until Notion is registered). Its relay lines are:
+1. Check that the registered callback matches each app. GitHub uses
+   `http://127.0.0.1:8975/oauth/callback`. Notion, Slack, Asana, and
+   HubSpot use `https://auth.citrate.ai/oauth/callback`. LinkedIn has its
+   own callback in [OAUTH_LINKEDIN.md](OAUTH_LINKEDIN.md).
+2. Use the tracked [1Password template](../deploy/oauth-relay.env.tpl) from the
+   reviewed commit. It contains the GitHub, Notion, Slack, LinkedIn, Asana, and
+   HubSpot ID/secret pairs. Google stays commented. Confirm the HubSpot
+   reference resolves the rotated credential before proceeding.
+3. Run the following from the operator checkout, substituting the approved host
+   and identity directory. Allow one operator to update the file at a time.
+   The completion marker is emitted only when injection succeeds. The remote
+   script validates the exact twelve nonempty assignments, creates a mode-0600
+   backup, and atomically replaces `.env`. It prints no values.
 
+   ```sh
+   { op inject -i deploy/oauth-relay.env.tpl && printf "\n__RELAY_INJECT_COMPLETE__\n"; } |
+     ssh <deploy-host> '
+       set -eu
+       cd <deploy-dir>
+       umask 077
+       test -f .env
+       incoming=$(mktemp .env.relay-input.XXXXXX)
+       next=
+       cleanup() {
+         rm -f "$incoming"
+         if test -n "$next"; then rm -f "$next"; fi
+       }
+       trap cleanup EXIT
+       next=$(mktemp .env.relay-next.XXXXXX)
+       cat > "$incoming"
+       prefixes="GITHUB NOTION SLACK LINKEDIN ASANA HUBSPOT"
+
+       awk -v prefixes="$prefixes" "
+         BEGIN {
+           n = split(prefixes, names, \" \")
+           for (i = 1; i <= n; i++) {
+             expected[names[i] \"_CLIENT_ID\"] = 1
+             expected[names[i] \"_CLIENT_SECRET\"] = 1
+           }
+         }
+         done { exit 1 }
+         /^__RELAY_INJECT_COMPLETE__$/ { done = 1; next }
+         /^[[:space:]]*(#|$)/ { next }
+         {
+           equals = index(\$0, \"=\")
+           key = substr(\$0, 1, equals - 1)
+           value = substr(\$0, equals + 1)
+           if (!equals || !(key in expected) || seen[key]++ ||
+               value ~ /^[[:space:]]*$/ || value ~ /op:\/\//) exit 1
+           print
+         }
+         END {
+           if (!done) exit 1
+           for (key in expected) if (seen[key] != 1) exit 1
+         }
+       " "$incoming" > "$next"
+
+       prefix_pattern=$(printf "%s" "$prefixes" | tr " " "|")
+       awk -v pattern="^[[:space:]]*(export[[:space:]]+)?(${prefix_pattern})_CLIENT_(ID|SECRET)[[:space:]]*=" \
+         "\$0 !~ pattern" .env >> "$next"
+       backup=$(mktemp .env.relay-backup.XXXXXX)
+       cat .env > "$backup"
+       mv -f "$next" .env
+       printf "Identity environment updated. Protected backup: %s\n" "$backup"
+     '
    ```
-   GITHUB_CLIENT_ID={{ op://citrate-infra/identity.oauth-relay/GITHUB_CLIENT_ID }}
-   GITHUB_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/GITHUB_CLIENT_SECRET }}
-   NOTION_CLIENT_ID={{ op://citrate-infra/identity.oauth-relay/NOTION_CLIENT_ID }}
-   NOTION_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/NOTION_CLIENT_SECRET }}
-   SLACK_CLIENT_ID={{ op://citrate-infra/identity.oauth-relay/SLACK_CLIENT_ID }}
-   SLACK_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/SLACK_CLIENT_SECRET }}
-   ```
 
-3. Pipe the injected result into the droplet `.env`, replacing any earlier
-   relay lines and keeping the file mode 0600 (the `^` anchor leaves the
-   `CITRATE_AA_GITHUB_*` lines alone):
-
-   ```
-   op inject -i deploy/oauth-relay.env.tpl | ssh <deploy-host> \
-     'cd <deploy-dir> && umask 077 && \
-      grep -Ev "^(GITHUB|NOTION|SLACK|LINKEDIN)_CLIENT_(ID|SECRET)=" .env > .env.new && \
-      cat >> .env.new && chmod 600 .env.new && mv .env.new .env'
-   ```
-
-   Omit the Notion lines from the template until Notion is registered; the relay
-   then answers 503 for Notion and never calls it.
 4. Deploy the reviewed commit:
    `GIT_SHA="$(git rev-parse HEAD)" docker compose up -d --build identity`.
 5. Verify without printing a value:
-   - `docker compose exec identity node -e "process.exit(process.env.GITHUB_CLIENT_SECRET ? 0 : 1)"` exits 0.
-   - `curl -s -o /dev/null -w '%{http_code}' -X POST https://auth.citrate.ai/oauth/relay/v1/github/token` prints `401` (same for `slack`).
-   - `GET /health` is still 200 and the OAuth bounce still answers
-     `GET /oauth/callback` with 302.
-6. Runtime proof is a recorded GitHub connect from a release build of Citrate
-   Core (L6-WP05 test plan).
+   - Check the required credential pairs are present inside the running
+     container and report only which variable names are missing.
+   - Unauthenticated POSTs to the GitHub, Slack, Asana, and HubSpot relay token
+     routes return HTTP 401. Confirm health returns 200 and the hosted callback
+     still returns 302.
+6. Record live QA from a consenting Core account. Check code exchange and a read
+   through each MCP server, serialized refresh and replacement-token persistence
+   for HubSpot, and refresh plus revocation for Asana. Record build and deployment
+   identifiers and outcomes without credential values.
 
-Rollback: set `OAUTH_RELAY=0` in `.env` and recreate the identity service. The
-bounce, OIDC, SIWE and KYC routes are unaffected.
+If the update causes a regression, restore the protected backup as `.env`
+with mode 0600 and recreate the identity service at the last good revision.
+For emergency relay shutdown, set `OAUTH_RELAY=0` and recreate the service.
+The bounce, OIDC, SIWE, and KYC routes stay available.
 
 LinkedIn uses its own routes, not this relay's endpoints: see
 [`OAUTH_LINKEDIN.md`](OAUTH_LINKEDIN.md).
