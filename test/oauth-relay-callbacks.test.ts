@@ -20,6 +20,10 @@ import {
 } from './helpers/oauth-relay.js';
 
 const ENV = {
+  ASANA_CLIENT_ID: 'asana-id',
+  ASANA_CLIENT_SECRET: 'asana-callback-fixture',
+  HUBSPOT_CLIENT_ID: 'hubspot-id',
+  HUBSPOT_CLIENT_SECRET: 'hubspot-callback-fixture',
   GITHUB_CLIENT_ID: 'gh-id',
   GITHUB_CLIENT_SECRET: 'fixture-gh-' + 'g'.repeat(24),
   NOTION_CLIENT_ID: 'notion-id',
@@ -30,6 +34,8 @@ const ENV = {
 
 /** The one registered redirect per relay row (L6 WP21 runbook rows 1, 3, 4). */
 const REGISTERED: Record<string, string> = {
+  asana: HOSTED_BOUNCE_REDIRECT,
+  hubspot: HOSTED_BOUNCE_REDIRECT,
   github: CORE_LOOPBACK_CALLBACK,
   notion: HOSTED_BOUNCE_REDIRECT,
   slack: HOSTED_BOUNCE_REDIRECT,
@@ -60,7 +66,7 @@ afterEach(() => {
 });
 
 describe('exact callbacks per provider row', () => {
-  it('the provider table is exactly github, notion, slack, each with one registered redirect', () => {
+  it('each supported provider has exactly its registered redirect', () => {
     expect([...RELAY_PROVIDERS.keys()].sort()).toEqual(Object.keys(REGISTERED).sort());
     for (const [id, p] of RELAY_PROVIDERS) expect(p.redirectUris, id).toEqual([REGISTERED[id]]);
   });

@@ -81,6 +81,22 @@ exchange is refused by that provider, which did not issue it. The binding of a
 callback to the flow that started it (`state` and the PKCE verifier) is
 enforced in Citrate Core, not here.
 
+### Asana and HubSpot MCP
+
+Both clients use the hosted callback and PKCE. The relay exchanges codes and
+refreshes tokens using form-encoded client credentials from the reference-only
+deployment template.
+
+- Asana uses `https://app.asana.com/-/oauth_token`. Pass the refresh token
+  as `token` to the relay revoke route.
+- HubSpot uses `https://mcp.hubspot.com/oauth/v3/token`. Serialize refreshes
+  and replace the stored refresh token with the one returned by HubSpot.
+  The MCP issuer advertises no revocation endpoint, so the relay returns
+  `unsupported_operation` for revoke.
+
+After deployment, use a consenting QA account to verify exchange, refresh and
+an MCP read. Verify Asana refresh-token revocation separately.
+
 ### Slack (Core Slack MCP user app)
 
 App ID `A0CM5JALP3R` (informational, not read by the relay), token rotation on,
