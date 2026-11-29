@@ -1,6 +1,6 @@
 ---
 created: 2026-11-27T00:00:00Z
-last_updated: 2026-11-28
+last_updated: 2026-11-29
 branch: ops/oauth-relay-env-tpl
 author: Larry Klosowski
 status: active
@@ -203,8 +203,10 @@ Slack docs used (checked 2026-11-27):
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub connections app. Not the `CITRATE_AA_GITHUB_*` login federation app. |
 | `NOTION_CLIENT_ID`, `NOTION_CLIENT_SECRET` | Notion public integration. |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | Core Slack MCP user app. `SLACK_APP_ID` is informational and not read. |
+| `ASANA_CLIENT_ID`, `ASANA_CLIENT_SECRET` | Core Asana MCP app. |
+| `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET` | Core HubSpot MCP auth app. |
 
-The compose file passes these names through; `.env` holds the values. Values
+The compose file passes these names through (`test/relay-compose-passthrough.test.ts` fails if a provider row or a template line has none); `.env` holds the values. Values
 live in 1Password only:
 
 - `op://citrate-infra/identity.oauth-relay/GITHUB_CLIENT_ID`
@@ -213,6 +215,10 @@ live in 1Password only:
 - `op://citrate-infra/identity.oauth-relay/NOTION_CLIENT_SECRET`
 - `op://citrate-infra/identity.oauth-relay/SLACK_CLIENT_ID`
 - `op://citrate-infra/identity.oauth-relay/SLACK_CLIENT_SECRET`
+- `op://citrate-infra/identity.oauth-relay/ASANA_CLIENT_ID`
+- `op://citrate-infra/identity.oauth-relay/ASANA_CLIENT_SECRET`
+- `op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_ID`
+- `op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_SECRET`
 
 ## Deploy checklist (operator)
 
