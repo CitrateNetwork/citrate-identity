@@ -504,6 +504,23 @@ describe('oauth relay: additional required tests', () => {
     expect(await r.json()).toEqual({ error: 'provider_rejected', revoked: false, upstream_status: 404 });
   });
 
+  it.each([
+    ['token', tokenBody()],
+    ['refresh', { refresh_token: 'fixture-refresh' }],
+  ])('maps an upstream 401 on %s to 502 while keeping relay authentication at 401', async (operation, body) => {
+    const path = `/oauth/relay/v1/github/${operation}`;
+    up.reply = () => ({ status: 401, body: '{"error":"invalid_client"}' });
+
+    const rejected = await post(auth, path, body, member);
+    expect(rejected.status).toBe(502);
+    expect(await rejected.json()).toEqual({ error: 'provider_rejected', upstream_status: 401 });
+    expect(up.seen).toHaveLength(1);
+
+    const unauthenticated = await post(auth, path, body);
+    expect(unauthenticated.status).toBe(401);
+    expect(up.seen).toHaveLength(1);
+  });
+
   it('upstream error passthrough without secret echo', async () => {
     // A provider error passes through with its status and body...
     const err = '{"error":"invalid_grant","error_description":"bad code"}';

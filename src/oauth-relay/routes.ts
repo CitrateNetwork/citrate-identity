@@ -573,6 +573,14 @@ export function mountOAuthRelay(
         return;
       }
 
+      // A relay 401 tells Core to refresh its Citrate session. The member
+      // already authenticated successfully here, so distinguish a vendor 401.
+      if (answer.status === 401) {
+        note('warn', p.id, operation, 'provider_rejected', 502, answer.status);
+        sendJson(res, 502, { error: 'provider_rejected', upstream_status: 401 });
+        return;
+      }
+
       // Token and refresh: the provider's answer, unchanged.
       note(answer.status < 400 ? 'info' : 'warn', p.id, operation, 'relayed', answer.status, answer.status);
       res.writeHead(answer.status, noStoreHeaders(answer.contentType));
