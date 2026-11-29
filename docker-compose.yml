@@ -170,6 +170,12 @@ services:
       # Slack: Core Slack MCP user app (user scopes only). Same 503 rule.
       SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
       SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
+      # Core Asana and HubSpot MCP apps (identity #59). Same 503 rule. Without
+      # these lines the values in .env never reach the container.
+      ASANA_CLIENT_ID: ${ASANA_CLIENT_ID:-}
+      ASANA_CLIENT_SECRET: ${ASANA_CLIENT_SECRET:-}
+      HUBSPOT_CLIENT_ID: ${HUBSPOT_CLIENT_ID:-}
+      HUBSPOT_CLIENT_SECRET: ${HUBSPOT_CLIENT_SECRET:-}
       # FWA #87.1 — Resend transactional email (verification codes). SMTP egress
       # is blocked on the droplet, so this HTTPS sender is REQUIRED for the
       # password verified-email flow (else register/login 503).
