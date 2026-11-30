@@ -33,7 +33,13 @@ its token never reaches the desktop, so `/oauth/relay/v1/linkedin/*` answers 404
   - Otherwise the relay posts the code with the secret to
     `https://www.linkedin.com/oauth/v2/accessToken`, reads
     `https://api.linkedin.com/v2/userinfo`, drops the LinkedIn token and 302s to
-    `http://127.0.0.1:8975/oauth/callback?state=<state>&handle=<preferred_username or name>&sub=<sub>`.
+    `http://127.0.0.1:8975/oauth/callback?state=<state>&assertion=<JWS>`.
+  - The assertion is a JWS signed with the authority's active RS256 key (its
+    `kid` is in `/jwks`): header `typ: citrate-social-assertion+jwt`; claims
+    `iss` (this authority), `aud: citrate-core-social`, `sub` (LinkedIn),
+    `handle` (`preferred_username`, else `name`), `network: linkedin`,
+    `state_hash` (base64url SHA-256 of `state`), `iat`, `exp` (`iat` + 300 s).
+    With no signing key the callback answers `error=server_error`.
   - A LinkedIn error or a failed exchange returns `state` plus a fixed
     `error=access_denied | invalid_request | server_error`.
 
@@ -41,10 +47,11 @@ Every answer carries `Cache-Control: no-store`. Log lines carry only
 `provider=linkedin op=<start|callback> outcome=<x> status=<n>`; never a code,
 state, token, handle or secret. `OAUTH_RELAY=0` turns both routes off.
 
-Follow-up (L6-WP16): the planset replaces the bare `handle` query value with a
-signed assertion (JWS, `aud: citrate-core-social`, `state_hash`, 5 minute
-expiry) so the desktop does not take an unsigned handle from a URL. Not in this
-change.
+L6-WP16a replaced the bare `handle` and `sub` query values with the signed
+assertion above, so the desktop never takes an unsigned handle from a URL. The
+desktop side (verify signature, audience, type, expiry and state hash against
+the pinned `/jwks`) is L6-WP16b in citrate-core. Deploying this change needs the
+owner (the relay is live).
 
 ## Environment
 
