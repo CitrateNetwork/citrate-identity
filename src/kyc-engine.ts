@@ -146,8 +146,9 @@ export class VerificationEngine {
 
     // --- Adult check (TOK1B X-1): the document date of birth decides; never auto-rejects ---
     const adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
-    if (adult === 'minor') reasons.push('applicant is under 18 (adult check)');
-    if (adult === 'unknown') reasons.push('no date of birth read from the document (adult check)');
+    // Generic on purpose: reasons reach server logs; the result is in `adult` and stored.
+    if (adult !== 'adult') reasons.push('adult check not passed');
+    await store.setAdultCheck(caseId, adult, now);
 
     // --- Combine → decision ---
     const decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });

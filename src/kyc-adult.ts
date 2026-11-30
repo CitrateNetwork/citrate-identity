@@ -12,6 +12,11 @@
  */
 
 export const ADULT_AGE = 18;
+/**
+ * Ages are computed on the UTC calendar 12 hours before the decision, the date in the
+ * westernmost time zone (UTC-12), so nobody counts as 18 before their local birthday.
+ */
+export const ADULT_CHECK_MARGIN_MS = 12 * 3600_000;
 
 export interface BirthDate {
   y: number;
@@ -68,9 +73,10 @@ export function adultCheck(
   input: { documentDob?: string; declaredDob?: string },
   now: number,
 ): { result: AdultResult; basis?: 'document' } {
+  const at = now - ADULT_CHECK_MARGIN_MS;
   const declared = resolveBirthDate(input.declaredDob, now);
-  if (declared && ageOn(declared, now) < ADULT_AGE) return { result: 'minor' };
+  if (declared && ageOn(declared, at) < ADULT_AGE) return { result: 'minor' };
   const doc = resolveBirthDate(input.documentDob, now);
   if (!doc) return { result: 'unknown' };
-  return ageOn(doc, now) >= ADULT_AGE ? { result: 'adult', basis: 'document' } : { result: 'minor' };
+  return ageOn(doc, at) >= ADULT_AGE ? { result: 'adult', basis: 'document' } : { result: 'minor' };
 }
