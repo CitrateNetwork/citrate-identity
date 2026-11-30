@@ -4,10 +4,13 @@
  *
  *   GET /oauth/linkedin/start?state&challenge&rd   -> 302 LinkedIn authorize
  *   GET /oauth/linkedin/callback?code&state        -> server-side exchange,
- *        userinfo read, 302 to the fixed loopback with state, handle, sub only.
+ *        userinfo read, 302 to the fixed loopback with state and a signed
+ *        social assertion only (L6-WP16a: never a bare handle in the URL).
  *
  * The LinkedIn token never leaves the relay and is never logged.
  */
+import { createHash } from 'node:crypto';
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify, type JSONWebKeySet } from 'jose';
 import RedisMock from 'ioredis-mock';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { CORE_LOOPBACK_CALLBACK } from '../src/oauth-bounce.js';
@@ -16,6 +19,9 @@ import {
   LINKEDIN_CALLBACK,
   LINKEDIN_STATE_TTL_MS,
   RedisLinkedInStateStore,
+  SOCIAL_ASSERTION_AUD,
+  SOCIAL_ASSERTION_TTL_S,
+  SOCIAL_ASSERTION_TYP,
 } from '../src/oauth-relay/linkedin.js';
 import type { RedisLike } from '../src/redis.js';
 import {
@@ -58,6 +64,24 @@ function happyUpstream(user: Record<string, unknown> = { sub: 'li-sub-123', name
       : s.requestedUrl === USERINFO_URL
         ? { status: 200, body: JSON.stringify(user) }
         : { status: 404, body: '{}' };
+}
+
+const b64url = (b: Buffer) => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+/** Verifies an assertion against the authority's own published JWKS, as Core does. */
+async function verifyAssertion(jws: string) {
+  const jwks = (await (await fetch(`${auth.base}/jwks`)).json()) as JSONWebKeySet;
+  return jwtVerify(jws, createLocalJWKSet(jwks), {
+    issuer: auth.base,
+    audience: SOCIAL_ASSERTION_AUD,
+    typ: SOCIAL_ASSERTION_TYP,
+    algorithms: ['RS256'],
+  });
+}
+
+async function assertionOf(r: Response) {
+  const u = new URL(r.headers.get('location')!);
+  return verifyAssertion(u.searchParams.get('assertion')!);
 }
 
 async function start(state: string, extra = ''): Promise<Response> {
@@ -175,10 +199,11 @@ describe('GET /oauth/linkedin/callback', () => {
     const loc = r.headers.get('location')!;
     const u = new URL(loc);
     expect(`${u.origin}${u.pathname}`).toBe(CORE_LOOPBACK_CALLBACK);
-    expect([...u.searchParams.keys()].sort()).toEqual(['handle', 'state', 'sub']);
+    expect([...u.searchParams.keys()].sort()).toEqual(['assertion', 'state']);
     expect(u.searchParams.get('state')).toBe(state);
-    expect(u.searchParams.get('handle')).toBe('Ada Lovelace');
-    expect(u.searchParams.get('sub')).toBe('li-sub-123');
+    const { payload } = await verifyAssertion(u.searchParams.get('assertion')!);
+    expect(payload.handle).toBe('Ada Lovelace');
+    expect(payload.sub).toBe('li-sub-123');
     expect(loc).not.toContain(LI_TOKEN);
     expect(await r.text()).not.toContain(LI_TOKEN);
 
@@ -204,7 +229,45 @@ describe('GET /oauth/linkedin/callback', () => {
     const state = freshState();
     await start(state);
     const r = await getManual(auth, `/oauth/linkedin/callback?code=${LI_CODE}&state=${state}`);
-    expect(new URL(r.headers.get('location')!).searchParams.get('handle')).toBe('ghopper');
+    expect((await assertionOf(r)).payload.handle).toBe('ghopper');
+  });
+
+  it('assertion_has_typ_aud_exp_state_hash, signed by a key the authority publishes', async () => {
+    happyUpstream();
+    const state = freshState();
+    await start(state);
+    const r = await getManual(auth, `/oauth/linkedin/callback?code=${LI_CODE}&state=${state}`);
+    const jws = new URL(r.headers.get('location')!).searchParams.get('assertion')!;
+    const header = decodeProtectedHeader(jws);
+    expect(header).toMatchObject({ alg: 'RS256', typ: SOCIAL_ASSERTION_TYP });
+    const jwks = (await (await fetch(`${auth.base}/jwks`)).json()) as JSONWebKeySet;
+    expect(jwks.keys.map((k) => k.kid)).toContain(header.kid);
+    const { payload } = await verifyAssertion(jws);
+    expect(payload).toMatchObject({
+      iss: auth.base,
+      aud: SOCIAL_ASSERTION_AUD,
+      sub: 'li-sub-123',
+      handle: 'Ada Lovelace',
+      network: 'linkedin',
+      state_hash: b64url(createHash('sha256').update(state, 'utf8').digest()),
+    });
+    expect(SOCIAL_ASSERTION_TTL_S).toBe(300);
+    expect(payload.exp! - payload.iat!).toBe(SOCIAL_ASSERTION_TTL_S);
+    expect(Math.abs(payload.iat! - Math.floor(Date.now() / 1000))).toBeLessThan(30);
+    // The OIDC audience of this authority's ID tokens never equals the assertion audience.
+    expect(SOCIAL_ASSERTION_AUD).not.toBe('citrate-core');
+    expect(JSON.stringify(payload)).not.toContain(LI_TOKEN);
+  });
+
+  it('an assertion fails verification for any other audience or type', async () => {
+    happyUpstream();
+    const state = freshState();
+    await start(state);
+    const r = await getManual(auth, `/oauth/linkedin/callback?code=${LI_CODE}&state=${state}`);
+    const jws = new URL(r.headers.get('location')!).searchParams.get('assertion')!;
+    const jwks = createLocalJWKSet((await (await fetch(`${auth.base}/jwks`)).json()) as JSONWebKeySet);
+    await expect(jwtVerify(jws, jwks, { audience: 'citrate-core' })).rejects.toThrow();
+    await expect(jwtVerify(jws, jwks, { typ: 'JWT' })).rejects.toThrow();
   });
 
   it('state is single use: a replayed callback makes no outbound call', async () => {
@@ -276,12 +339,12 @@ describe('GET /oauth/linkedin/callback', () => {
     await start(state);
     for (const p of ['/oauth/linkedin/callback/', '/oauth/linkedin/Callback', '/oauth/linkedin/callback/x']) {
       const r = await getManual(auth, `${p}?code=${LI_CODE}&state=${state}`);
-      expect(r.headers.get('location') ?? '', p).not.toContain('handle=');
+      expect(r.headers.get('location') ?? '', p).not.toContain('assertion=');
     }
     expect(up.seen).toHaveLength(0);
     // The state is still live: the exact path completes the flow.
     const ok = await getManual(auth, `/oauth/linkedin/callback?code=${LI_CODE}&state=${state}`);
-    expect(new URL(ok.headers.get('location')!).searchParams.get('handle')).toBe('Ada Lovelace');
+    expect((await assertionOf(ok)).payload.handle).toBe('Ada Lovelace');
   });
 
   it('LinkedIn is not a token relay provider: the token never reaches the desktop', async () => {
