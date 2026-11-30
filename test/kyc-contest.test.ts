@@ -35,53 +35,74 @@ describe('reason codes', () => {
   });
 });
 
+const A = { id: 'admin-a' };
+const B = { id: 'admin-b' };
+
 describe('ContestStore', () => {
   let store: ContestStore;
   beforeEach(async () => {
     store = new ContestStore(new (newDb().adapters.createPg().Pool)());
     await store.ensureSchema();
   });
+  async function refused(caseId: string, sub: string, code: Parameters<ContestStore['recordRefusal']>[2]) {
+    await store.recordRefusal(caseId, sub, code, 500);
+  }
 
-  it('RED: the applicant files a contest by code; one open contest per case', async () => {
-    const c = await store.file('case-1', 'sub-1', 'ADULT_UNDER_18', 1000);
-    expect(c.state).toBe('open');
-    await expect(store.file('case-1', 'sub-1', 'ADULT_UNDER_18', 2000)).rejects.toThrow(/already/);
-    await expect(store.file('case-2', 'sub-2', 'NOT_A_CODE' as never, 2000)).rejects.toThrow(ContestError);
+  it('RED (TOK-REV-2 1): the code comes from the recorded refusal, never from the caller', async () => {
+    await refused('case-1', 'sub-1', 'DEDUP_DUPLICATE');
+    const c = await store.file('case-1', 'sub-1', 1000);
+    expect(c.code).toBe('DEDUP_DUPLICATE');
+    await expect(store.file('case-2', 'sub-2', 1000)).rejects.toThrow(/no recorded refusal/);
+    await refused('case-3', 'sub-3', 'ADULT_UNDER_18');
+    await expect(store.file('case-3', 'sub-other', 1000)).rejects.toThrow(/subject/);
   });
 
-  it('RED: an adult-check refusal is overturned by one reviewer, never by the applicant', async () => {
-    const c = await store.file('case-1', 'sub-1', 'ADULT_DOB_UNREADABLE', 1000);
-    await expect(store.decide(c.contestId, 'sub-1', 'overturn', 2000)).rejects.toThrow(/applicant/);
-    const d = await store.decide(c.contestId, 'admin-a', 'overturn', 2000);
+  it('RED (TOK-REV-2 2): one open contest per case, also under concurrent filing', async () => {
+    await refused('case-1', 'sub-1', 'ADULT_UNDER_18');
+    const results = await Promise.allSettled([store.file('case-1', 'sub-1', 1000), store.file('case-1', 'sub-1', 1000)]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    await expect(store.file('case-1', 'sub-1', 2000)).rejects.toThrow(/already/);
+  });
+
+  it('RED (TOK-REV-2 3): a reviewer whose own subject is the case subject cannot decide', async () => {
+    await refused('case-1', 'sub-1', 'ADULT_DOB_UNREADABLE');
+    const c = await store.file('case-1', 'sub-1', 1000);
+    await expect(store.decide(c.contestId, { id: 'admin-x', sub: 'sub-1' }, 'overturn', 2000)).rejects.toThrow(/own case/);
+    const d = await store.decide(c.contestId, A, 'overturn', 2000);
     expect(d.state).toBe('overturned');
+    expect(await store.isOverturned(c.contestId)).toBe(true);
   });
 
-  it('RED: a duplicate-person refusal needs two distinct reviewers to overturn', async () => {
-    const c = await store.file('case-1', 'sub-1', 'DEDUP_DUPLICATE', 1000);
-    const first = await store.decide(c.contestId, 'admin-a', 'overturn', 2000);
-    expect(first.state).toBe('overturn-proposed');
-    await expect(store.decide(c.contestId, 'admin-a', 'overturn', 3000)).rejects.toThrow(/second reviewer/);
-    const second = await store.decide(c.contestId, 'admin-b', 'overturn', 3000);
-    expect(second.state).toBe('overturned');
+  it('a duplicate-person refusal needs two distinct reviewers to overturn', async () => {
+    await refused('case-1', 'sub-1', 'DEDUP_DUPLICATE');
+    const c = await store.file('case-1', 'sub-1', 1000);
+    expect((await store.decide(c.contestId, A, 'overturn', 2000)).state).toBe('overturn-proposed');
+    expect(await store.isOverturned(c.contestId)).toBe(false);
+    await expect(store.decide(c.contestId, A, 'overturn', 3000)).rejects.toThrow(/second reviewer/);
+    expect((await store.decide(c.contestId, B, 'overturn', 3000)).state).toBe('overturned');
+    expect(await store.isOverturned(c.contestId)).toBe(true);
   });
 
-  it('RED: a renewal-with-a-new-secret refusal cannot be overturned (recovery path instead)', async () => {
-    const c = await store.file('case-1', 'sub-1', 'DEDUP_RENEWAL_SECRET', 1000);
-    await expect(store.decide(c.contestId, 'admin-a', 'overturn', 2000)).rejects.toThrow(/recovery/);
-    expect((await store.decide(c.contestId, 'admin-a', 'uphold', 2000)).state).toBe('upheld');
+  it('a renewal-with-a-new-secret refusal cannot be overturned (recovery path instead)', async () => {
+    await refused('case-1', 'sub-1', 'DEDUP_RENEWAL_SECRET');
+    const c = await store.file('case-1', 'sub-1', 1000);
+    await expect(store.decide(c.contestId, A, 'overturn', 2000)).rejects.toThrow(/recovery/);
+    expect((await store.decide(c.contestId, A, 'uphold', 2000)).state).toBe('upheld');
   });
 
-  it('a decided contest is closed', async () => {
-    const c = await store.file('case-1', 'sub-1', 'ADULT_UNDER_18', 1000);
-    await store.decide(c.contestId, 'admin-a', 'uphold', 2000);
-    await expect(store.decide(c.contestId, 'admin-b', 'overturn', 3000)).rejects.toThrow(/closed/);
-    // A new contest may be filed after the old one closed.
-    await expect(store.file('case-1', 'sub-1', 'ADULT_UNDER_18', 4000)).resolves.toMatchObject({ state: 'open' });
+  it('a decided contest is closed; a new one may follow', async () => {
+    await refused('case-1', 'sub-1', 'ADULT_UNDER_18');
+    const c = await store.file('case-1', 'sub-1', 1000);
+    await store.decide(c.contestId, A, 'uphold', 2000);
+    await expect(store.decide(c.contestId, B, 'overturn', 3000)).rejects.toThrow(/closed/);
+    await expect(store.file('case-1', 'sub-1', 4000)).resolves.toMatchObject({ state: 'open' });
   });
 
   it('lists open contests for reviewers, ids and codes only', async () => {
-    await store.file('case-1', 'sub-1', 'ADULT_UNDER_18', 1000);
-    await store.file('case-2', 'sub-2', 'DEDUP_DUPLICATE', 1100);
+    await refused('case-1', 'sub-1', 'ADULT_UNDER_18');
+    await refused('case-2', 'sub-2', 'DEDUP_DUPLICATE');
+    await store.file('case-1', 'sub-1', 1000);
+    await store.file('case-2', 'sub-2', 1100);
     const open = await store.listOpen();
     expect(open.map((o) => [o.caseId, o.code])).toEqual([['case-1', 'ADULT_UNDER_18'], ['case-2', 'DEDUP_DUPLICATE']]);
   });
