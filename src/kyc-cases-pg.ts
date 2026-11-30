@@ -121,6 +121,15 @@ CREATE TABLE IF NOT EXISTS kyc_dsar_requests (
   consumed_at  bigint
 )`;
 
+/** TOK1B X-1: the engine's adult-check result per case (enum only, never the date). */
+const CREATE_ADULT_SQL = `
+CREATE TABLE IF NOT EXISTS kyc_adult_checks (
+  case_id    text   PRIMARY KEY,
+  result     text   NOT NULL,
+  checked_at bigint NOT NULL
+)`;
+const ADULT_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_adult_checks' LIMIT 1`;
+
 const DSAR_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_dsar_requests' LIMIT 1`;
 
 const CASES_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_cases' LIMIT 1`;
@@ -216,6 +225,21 @@ export class KycCaseStore {
     if ((await this.pool.query(DSAR_EXISTS_SQL)).rows.length === 0) {
       await this.pool.query(CREATE_DSAR_SQL);
     }
+    if ((await this.pool.query(ADULT_EXISTS_SQL)).rows.length === 0) {
+      await this.pool.query(CREATE_ADULT_SQL);
+    }
+  }
+
+  /** Record the engine's adult-check result for a case (latest run wins). */
+  async setAdultCheck(caseId: string, result: 'adult' | 'minor' | 'unknown', now: number): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+    await this.pool.query(`INSERT INTO kyc_adult_checks (case_id, result, checked_at) VALUES ($1, $2, $3)`, [caseId, result, now]);
+  }
+
+  async getAdultCheck(caseId: string): Promise<'adult' | 'minor' | 'unknown' | null> {
+    const r = await this.pool.query(`SELECT result FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+    const row = r.rows[0] as { result: string } | undefined;
+    return row ? (String(row.result) as 'adult' | 'minor' | 'unknown') : null;
   }
 
   // --- dual-control subpoena unlock (VERI-S4-WP3) ---
@@ -517,8 +541,10 @@ export class KycCaseStore {
         `UPDATE kyc_cases SET tombstoned_at = $2, identity_ct = NULL, status = 'rejected', updated_at = $2 WHERE case_id = $1`,
         [caseId, now],
       );
+      await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
       return 'tombstoned';
     }
+    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
     return 'deleted';
@@ -539,6 +565,7 @@ export class KycCaseStore {
     );
     const ids = (due.rows as Record<string, unknown>[]).map((r) => String(r.case_id));
     for (const id of ids) {
+      await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [id]);
     }
