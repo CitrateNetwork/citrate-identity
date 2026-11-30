@@ -61,7 +61,10 @@ rule against the TOK1B institution pool (section 6).
 3. A hit links the case to the existing person record. A case linked to a person who already
    holds a live credential is refused for new issuance. A human reviewer cannot override this
    into a second credential; the only ways forward are a renewal with continuity (item 4) or the
-   recovery path (item 5).
+   recovery path (item 5). One exception is evidence-backed: when a name and date of birth hit
+   meets national identity numbers from the same issuing country on both records and they
+   differ, the case is a possible namesake, not a duplicate. It is refused for automatic
+   issuance and held for dual-control review, which may record the two as distinct persons.
 4. **Renewal continuity.** A renewal, or a second document for an existing person, is accepted
    only with a zero-knowledge proof (`renewal_continuity`) that the new credential commitment
    uses the same holder secret as the person's existing commitment. The nullifier
