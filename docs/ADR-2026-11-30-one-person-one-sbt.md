@@ -65,6 +65,9 @@ rule against the TOK1B institution pool (section 6).
    meets national identity numbers from the same issuing country on both records and they
    differ, the case is a possible namesake, not a duplicate. It is refused for automatic
    issuance and held for dual-control review, which may record the two as distinct persons.
+   Without national identity numbers on both records there is no such evidence, so a name and
+   date of birth hit is treated as the same person (fail closed): the applicant is refused as
+   a duplicate and can come back with a national identity document.
 4. **Renewal continuity.** A renewal, or a second document for an existing person, is accepted
    only with a zero-knowledge proof (`renewal_continuity`) that the new credential commitment
    uses the same holder secret as the person's existing commitment. The nullifier
@@ -158,6 +161,10 @@ bond amounts are outside this ADR.
   infra, written up with I1-3 and X-3). Credential export for the SBT path requires a
   deduplicated person record, so no SBT-bound credential is issued without deduplication.
 - Assumption A-1 stays an assumption: a person with several unconnected documents may not be
-  detected. G3 measures the false-negative rate.
+  detected. Known evasion and miss routes: unconnected documents; a name that differs between
+  documents (middle names, marriage); transliteration, because the normaliser folds accents but
+  not MRZ transliterations (German u-umlaut as UE, sharp s as SS), so a person who presents
+  only the visual zone one time and only the MRZ another gets two name and date of birth tags.
+  G3 measures the false-negative rate.
 - citrate-core's cluster rewards spec should point at this ADR from GROW F9 (follow-up for the
   core lane; this repository does not edit it).
