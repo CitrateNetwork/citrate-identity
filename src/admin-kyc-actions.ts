@@ -75,6 +75,11 @@ export async function adjudicateCase(
   const c = await store.getCase(opts.caseId);
   if (!c) return { ok: false, error: 'case_not_found' };
   if (c.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
+  // TOK1B X-1: a stored minor cannot be approved by hand; an OCR misread is corrected and the
+  // engine re-run, so the stored result always reflects the document.
+  if (opts.decision === 'verified' && (await store.getAdultCheck(opts.caseId)) === 'minor') {
+    return { ok: false, error: 'adult_check_minor: re-run the engine after correcting the document reading' };
+  }
   const now = Date.now();
   await store.setDecision(opts.caseId, {
     decision: opts.decision,
