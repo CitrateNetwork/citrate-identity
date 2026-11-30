@@ -362,6 +362,20 @@ export class KycCaseStore {
     return row ? rowToCase(row) : undefined;
   }
 
+  /**
+   * Ids of every live credential: verified, not tombstoned, not expired at `now` (TOK1B X-2
+   * re-screening). Ids only; the caller opens each case under its DEK.
+   */
+  async listLiveVerifiedCaseIds(now: number): Promise<string[]> {
+    const res = await this.pool.query(
+      `SELECT case_id FROM kyc_cases
+       WHERE status = 'verified' AND tombstoned_at IS NULL AND (expires_at IS NULL OR expires_at > $1)
+       ORDER BY case_id`,
+      [now],
+    );
+    return (res.rows as { case_id: string }[]).map((r) => String(r.case_id));
+  }
+
   async setStatus(caseId: string, status: CaseStatus): Promise<void> {
     await this.pool.query(
       `UPDATE kyc_cases SET status = $2, updated_at = $3 WHERE case_id = $1`,
