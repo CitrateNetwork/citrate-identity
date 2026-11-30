@@ -240,6 +240,31 @@ describe('DedupGate (one person, one credential)', () => {
     expect((await index.lookup([nid])).size).toBe(0);
   });
 
+  it('review H: a renewal that meets a tag bound since check() is refused and fully undone', async () => {
+    const g = gate();
+    const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
+    const prior = (await index.getPerson(first.personId!))!.commitment;
+    const nidTag = dedupTags([A_ID_CARD], KEY).find((t) => t.kind === 'national_id')!.tag;
+    // A document number whose tag sorts BEFORE the national-id tag, so it is bound first.
+    let docNo = '';
+    for (let i = 0; i < 200 && !docNo; i++) {
+      const t = dedupTags([{ document: { country: 'PL', number: `XR${i}` } }], KEY)[0].tag;
+      if (t < nidTag) docNo = `XR${i}`;
+    }
+    expect(docNo).not.toBe('');
+    const renewalDocs = [A_ID_CARD, { name: A_ID_CARD.name, dob: A_ID_CARD.dob, document: { country: 'PL', number: docNo } }];
+    const v = await g.check({ documents: renewalDocs, newCommitment: commit('sA'), continuityProof: 'fixture-proof' });
+    expect(v.outcome).toBe('renewal');
+    // Someone else binds the national id after the check.
+    await g.commit(await g.check({ documents: [{ name: 'Other Testperson', dob: '1970-01-01', nationalId: A_ID_CARD.nationalId }] }), Date.now());
+    const r = await g.commit(v, Date.now());
+    expect(r.outcome).toBe('refused');
+    expect(r.reason).toBe('conflicting-records');
+    const docTag = dedupTags([{ document: { country: 'PL', number: docNo } }], KEY)[0].tag;
+    expect((await index.lookup([docTag])).size).toBe(0); // the tag bound before the conflict was undone
+    expect((await index.getPerson(first.personId!))?.commitment).toBe(prior); // the swap was undone
+  });
+
   it('fails closed without a continuity verifier (ID-S3 not built yet)', async () => {
     const withV = gate();
     await withV.commit(await withV.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
