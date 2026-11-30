@@ -261,3 +261,66 @@ describe('locations and grant eligibility (paper D.5; TOK-COMP export-control ga
     expect(grantEligibility(ok.locations, list)).toEqual({ eligible: true });
   });
 });
+
+describe('review TOK-REV-1 on #71', () => {
+  let store: KybStore;
+  const deps = () => ({ lookupPerson: lookup, screener, keySource, store });
+  beforeEach(async () => {
+    store = new KybStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+  });
+  async function approved(registrationNumber: string, owners: KybApplication['owners']) {
+    const id = await store.record(await assessKyb(app({ registrationNumber, owners }), deps()), 'admin-a', 1000);
+    await store.approve(id, 'admin-b', 2000);
+    return id;
+  }
+
+  it('RED (1): institutions that share a beneficial owner get ONE opaque owner-group id', async () => {
+    const a = await approved('A-1', [{ caseId: 'case-alice', ownershipBp: 6000, control: true }]);
+    const b = await approved('B-2', [
+      { caseId: 'case-bob', ownershipBp: 6000, control: true },
+      { caseId: 'case-alice', ownershipBp: 4000, control: false },
+    ]);
+    const c = await approved('C-3', [{ caseId: 'case-carol', ownershipBp: 10000, control: true }]);
+    const [ga, gb, gc] = await Promise.all([a, b, c].map((id) => store.ownerGroupOf(id)));
+    expect(ga).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(gb).toBe(ga);
+    expect(gc).not.toBe(ga);
+    await store.bindStaff(a, 'case-alice', lookup, 3000);
+    await store.bindStaff(b, 'case-bob', lookup, 3000);
+    expect(await store.groupAggregate(ga!)).toEqual({ institutions: 2, distinctStaff: 2, staffBound: 4 });
+  });
+
+  it('RED (1): a new institution that links two groups merges them and reports the re-labelled ones', async () => {
+    const a = await approved('A-1', [{ caseId: 'case-alice', ownershipBp: 10000, control: true }]);
+    const c = await approved('C-3', [{ caseId: 'case-carol', ownershipBp: 10000, control: true }]);
+    const [ga, gc] = [await store.ownerGroupOf(a), await store.ownerGroupOf(c)];
+    const r = await assessKyb(app({ registrationNumber: 'D-4', owners: [
+      { caseId: 'case-alice', ownershipBp: 5000, control: true },
+      { caseId: 'case-carol', ownershipBp: 5000, control: true },
+    ] }), deps());
+    const id = await store.record(r, 'admin-a', 1000);
+    const merged = [ga!, gc!].sort()[0];
+    expect(await store.ownerGroupOf(id)).toBe(merged);
+    expect(await store.ownerGroupOf(a)).toBe(merged);
+    expect(await store.ownerGroupOf(c)).toBe(merged);
+    expect((await store.relabelled()).sort()).toEqual([ga === merged ? c : a].sort());
+  });
+
+  it('RED (2): a staff binding can be released, then the person can join another institution', async () => {
+    const a = await approved('A-1', [{ caseId: 'case-alice', ownershipBp: 10000, control: true }]);
+    const b = await approved('B-2', [{ caseId: 'case-bob', ownershipBp: 10000, control: true }]);
+    await store.bindStaff(a, 'case-carol', lookup, 3000);
+    await expect(store.bindStaff(b, 'case-carol', lookup, 3000)).rejects.toThrow(/already staff/);
+    await store.releaseStaff('p_carol', 4000);
+    await store.bindStaff(b, 'case-carol', lookup, 5000);
+    expect(await store.staffOf(b)).toEqual(['p_carol']);
+    expect(await store.staffOf(a)).toEqual([]);
+  });
+
+  it('RED (3): a location in a country with embargoed regions is held for region review', async () => {
+    const r = await assessKyb(app({ deliverySites: ['GB', 'UA'] }), deps());
+    expect(r.approvable).toBe(false);
+    expect(r.reasons).toContain('a location is in a country with embargoed regions: review the site');
+  });
+});
