@@ -8,6 +8,7 @@ import {
   REVOCATION_LIMITS,
   RevocationQueue,
   rescreenLiveCases,
+  revocationDsarSection,
 } from '../src/kyc-rescreen.js';
 
 /**
@@ -134,6 +135,21 @@ describe('re-screening live credentials', () => {
       getDek: async (c) => (c === id ? null : getDek(c)),
     });
     expect(r).toEqual({ screened: 0, flagged: 0, errors: 1 });
+  });
+
+  it('RED (TOK-COMP gap 3): a DSAR section returns the subject\'s revocation entries only', async () => {
+    const id = await verifiedCase('Testo Designado');
+    const other = await verifiedCase('Testo Otro');
+    const screener = listWith([
+      { name: 'Testo Designado', type: 'individual', programs: ['TEST'], source: 'TEST-LIST' },
+      { name: 'Testo Otro', type: 'individual', programs: ['TEST'], source: 'TEST-LIST' },
+    ]);
+    await rescreenLiveCases({ store, getDek, screener, queue, now: T0 });
+    const section = revocationDsarSection(queue);
+    expect(section.name).toBe('revocations');
+    const out = (await section.collect([id])) as { entries: { caseId: string; state: string }[] };
+    expect(out.entries.map((e) => e.caseId)).toEqual([id]);
+    expect(JSON.stringify(out)).not.toContain(other);
   });
 
   it('never logs a name', async () => {
