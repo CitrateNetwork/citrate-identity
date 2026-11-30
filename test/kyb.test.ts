@@ -1,0 +1,160 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import { newDb } from 'pg-mem';
+import { randomBytes } from 'node:crypto';
+import { loadSanctionsList } from '../src/kyc-screening.js';
+import {
+  BENEFICIAL_OWNER_THRESHOLD_BP,
+  KybStore,
+  KybValidationError,
+  assessKyb,
+  type KybApplication,
+  type PersonLookup,
+} from '../src/kyb.js';
+
+/**
+ * TOK1B I1-5: the KYB tier (T4) with beneficial ownership (ADR one-person-one-SBT section 6).
+ * Staff-operator rules are deliberately absent pending an owner ruling.
+ * Synthetic organisations and person references only.
+ */
+const KEY = randomBytes(32);
+const keySource = { keyRef: 'op://test-vault/dedup/key', getKey: async () => KEY };
+
+/** Verified, adult, person-bound KYC cases (as the I1-2 / X-1 engine would leave them). */
+const PEOPLE: Record<string, { verified: boolean; adult: boolean; personRef: string | null }> = {
+  'case-alice': { verified: true, adult: true, personRef: 'p_alice' },
+  'case-bob': { verified: true, adult: true, personRef: 'p_bob' },
+  'case-carol': { verified: true, adult: true, personRef: 'p_carol' },
+  'case-unverified': { verified: false, adult: true, personRef: null },
+  'case-unbound': { verified: true, adult: true, personRef: null },
+};
+const lookup: PersonLookup = async (caseId) => PEOPLE[caseId] ?? null;
+const screener = loadSanctionsList(
+  [{ name: 'Testco Sanctioned Holdings', type: 'entity', programs: ['TEST'], source: 'TEST-LIST' }],
+  'CSL-test',
+);
+
+function app(over: Partial<KybApplication> = {}): KybApplication {
+  return {
+    legalName: 'Testco Example Ltd',
+    jurisdiction: 'GB',
+    registrationNumber: '00000001',
+    owners: [
+      { caseId: 'case-alice', ownershipBp: 6000, control: true },
+      { caseId: 'case-bob', ownershipBp: 4000, control: false },
+    ],
+    ...over,
+  };
+}
+
+describe('assessKyb', () => {
+  let store: KybStore;
+  beforeEach(async () => {
+    store = new KybStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+  });
+  const deps = () => ({ lookupPerson: lookup, screener, keySource, store });
+
+  it('the threshold is 25% (basis points)', () => {
+    expect(BENEFICIAL_OWNER_THRESHOLD_BP).toBe(2500);
+  });
+
+  it('a complete application is held for registry review (no registry backend: fail closed)', async () => {
+    const r = await assessKyb(app(), deps());
+    expect(r.decision).toBe('needs-review');
+    expect(r.reasons).toContain('registry extract not machine-verified: human review');
+    expect(r.ultimateOwners.sort()).toEqual(['p_alice', 'p_bob']);
+    expect(r.orgTag).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it('RED I1-5: a beneficial owner who is not a verified, person-bound adult blocks approval', async () => {
+    for (const caseId of ['case-unverified', 'case-unbound', 'case-nobody']) {
+      const r = await assessKyb(app({ owners: [{ caseId, ownershipBp: 10000, control: true }] }), deps());
+      expect(r.decision).toBe('needs-review');
+      expect(r.reasons).toContain('beneficial owner not a verified, person-bound adult');
+      expect(r.approvable).toBe(false);
+    }
+  });
+
+  it('an owner under the threshold without control need not be verified', async () => {
+    const r = await assessKyb(
+      app({
+        owners: [
+          { caseId: 'case-alice', ownershipBp: 9000, control: true },
+          { caseId: 'case-unverified', ownershipBp: 1000, control: false },
+        ],
+      }),
+      deps(),
+    );
+    expect(r.approvable).toBe(true);
+    expect(r.ultimateOwners).toEqual(['p_alice']);
+  });
+
+  it('boundary: exactly 25% without control, or control with 0%, makes a beneficial owner', async () => {
+    for (const unverified of [
+      { caseId: 'case-unverified', ownershipBp: 2500, control: false },
+      { caseId: 'case-unverified', ownershipBp: 0, control: true },
+    ]) {
+      const r = await assessKyb(app({ owners: [{ caseId: 'case-alice', ownershipBp: 7500, control: false }, unverified] }), deps());
+      expect(r.approvable).toBe(false);
+      expect(r.reasons).toContain('beneficial owner not a verified, person-bound adult');
+    }
+    const under = await assessKyb(
+      app({ owners: [{ caseId: 'case-alice', ownershipBp: 7501, control: false }, { caseId: 'case-unverified', ownershipBp: 2499, control: false }] }),
+      deps(),
+    );
+    expect(under.approvable).toBe(true);
+  });
+
+  it('no owner at or over the threshold and no controlling person: held', async () => {
+    const owners = [0, 1, 2, 3, 4].map(() => ({ caseId: 'case-alice', ownershipBp: 2000, control: false }));
+    const r = await assessKyb(app({ owners }), deps());
+    expect(r.approvable).toBe(false);
+    expect(r.reasons).toContain('no beneficial owner or controlling person identified');
+  });
+
+  it('rejects malformed input', async () => {
+    await expect(assessKyb(app({ owners: [{ caseId: 'case-alice', ownershipBp: 10001, control: true }] }), deps())).rejects.toThrow(KybValidationError);
+    await expect(
+      assessKyb(app({ owners: [{ caseId: 'case-alice', ownershipBp: 6000, control: true }, { caseId: 'case-bob', ownershipBp: 6000, control: false }] }), deps()),
+    ).rejects.toThrow(/100%/);
+    await expect(assessKyb(app({ jurisdiction: 'Atlantis' }), deps())).rejects.toThrow(/jurisdiction/);
+    await expect(assessKyb(app({ registrationNumber: ' ' }), deps())).rejects.toThrow(/registration/);
+  });
+
+  it('an entity sanctions match is held and not approvable', async () => {
+    const r = await assessKyb(app({ legalName: 'Testco Sanctioned Holdings' }), deps());
+    expect(r.approvable).toBe(false);
+    expect(r.reasons.some((x) => /sanctions/.test(x))).toBe(true);
+  });
+
+  it('RED I1-5: the same organisation registered twice is refused (one org, one OrgSBT)', async () => {
+    const first = await assessKyb(app(), deps());
+    await store.record(first, 'admin-a', Date.now());
+    const again = await assessKyb(app({ legalName: 'Testco Example Limited', registrationNumber: '0000-0001' }), deps());
+    expect(again.approvable).toBe(false);
+    expect(again.reasons).toContain('organisation already registered');
+  });
+
+});
+
+describe('KybStore dual control', () => {
+  it('approval needs a second admin and an approvable assessment', async () => {
+    const store = new KybStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+    const r = await assessKyb(app(), { lookupPerson: lookup, screener, keySource, store });
+    const orgId = await store.record(r, 'admin-a', 1000);
+    await expect(store.approve(orgId, 'admin-a', 2000)).rejects.toThrow(/dual control/);
+    await store.approve(orgId, 'admin-b', 2000);
+    const org = await store.get(orgId);
+    expect(org?.status).toBe('verified');
+    expect(org?.ultimateOwners.sort()).toEqual(['p_alice', 'p_bob']);
+    expect(JSON.stringify(org)).not.toContain('Testco'); // no legal name stored in clear
+
+    const bad = await assessKyb(
+      app({ registrationNumber: '00000002', owners: [{ caseId: 'case-unbound', ownershipBp: 10000, control: true }] }),
+      { lookupPerson: lookup, screener, keySource, store },
+    );
+    const badId = await store.record(bad, 'admin-a', 3000);
+    await expect(store.approve(badId, 'admin-b', 4000)).rejects.toThrow(/not approvable/);
+  });
+});
