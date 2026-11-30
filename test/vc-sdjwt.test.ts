@@ -47,6 +47,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'citrate-vc-test', privateKey: k.issuer.privateKey },
       status: { list, uri: `${ISS}/credentials/status/1` },
       now: NOW,
+      purpose: 'kyc',
     });
     expect(sdJwt.endsWith('~')).toBe(true);
     const [jwt] = sdJwt.split('~');
@@ -74,6 +75,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/credentials/status/1` },
       now: NOW,
+      purpose: 'kyc',
     });
     const [jwt, ...rest] = sdJwt.split('~');
     const disclosures = rest.filter(Boolean);
@@ -100,6 +102,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc',
     });
     const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
     expect(v.claims).toMatchObject({ verified: true, adult: true, unique_person: true });
@@ -118,6 +121,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc',
     });
     const { payload } = await jwtVerify(sdJwt.split('~')[0], k.issuer.publicKey);
     expect(payload.exp).toBe(Math.floor(short / 1000));
@@ -130,6 +134,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc' as const,
     };
     await expect(issueKycAttestation({ ...base, facts: facts({ adult: 'unknown' }) })).rejects.toThrow(VcIssueError);
     await expect(issueKycAttestation({ ...base, facts: facts({ adult: 'minor' }) })).rejects.toThrow(/adult/);
@@ -145,6 +150,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc',
     });
     const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
     expect(v.claims).not.toHaveProperty('unique_person');
@@ -157,6 +163,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc' as const,
     };
     // A manual approval leaves no case-person link: never an SBT-path credential.
     await expect(issueKycAttestation({ ...base, facts: facts({ personBound: false }), purpose: 'sbt' })).rejects.toThrow(/deduplicated person/);
@@ -172,6 +179,7 @@ describe('issueKycAttestation', () => {
       issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
       status: { list: new StatusList(16), uri: `${ISS}/s/1` },
       now: NOW,
+      purpose: 'kyc' as const,
     };
     await expect(issueKycAttestation({ ...base, holderJwk: k.holderPrivJwk })).rejects.toThrow(/private/);
     await expect(issueKycAttestation({ ...base, holderJwk: ed })).rejects.toThrow(/P-256/);
