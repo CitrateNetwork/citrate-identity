@@ -11,8 +11,7 @@ status: session-journal
 ## What this session did
 I2-3: the attestor client for AttestorRegistry (citrate-chain#521), red tests first, in
 `src/attestor/`. I2-5: the threshold OPRF dedup-tag ADR (citrate-federation#751) with a
-test-only prototype (identity#77). I1-6: operator agreement drafts for counsel
-(citrate-compliance#19).
+test-only prototype (identity#77). I1-6: operator agreement drafts (private).
 
 ## What was not obvious
 - **The chain is the idempotency key.** The registry cannot recompute Poseidon, but it keeps
@@ -37,5 +36,4 @@ test-only prototype (identity#77). I1-6: operator agreement drafts for counsel
 
 ## Next
 KMS signing backend (owner, I1-3); wiring the client into the KYC decision path behind a flag
-with a flush schedule; the OPRF server component and the NIST profile row for it; counsel review
-of the operator agreements.
+with a flush schedule; the OPRF server component and the NIST profile row for it.
