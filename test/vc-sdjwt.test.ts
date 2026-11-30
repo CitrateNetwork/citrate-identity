@@ -4,6 +4,7 @@ import { inflateSync } from 'node:zlib';
 import { decodeProtectedHeader, exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import {
   KYC_ATTESTATION_VCT,
+  SD_DIGEST_COUNT,
   VcIssueError,
   issueKycAttestation,
   verifyIssuedSdJwt,
@@ -81,7 +82,9 @@ describe('issueKycAttestation', () => {
     const disclosures = rest.filter(Boolean);
     const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8'));
     const digests = disclosures.map((d) => createHash('sha256').update(d, 'ascii').digest('base64url'));
-    expect([...payload._sd].sort()).toEqual([...digests].sort());
+    // Every disclosure is in _sd; the rest are decoys (fixed length, SD-JWT section 4.2.5).
+    for (const d of digests) expect(payload._sd).toContain(d);
+    expect(payload._sd).toHaveLength(SD_DIGEST_COUNT);
     const decoded = disclosures.map((d) => JSON.parse(Buffer.from(d, 'base64url').toString('utf8')) as [string, string, unknown]);
     const claims = Object.fromEntries(decoded.map(([, name, value]) => [name, value]));
     expect(Object.keys(claims).sort()).toEqual(['adult', 'expires_at', 'level', 'unique_person', 'verified', 'verified_at']);
@@ -171,6 +174,51 @@ describe('issueKycAttestation', () => {
     expect((await verifyIssuedSdJwt(ok.sdJwt, k.issuer.publicKey)).claims.unique_person).toBe(true);
   });
 
+  it('RED (TOK-REV-3 1): _sd has a fixed length, so it does not reveal which claims exist', async () => {
+    const k = await keys();
+    const base = {
+      holderJwk: k.holderJwk,
+      issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
+      status: { list: new StatusList(1 << 12), uri: `${ISS}/s/1` },
+      now: NOW,
+      purpose: 'kyc' as const,
+    };
+    const sdLen = async (personBound: boolean) => {
+      const { sdJwt } = await issueKycAttestation({ ...base, facts: facts({ personBound }) });
+      return (JSON.parse(Buffer.from(sdJwt.split('~')[0].split('.')[1], 'base64url').toString('utf8'))._sd as string[]).length;
+    };
+    expect(await sdLen(true)).toBe(await sdLen(false));
+  });
+
+  it('TOK-REV-3 4: disclosed dates are calendar dates, not timestamps', async () => {
+    const k = await keys();
+    const { sdJwt } = await issueKycAttestation({
+      facts: facts(),
+      holderJwk: k.holderJwk,
+      issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
+      status: { list: new StatusList(16), uri: `${ISS}/s/1` },
+      now: NOW,
+      purpose: 'kyc',
+    });
+    const { claims } = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
+    expect(claims.verified_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(claims.expires_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
+  it('RED (TOK-REV-3 5): the self-check rejects a repeated disclosure', async () => {
+    const k = await keys();
+    const { sdJwt } = await issueKycAttestation({
+      facts: facts(),
+      holderJwk: k.holderJwk,
+      issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
+      status: { list: new StatusList(16), uri: `${ISS}/s/1` },
+      now: NOW,
+      purpose: 'kyc',
+    });
+    const [jwt, first] = sdJwt.split('~');
+    await expect(verifyIssuedSdJwt(`${jwt}~${first}~${first}~`, k.issuer.publicKey)).rejects.toThrow(/repeated/);
+  });
+
   it('refuses a holder key that is not a P-256 public key', async () => {
     const k = await keys();
     const ed = await exportJWK((await generateKeyPair('EdDSA')).publicKey);
@@ -209,10 +257,19 @@ describe('StatusList (IETF token status list, 1 bit)', () => {
     expect(() => list.revoke(5)).toThrow(/range/);
   });
 
+  it('RED (TOK-REV-3 2): indexes are random, not issuance order', () => {
+    const list = new StatusList(1 << 16);
+    const got = Array.from({ length: 10 }, () => list.allocate());
+    const consecutive = got.every((v, i) => i === 0 || v === got[i - 1] + 1);
+    expect(consecutive).toBe(false);
+    expect(new Set(got).size).toBe(10);
+  });
+
   it('encodes LSB-first, zlib-compressed, and signs as a statuslist+jwt', async () => {
     const { privateKey, publicKey } = await generateKeyPair('ES256');
     const list = new StatusList(16);
-    for (let i = 0; i < 10; i++) list.allocate();
+    const all = Array.from({ length: 16 }, () => list.allocate()); // fill: every index allocated
+    expect([...all].sort((a, b) => a - b)).toEqual([...Array(16).keys()]);
     list.revoke(1);
     list.revoke(9);
     const token = await list.toToken({ sub: `${ISS}/s/1`, kid: 'k', privateKey, now: NOW, ttlSeconds: 3600 });
