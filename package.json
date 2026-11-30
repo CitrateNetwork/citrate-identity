@@ -26,6 +26,7 @@
     "nodemailer": "^10.0.15",
     "oidc-provider": "^8.5.3",
     "pg": "^8.21.0",
+    "poseidon-lite": "0.3.0",
     "qrcode": "^1.5.4",
     "siwe": "^3.0.0",
     "viem": "^2.52.0"
