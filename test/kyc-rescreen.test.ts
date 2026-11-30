@@ -108,6 +108,15 @@ describe('re-screening live credentials', () => {
     expect((await queue.get(id))?.state).toBe('published');
   });
 
+  it('a decided case cannot be decided again', async () => {
+    const id = await verifiedCase('Testo Designado');
+    const screener = listWith([{ name: 'Testo Designado', type: 'individual', programs: ['TEST'], source: 'TEST-LIST' }]);
+    await rescreenLiveCases({ store, getDek, screener, queue, now: T0 });
+    await queue.decide(id, 'revoke', 'admin-a', T0 + H);
+    await expect(queue.decide(id, 'clear', 'admin-b', T0 + 2 * H)).rejects.toThrow(/not a flagged case/);
+    expect((await queue.get(id))?.state).toBe('revoke-decided');
+  });
+
   it('a cleared flag closes without a revocation', async () => {
     const id = await verifiedCase('Testo Designado');
     const screener = listWith([{ name: 'Testo Designado', type: 'individual', programs: ['TEST'], source: 'TEST-LIST' }]);

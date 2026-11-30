@@ -106,19 +106,20 @@ export class RevocationQueue {
     return true;
   }
 
+  /** Adjudicate a flagged case. The state guard in the UPDATE makes a concurrent second decision a no-op. */
   async decide(caseId: string, outcome: 'revoke' | 'clear', actor: string, now: number): Promise<void> {
     const item = await this.get(caseId);
     if (!item || item.state !== 'flagged') throw new Error(`kyc-rescreen: ${caseId} is not a flagged case`);
     if (outcome === 'clear') {
       await this.pool.query(
-        `UPDATE kyc_revocations SET state = 'cleared', decided_at = $2, decided_by = $3 WHERE case_id = $1`,
+        `UPDATE kyc_revocations SET state = 'cleared', decided_at = $2, decided_by = $3 WHERE case_id = $1 AND state = 'flagged'`,
         [caseId, now, actor],
       );
       return;
     }
     await this.pool.query(
       `UPDATE kyc_revocations SET state = 'revoke-decided', decided_at = $2, decided_by = $3, publish_by = $4
-       WHERE case_id = $1`,
+       WHERE case_id = $1 AND state = 'flagged'`,
       [caseId, now, actor, now + REVOCATION_LIMITS.publicationMs],
     );
   }
@@ -127,7 +128,7 @@ export class RevocationQueue {
   async markPublished(caseId: string, now: number): Promise<void> {
     const item = await this.get(caseId);
     if (!item || item.state !== 'revoke-decided') throw new Error(`kyc-rescreen: ${caseId} is not a decided revocation`);
-    await this.pool.query(`UPDATE kyc_revocations SET state = 'published', published_at = $2 WHERE case_id = $1`, [
+    await this.pool.query(`UPDATE kyc_revocations SET state = 'published', published_at = $2 WHERE case_id = $1 AND state = 'revoke-decided'`, [
       caseId,
       now,
     ]);
