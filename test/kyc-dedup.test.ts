@@ -138,11 +138,13 @@ describe('key by reference only', () => {
 
 describe('DedupGate (one person, one credential)', () => {
   let index: DedupIndex;
+  let pool: { query(sql: string): Promise<{ rows: unknown[] }> };
   const secrets = new Map<string, string>();
 
   beforeEach(async () => {
     const pg = newDb().adapters.createPg();
-    index = new DedupIndex(new pg.Pool());
+    pool = new pg.Pool();
+    index = new DedupIndex(pool as never);
     await index.ensureSchema();
     secrets.clear();
   });
@@ -207,6 +209,37 @@ describe('DedupGate (one person, one credential)', () => {
     expect(again.personId).toBe(first.personId);
   });
 
+  it('RED (review H): two concurrent renewals by one holder admit at most one', async () => {
+    const g = gate();
+    const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
+    const [c1, c2] = [commit('sA'), commit('sA')];
+    const [v1, v2] = await Promise.all([
+      g.check({ documents: [A_ID_CARD], newCommitment: c1, continuityProof: 'fixture-proof' }),
+      g.check({ documents: [A_ID_CARD], newCommitment: c2, continuityProof: 'fixture-proof' }),
+    ]);
+    expect([v1.outcome, v2.outcome]).toEqual(['renewal', 'renewal']);
+    const r1 = await g.commit(v1, Date.now());
+    const r2 = await g.commit(v2, Date.now());
+    expect([r1.outcome, r2.outcome].filter((o) => o === 'renewal')).toHaveLength(1);
+    expect(r2.outcome).toBe('refused');
+    expect(r2.reason).toBe('conflicting-records');
+    expect((await index.getPerson(first.personId!))?.commitment).toBe(c1);
+  });
+
+  it('RED (review H): a revocation between check and commit refuses the renewal', async () => {
+    const g = gate();
+    const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
+    const v = await g.check({ documents: [A_ID_CARD], newCommitment: commit('sA'), continuityProof: 'fixture-proof' });
+    expect(v.outcome).toBe('renewal');
+    await index.markRevoked(first.personId!, Date.now());
+    const r = await g.commit(v, Date.now());
+    expect(r.outcome).toBe('refused');
+    expect(r.reason).toBe('person-revoked');
+    // Nothing from the refused renewal stays bound.
+    const nid = dedupTags([A_ID_CARD], KEY).find((t) => t.kind === 'national_id')!.tag;
+    expect((await index.lookup([nid])).size).toBe(0);
+  });
+
   it('fails closed without a continuity verifier (ID-S3 not built yet)', async () => {
     const withV = gate();
     await withV.commit(await withV.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
@@ -262,6 +295,16 @@ describe('DedupGate (one person, one credential)', () => {
     expect(r2.reason).toBe('duplicate-person');
   });
 
+  it('review H (a): concurrent first-time cases with shared tags in opposite order: one binds', async () => {
+    const g = gate();
+    const nidOnly = { nationalId: A_ID_CARD.nationalId };
+    const nameDob = { name: A_ID_CARD.name, dob: A_ID_CARD.dob };
+    const v1 = await g.check({ documents: [nidOnly, nameDob] }); // tags: national_id, name_dob
+    const v2 = await g.check({ documents: [nameDob, nidOnly] }); // tags: name_dob, national_id
+    const results = await Promise.all([g.commit(v1, Date.now()), g.commit(v2, Date.now())]);
+    expect(results.filter((r) => r.outcome === 'new-person')).toHaveLength(1);
+  });
+
   it('a revoked person cannot be re-admitted through the dedup gate', async () => {
     const g = gate();
     const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
@@ -278,7 +321,9 @@ describe('DedupGate (one person, one credential)', () => {
     await g.check({ documents: [A_ID_CARD] });
     const logged = spies.flatMap((s) => s.mock.calls.flat().map(String)).join(' ').toLowerCase();
     spies.forEach((s) => s.mockRestore());
-    const rows = JSON.stringify(await index.dumpForTest()).toLowerCase();
+    const all: unknown[] = [];
+    for (const t of ['kyc_dedup_persons', 'kyc_dedup_tags', 'kyc_dedup_issuers']) all.push(...(await pool.query(`SELECT * FROM ${t}`)).rows);
+    const rows = JSON.stringify(all).toLowerCase();
     for (const s of ['zofia', 'kowal', '1991-04-17', '910417', '91041700001', 'xt0000001']) {
       expect(logged).not.toContain(s);
       expect(rows).not.toContain(s);
