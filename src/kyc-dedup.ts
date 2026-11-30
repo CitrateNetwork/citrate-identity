@@ -273,19 +273,33 @@ export class DedupIndex {
     return personId;
   }
 
-  /** Insert tags for a person. Returns the tags that were already bound to someone else. */
-  async bindTags(personId: string, tags: DedupTag[], now: number): Promise<string[]> {
-    const taken: string[] = [];
-    for (const t of tags) {
+  /**
+   * Bind tags to a person in sorted tag order, stopping at the first tag someone else holds.
+   * Sorted order means two concurrent cases for one person race on the same first shared
+   * tag, so one of them wins everything instead of each winning one tag and both being
+   * refused. Returns the conflicting tag (if any) and the tags this call newly bound, so a
+   * caller can undo exactly those.
+   */
+  async bindTags(personId: string, tags: DedupTag[], now: number): Promise<{ taken: string[]; inserted: string[] }> {
+    const inserted: string[] = [];
+    for (const t of [...tags].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0))) {
+      if ((await this.lookup([t.tag])).get(t.tag) === personId) continue; // already this person's
       await this.pool.query(
         'INSERT INTO kyc_dedup_tags (tag, kind, person_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (tag) DO NOTHING',
         [t.tag, t.kind, personId, now],
       );
       // The primary key decides the race; read back the owner instead of trusting rowCount.
-      const owner = (await this.lookup([t.tag])).get(t.tag);
-      if (owner !== personId) taken.push(t.tag);
+      if ((await this.lookup([t.tag])).get(t.tag) !== personId) return { taken: [t.tag], inserted };
+      inserted.push(t.tag);
     }
-    return taken;
+    return { taken: [], inserted };
+  }
+
+  /** Remove tags this person holds (undo of a refused bind). */
+  async unbindTags(personId: string, tags: string[]): Promise<void> {
+    for (const tag of tags) {
+      await this.pool.query('DELETE FROM kyc_dedup_tags WHERE tag = $1 AND person_id = $2', [tag, personId]);
+    }
   }
 
   async bindIssuers(personId: string, issuers: string[]): Promise<void> {
@@ -297,12 +311,18 @@ export class DedupIndex {
     }
   }
 
-  async setCommitment(personId: string, commitment: string, now: number): Promise<void> {
-    await this.pool.query('UPDATE kyc_dedup_persons SET commitment = $2, updated_at = $3 WHERE person_id = $1', [
-      personId,
-      commitment,
-      now,
-    ]);
+  /**
+   * Compare-and-swap the holder commitment: succeeds only if the person is still live and
+   * still holds `prior`. Two renewals checked against the same prior cannot both succeed,
+   * and a revocation after the check makes the swap fail.
+   */
+  async swapCommitment(personId: string, prior: string, next: string, now: number): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE kyc_dedup_persons SET commitment = $3, updated_at = $4
+       WHERE person_id = $1 AND status = 'live' AND commitment = $2 RETURNING person_id`,
+      [personId, prior, next, now],
+    );
+    return r.rows.length === 1;
   }
 
   async markRevoked(personId: string, now: number): Promise<void> {
@@ -333,15 +353,6 @@ export class DedupIndex {
     await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_persons WHERE person_id = $1', [personId]);
   }
-
-  /** Test seam: every stored row (used to prove no plaintext attribute is stored). */
-  async dumpForTest(): Promise<unknown[]> {
-    const out: unknown[] = [];
-    for (const t of ['kyc_dedup_persons', 'kyc_dedup_tags', 'kyc_dedup_issuers', 'kyc_dedup_case_links']) {
-      out.push(...(await this.pool.query(`SELECT * FROM ${t}`)).rows);
-    }
-    return out;
-  }
 }
 
 // ── gate ──────────────────────────────────────────────────────────────────────
@@ -369,6 +380,8 @@ export interface DedupVerdict {
   tags: DedupTag[];
   issuers: string[];
   newCommitment?: string;
+  /** Renewal only: the commitment the continuity proof was checked against (for the CAS). */
+  priorCommitment?: string;
 }
 
 export class DedupGate {
@@ -427,7 +440,7 @@ export class DedupGate {
       proof: input.continuityProof,
     });
     if (!ok) return { ...base, outcome: 'refused', reason: 'renewal-secret-mismatch', personId };
-    return { ...base, outcome: 'renewal', personId };
+    return { ...base, outcome: 'renewal', personId, priorCommitment: person.commitment };
   }
 
   /**
@@ -444,15 +457,25 @@ export class DedupGate {
 
   private async bind(v: DedupVerdict, now: number): Promise<DedupVerdict> {
     const { index } = this.deps;
-    if (v.outcome === 'renewal' && v.personId) {
-      const taken = await index.bindTags(v.personId, v.tags, now);
-      if (taken.length > 0) return { ...v, outcome: 'refused', reason: 'conflicting-records' };
-      await index.bindIssuers(v.personId, v.issuers);
-      if (v.newCommitment) await index.setCommitment(v.personId, v.newCommitment, now);
+    if (v.outcome === 'renewal') {
+      const { personId, priorCommitment, newCommitment } = v;
+      if (!personId || !priorCommitment || !newCommitment) return { ...v, outcome: 'refused', reason: 'conflicting-records' };
+      // Compare-and-swap FIRST: a concurrent renewal or a revocation since check() fails here.
+      if (!(await index.swapCommitment(personId, priorCommitment, newCommitment, now))) {
+        const p = await index.getPerson(personId);
+        return { ...v, outcome: 'refused', reason: p?.status === 'revoked' ? 'person-revoked' : 'conflicting-records' };
+      }
+      const { taken, inserted } = await index.bindTags(personId, v.tags, now);
+      if (taken.length > 0) {
+        await index.unbindTags(personId, inserted);
+        await index.swapCommitment(personId, newCommitment, priorCommitment, now); // undo the swap
+        return { ...v, outcome: 'refused', reason: 'conflicting-records' };
+      }
+      await index.bindIssuers(personId, v.issuers);
       return v;
     }
     const personId = await index.createPerson(v.newCommitment, now);
-    const taken = await index.bindTags(personId, v.tags, now);
+    const { taken } = await index.bindTags(personId, v.tags, now);
     if (taken.length > 0) {
       const owner = (await index.lookup(taken)).values().next().value as string | undefined;
       await index.erasePerson(personId);
