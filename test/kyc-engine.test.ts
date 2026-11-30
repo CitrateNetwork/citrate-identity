@@ -25,7 +25,8 @@ const SANCTIONS: SanctionsEntry[] = [
 ];
 const passLiveness: LivenessAnalyzer = { async analyze() { return { pass: true, confidence: 0.99 }; } };
 const failLiveness: LivenessAnalyzer = { async analyze() { return { pass: false, confidence: 0.95, reason: 'presentation attack' }; } };
-const okDoc: DocumentAnalyzer = { async analyze() { return { authentic: true, extracted: {} }; } };
+// TOK1B X-1: an adult document date of birth, so these cases can still auto-verify.
+const okDoc: DocumentAnalyzer = { async analyze() { return { authentic: true, extracted: { dob: '1990-01-01' } }; } };
 
 describe('VerificationEngine (VERI-S3)', () => {
   let store: KycCaseStore;
