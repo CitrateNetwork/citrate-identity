@@ -18,9 +18,25 @@
  * keeps nothing: it stores case ids, states and deadlines only, and logs counts only.
  */
 
+import { createHash } from 'node:crypto';
 import type { KycCaseStore, PgLike } from './kyc-cases-pg.js';
 import { openField } from './kyc-crypto.js';
-import type { SanctionsScreener } from './kyc-screening.js';
+import type { SanctionsEntry, SanctionsScreener } from './kyc-screening.js';
+
+export class RescreenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RescreenError';
+  }
+}
+
+/** Fingerprint of a public LIST entry (never of the member): which entries a decision saw. */
+function entryFingerprint(e: SanctionsEntry): string {
+  return createHash('sha256')
+    .update(`${e.source}\x1f${e.name}\x1f${e.dob ?? ''}\x1f${[...e.programs].sort().join(',')}`)
+    .digest('base64url')
+    .slice(0, 22);
+}
 
 const H = 3600_000;
 
@@ -66,13 +82,18 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS kyc_revocations (
   decided_at    bigint,
   decided_by    text,
   publish_by    bigint,
-  published_at  bigint
+  published_at  bigint,
+  match_fp      text NOT NULL DEFAULT '[]'
 )`;
 
 const n = (v: unknown): number | undefined => (v == null ? undefined : Number(v));
 
 export class RevocationQueue {
-  constructor(private readonly pool: PgLike) {}
+  /** `cases` is the case store: a revoke decision takes the case out of `verified` at once. */
+  constructor(
+    private readonly pool: PgLike,
+    private readonly cases: Pick<KycCaseStore, 'setStatus'>,
+  ) {}
 
   async ensureSchema(): Promise<void> {
     await this.pool.query(SCHEMA);
@@ -95,43 +116,66 @@ export class RevocationQueue {
     };
   }
 
-  /** Flag a case once. Returns false if it was already in the queue (deadline unchanged). */
-  async flag(caseId: string, reason: string, now: number): Promise<boolean> {
-    if (await this.get(caseId)) return false;
-    await this.pool.query(
-      `INSERT INTO kyc_revocations (case_id, state, reason, flagged_at, adjudicate_by)
-       VALUES ($1, 'flagged', $2, $3, $4) ON CONFLICT (case_id) DO NOTHING`,
-      [caseId, reason, now, now + REVOCATION_LIMITS.adjudicationMs],
+  /**
+   * Flag a case. Idempotent while a flag is open (deadline unchanged). A CLEARED case is
+   * flagged again only when the match includes a list entry the cleared decision did not see
+   * (fingerprints of list entries, never of the member). Returns true when a flag was raised.
+   */
+  async flag(caseId: string, reason: string, now: number, fingerprints: string[] = []): Promise<boolean> {
+    const fp = JSON.stringify([...new Set(fingerprints)].sort());
+    const item = await this.get(caseId);
+    if (!item) {
+      await this.pool.query(
+        `INSERT INTO kyc_revocations (case_id, state, reason, flagged_at, adjudicate_by, match_fp)
+         VALUES ($1, 'flagged', $2, $3, $4, $5) ON CONFLICT (case_id) DO NOTHING`,
+        [caseId, reason, now, now + REVOCATION_LIMITS.adjudicationMs, fp],
+      );
+      return true;
+    }
+    if (item.state !== 'cleared') return false;
+    const r = await this.pool.query('SELECT match_fp FROM kyc_revocations WHERE case_id = $1', [caseId]);
+    const seen = new Set(JSON.parse(String((r.rows[0] as { match_fp: string }).match_fp)) as string[]);
+    if (fingerprints.every((f) => seen.has(f))) return false;
+    const u = await this.pool.query(
+      `UPDATE kyc_revocations SET state = 'flagged', reason = $2, flagged_at = $3, adjudicate_by = $4, match_fp = $5,
+         decided_at = NULL, decided_by = NULL
+       WHERE case_id = $1 AND state = 'cleared' RETURNING case_id`,
+      [caseId, reason, now, now + REVOCATION_LIMITS.adjudicationMs, fp],
     );
-    return true;
+    return u.rows.length === 1;
   }
 
   /** Adjudicate a flagged case. The state guard in the UPDATE makes a concurrent second decision a no-op. */
   async decide(caseId: string, outcome: 'revoke' | 'clear', actor: string, now: number): Promise<void> {
     const item = await this.get(caseId);
     if (!item || item.state !== 'flagged') throw new Error(`kyc-rescreen: ${caseId} is not a flagged case`);
-    if (outcome === 'clear') {
-      await this.pool.query(
-        `UPDATE kyc_revocations SET state = 'cleared', decided_at = $2, decided_by = $3 WHERE case_id = $1 AND state = 'flagged'`,
-        [caseId, now, actor],
-      );
-      return;
-    }
-    await this.pool.query(
-      `UPDATE kyc_revocations SET state = 'revoke-decided', decided_at = $2, decided_by = $3, publish_by = $4
-       WHERE case_id = $1 AND state = 'flagged'`,
-      [caseId, now, actor, now + REVOCATION_LIMITS.publicationMs],
-    );
+    const r =
+      outcome === 'clear'
+        ? await this.pool.query(
+            `UPDATE kyc_revocations SET state = 'cleared', decided_at = $2, decided_by = $3
+             WHERE case_id = $1 AND state = 'flagged' RETURNING case_id`,
+            [caseId, now, actor],
+          )
+        : await this.pool.query(
+            `UPDATE kyc_revocations SET state = 'revoke-decided', decided_at = $2, decided_by = $3, publish_by = $4
+             WHERE case_id = $1 AND state = 'flagged' RETURNING case_id`,
+            [caseId, now, actor, now + REVOCATION_LIMITS.publicationMs],
+          );
+    // A concurrent decision got there first: this one did not stand.
+    if (r.rows.length !== 1) throw new Error(`kyc-rescreen: ${caseId} was decided concurrently; this decision did not apply`);
+    // A revoked person stops being a live credential now, not at publication (no new export).
+    if (outcome === 'revoke') await this.cases.setStatus(caseId, 'revoked');
   }
 
   /** Record that the revocation reached the ledger (the I2-3 attestor client calls this). */
   async markPublished(caseId: string, now: number): Promise<void> {
     const item = await this.get(caseId);
     if (!item || item.state !== 'revoke-decided') throw new Error(`kyc-rescreen: ${caseId} is not a decided revocation`);
-    await this.pool.query(`UPDATE kyc_revocations SET state = 'published', published_at = $2 WHERE case_id = $1 AND state = 'revoke-decided'`, [
-      caseId,
-      now,
-    ]);
+    const r = await this.pool.query(
+      `UPDATE kyc_revocations SET state = 'published', published_at = $2 WHERE case_id = $1 AND state = 'revoke-decided' RETURNING case_id`,
+      [caseId, now],
+    );
+    if (r.rows.length !== 1) throw new Error(`kyc-rescreen: ${caseId} was published concurrently`);
   }
 
   /** Every case past a stage deadline. Ids and deadlines only. */
@@ -160,10 +204,15 @@ export async function rescreenLiveCases(deps: {
   store: KycCaseStore;
   getDek: (caseId: string) => Promise<Buffer | null>;
   screener: SanctionsScreener;
+  /** Snapshot metadata (`kyc-sanctions.ts` sanctionsStatus): an empty or stale list is refused. */
+  list: { count: number; ingestedAt: number; version: string };
   queue: RevocationQueue;
   now: number;
 }): Promise<{ screened: number; flagged: number; errors: number }> {
-  const { store, getDek, screener, queue, now } = deps;
+  const { store, getDek, screener, queue, now, list } = deps;
+  // Fail closed: screening against an empty or stale list would report every member clean.
+  if (list.count <= 0) throw new RescreenError('sanctions list is empty; re-screen refused');
+  if (now - list.ingestedAt > REVOCATION_LIMITS.listStaleMs) throw new RescreenError('sanctions list is stale; re-screen refused');
   let screened = 0;
   let flagged = 0;
   let errors = 0;
@@ -179,7 +228,8 @@ export async function rescreenLiveCases(deps: {
       const r = screener.screen({ name: identity.name ?? '', nationality: identity.nationality, dob: identity.dob }, now);
       screened++;
       if (r.hits.length > 0 && (r.result === 'hit' || r.result === 'review')) {
-        if (await queue.flag(caseId, r.result === 'hit' ? 'sanctions-hit' : 'sanctions-weak-match', now)) flagged++;
+        const fps = r.hits.map((h) => entryFingerprint(h.entry));
+        if (await queue.flag(caseId, r.result === 'hit' ? 'sanctions-hit' : 'sanctions-weak-match', now, fps)) flagged++;
       }
     } catch {
       errors++;

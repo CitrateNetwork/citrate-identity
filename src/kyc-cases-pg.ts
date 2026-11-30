@@ -31,7 +31,8 @@ export interface PgLike {
   end?(): Promise<void>;
 }
 
-export type CaseStatus = 'created' | 'pending' | 'verified' | 'rejected';
+/** `revoked`: a verified credential revoked after re-screening (TOK1B X-2); never live again. */
+export type CaseStatus = 'created' | 'pending' | 'verified' | 'rejected' | 'revoked';
 export type CaseDecision = 'verified' | 'rejected' | 'needs-review';
 export type EvidenceKind = 'document' | 'document-back' | 'liveness' | 'selfie' | 'other';
 

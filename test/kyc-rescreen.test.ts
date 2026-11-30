@@ -178,7 +178,7 @@ describe('re-screening live credentials', () => {
       { name: 'Testo Designad', type: 'individual', programs: ['TEST'], source: 'TEST-LIST' },
       { name: 'Testo Designado', dob: '1980-05-05', type: 'individual', programs: ['TEST2'], source: 'TEST-LIST' },
     ]);
-    const r = await rescreenLiveCases({ store, getDek, screener: strong, queue, list: FRESH, now: T0 + 48 * H });
+    const r = await rescreenLiveCases({ store, getDek, screener: strong, queue, list: { ...FRESH, ingestedAt: T0 + 47 * H }, now: T0 + 48 * H });
     expect(r.flagged).toBe(1);
     const item = await queue.get(id);
     expect(item?.state).toBe('flagged');
