@@ -15,6 +15,14 @@
  *   - an unavailable or insufficient check: one reviewer (it re-runs once fixed).
  * The applicant can never decide their own contest. No free text is stored: the contest
  * carries a code, and the reviewer contacts the applicant through the case.
+ *
+ * The code is NEVER taken from the caller: the engine records each refusal with
+ * `recordRefusal(caseId, subject, code)` and `file()` reads it back, so an applicant cannot
+ * re-label a two-reviewer or non-overturnable hold as a one-reviewer one.
+ * Identities: `subject` and `Reviewer.sub` are OIDC subjects (the case's `externalUserId`);
+ * `Reviewer.id` is the admin principal (the `actor` of admin actions).
+ * Applying an overturn: the one place that changes the case on an overturned contest must call
+ * `isOverturned()`, which re-checks the reviewer rule from the stored row.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -75,6 +83,26 @@ export interface Contest {
   decidedAt?: number;
 }
 
+export interface Reviewer {
+  /** Admin principal id. */
+  id: string;
+  /** The reviewer's own OIDC subject, when they have one (a reviewer may never decide their own case). */
+  sub?: string;
+}
+
+const SCHEMA_REFUSALS = `CREATE TABLE IF NOT EXISTS kyc_refusals (
+  case_id     text PRIMARY KEY,
+  subject     text NOT NULL,
+  code        text NOT NULL,
+  recorded_at bigint NOT NULL
+)`;
+
+/** One row per case with an open contest: the primary key enforces one open contest per case. */
+const SCHEMA_OPEN = `CREATE TABLE IF NOT EXISTS kyc_contest_open (
+  case_id    text PRIMARY KEY,
+  contest_id text NOT NULL
+)`;
+
 const SCHEMA = `CREATE TABLE IF NOT EXISTS kyc_contests (
   contest_id     text PRIMARY KEY,
   case_id        text NOT NULL,
@@ -94,6 +122,20 @@ export class ContestStore {
 
   async ensureSchema(): Promise<void> {
     await this.pool.query(SCHEMA);
+    await this.pool.query(SCHEMA_REFUSALS);
+    await this.pool.query(SCHEMA_OPEN);
+  }
+
+  /** The engine records a coded refusal for a case (latest wins). */
+  async recordRefusal(caseId: string, subject: string, code: RefusalCode, now: number): Promise<void> {
+    if (!(code in REFUSAL_CODES)) throw new ContestError(`unknown refusal code ${String(code)}`);
+    await this.pool.query('DELETE FROM kyc_refusals WHERE case_id = $1', [caseId]);
+    await this.pool.query('INSERT INTO kyc_refusals (case_id, subject, code, recorded_at) VALUES ($1, $2, $3, $4)', [
+      caseId,
+      subject,
+      code,
+      now,
+    ]);
   }
 
   private async row(contestId: string): Promise<(Contest & { applicant: string }) | null> {
@@ -113,28 +155,45 @@ export class ContestStore {
     };
   }
 
-  /** The applicant (case subject) asks for a human decision on a coded refusal. */
-  async file(caseId: string, applicant: string, code: RefusalCode, now: number): Promise<Contest> {
-    if (!(code in REFUSAL_CODES)) throw new ContestError(`unknown refusal code ${String(code)}`);
-    const open = await this.pool.query(
-      `SELECT contest_id FROM kyc_contests WHERE case_id = $1 AND state IN ('open', 'overturn-proposed')`,
-      [caseId],
-    );
-    if (open.rows.length > 0) throw new ContestError('a contest is already open for this case');
+  /** The case subject asks for a human decision on the case's RECORDED refusal. */
+  async file(caseId: string, applicant: string, now: number): Promise<Contest> {
+    const rr = await this.pool.query('SELECT subject, code FROM kyc_refusals WHERE case_id = $1', [caseId]);
+    const refusal = rr.rows[0] as { subject: string; code: string } | undefined;
+    if (!refusal) throw new ContestError('no recorded refusal for this case');
+    if (String(refusal.subject) !== applicant) throw new ContestError('only the case subject can contest');
     const contestId = `contest_${randomUUID()}`;
+    await this.pool.query('INSERT INTO kyc_contest_open (case_id, contest_id) VALUES ($1, $2) ON CONFLICT (case_id) DO NOTHING', [
+      caseId,
+      contestId,
+    ]);
+    const owner = await this.pool.query('SELECT contest_id FROM kyc_contest_open WHERE case_id = $1', [caseId]);
+    if (String((owner.rows[0] as { contest_id: string }).contest_id) !== contestId) {
+      throw new ContestError('a contest is already open for this case');
+    }
     await this.pool.query(
       `INSERT INTO kyc_contests (contest_id, case_id, applicant, code, state, filed_at) VALUES ($1, $2, $3, $4, 'open', $5)`,
-      [contestId, caseId, applicant, code, now],
+      [contestId, caseId, applicant, String(refusal.code), now],
     );
     return (await this.row(contestId))!;
   }
 
+  /** True only for a stored, rule-conformant overturn (two distinct reviewers where required). */
+  async isOverturned(contestId: string): Promise<boolean> {
+    const c = await this.row(contestId);
+    if (!c || c.state !== 'overturned') return false;
+    const rule = REFUSAL_CODES[c.code];
+    if (!rule.overturnable) return false;
+    if (rule.reviewersToOverturn === 2) return !!c.firstReviewer && !!c.decidedBy && c.firstReviewer !== c.decidedBy;
+    return true;
+  }
+
   /** A reviewer decides. Overturning a one-person hold takes two distinct reviewers. */
-  async decide(contestId: string, reviewer: string, outcome: 'overturn' | 'uphold', now: number): Promise<Contest> {
+  async decide(contestId: string, who: Reviewer, outcome: 'overturn' | 'uphold', now: number): Promise<Contest> {
     const c = await this.row(contestId);
     if (!c) throw new ContestError('contest not found');
     if (!OPEN_STATES.includes(c.state)) throw new ContestError('contest is closed');
-    if (reviewer === c.applicant) throw new ContestError('the applicant cannot decide their own contest');
+    if (who.sub !== undefined && who.sub === c.applicant) throw new ContestError('a reviewer cannot decide their own case');
+    const reviewer = who.id;
     const rule = REFUSAL_CODES[c.code];
     if (outcome === 'uphold') {
       await this.close(contestId, 'upheld', reviewer, now);
@@ -159,6 +218,7 @@ export class ContestStore {
        WHERE contest_id = $1 AND state IN ('open', 'overturn-proposed')`,
       [contestId, state, reviewer, now],
     );
+    await this.pool.query('DELETE FROM kyc_contest_open WHERE contest_id = $1', [contestId]);
   }
 
   /** Open contests for the review queue: ids, codes and times only. */
