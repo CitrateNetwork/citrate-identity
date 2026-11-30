@@ -106,4 +106,14 @@ describe('ContestStore', () => {
     const open = await store.listOpen();
     expect(open.map((o) => [o.caseId, o.code])).toEqual([['case-1', 'ADULT_UNDER_18'], ['case-2', 'DEDUP_DUPLICATE']]);
   });
+
+  it('review TOK-REV-2 4: isOverturned rejects a one-reviewer overturn written straight to the DB', async () => {
+    const pool = new (newDb().adapters.createPg().Pool)();
+    const st = new ContestStore(pool);
+    await st.ensureSchema();
+    await st.recordRefusal('case-1', 'sub-1', 'DEDUP_DUPLICATE', 500);
+    const c = await st.file('case-1', 'sub-1', 1000);
+    await pool.query(`UPDATE kyc_contests SET state = 'overturned', first_reviewer = 'admin-a', decided_by = 'admin-a' WHERE contest_id = $1`, [c.contestId]);
+    expect(await st.isOverturned(c.contestId)).toBe(false);
+  });
 });
