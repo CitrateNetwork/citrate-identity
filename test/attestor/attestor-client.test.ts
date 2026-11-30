@@ -67,12 +67,23 @@ describe('fail closed with no key provisioned', () => {
       built++;
       return model.port('0x0000000000000000000000000000000000000001');
     };
-    await expect(AttestorClient.create({}, { registryFor })).rejects.toThrow(AttestorKeyError);
+    await expect(AttestorClient.create({}, { registryFor, outbox: new MemoryOutbox() })).rejects.toThrow(AttestorKeyError);
     await expect(
-      AttestorClient.create({ ATTESTOR_SIGNING_KEY_REF: 'kms://k', ATTESTOR_ADDRESS: '0x0000000000000000000000000000000000000001' }, { registryFor }),
+      AttestorClient.create({ ATTESTOR_SIGNING_KEY_REF: 'kms://k', ATTESTOR_ADDRESS: '0x0000000000000000000000000000000000000001' }, { registryFor, outbox: new MemoryOutbox() }),
     ).rejects.toThrow(/no signing backend/);
     expect(built).toBe(0);
     expect(model.sent).toHaveLength(0);
+  });
+
+  it('refuses to build without an explicit outbox (no silent in-memory default for revocations)', async () => {
+    const backend = testBackend();
+    const model = new AttestorRegistryModel();
+    await expect(
+      AttestorClient.create(
+        { ATTESTOR_SIGNING_KEY_REF: 'kms://test-only/attestor', ATTESTOR_ADDRESS: backend.address },
+        { backend, registryFor: (s: { address: Address }) => model.port(s.address) } as never,
+      ),
+    ).rejects.toThrow(/needs an outbox/);
   });
 });
 

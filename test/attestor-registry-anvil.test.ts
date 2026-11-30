@@ -24,7 +24,7 @@ import {
 } from 'viem';
 import { foundry } from 'viem/chains';
 import { generatePrivateKey, privateKeyToAccount, sign } from 'viem/accounts';
-import { AttestorClient, AttestorHalted } from '../src/attestor/attestor-client.js';
+import { AttestorClient, AttestorHalted, MemoryOutbox } from '../src/attestor/attestor-client.js';
 import type { AttestorSigningBackend } from '../src/attestor/attestor-signer.js';
 import { SCOPE_KYC_INDIVIDUAL as KYC } from '../src/attestor/registry-port.js';
 import { AttestorConfigError, viemAttestorRegistry } from '../src/attestor/registry-viem.js';
@@ -82,6 +82,7 @@ describe.skipIf(!HAVE_ANVIL)('attestor client on anvil against AttestorRegistry 
       backend,
       registryFor: (signer) =>
         viemAttestorRegistry({ rpcUrl, chainId, registry, fromBlock: 0n, logSpan: 5n, receiptTimeoutMs: 20_000 }, signer),
+      outbox: new MemoryOutbox(),
       options: { sleep: async () => undefined },
     });
 

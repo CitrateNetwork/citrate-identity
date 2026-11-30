@@ -58,7 +58,10 @@ export class AttestorHalted extends Error {
   }
 }
 
-/** Durable queue of work not yet on chain. A Postgres store implements it in production. */
+/**
+ * Durable queue of work not yet on chain. Production injects a durable store (Postgres,
+ * follow-up); {@link MemoryOutbox} is for tests and is never a default.
+ */
 export interface AttestorOutbox {
   pending(scope: Scope): Promise<{ adds: bigint[]; revokes: bigint[] }>;
   add(scope: Scope, fn: RegistryCall['fn'], commitment: bigint): Promise<void>;
@@ -155,12 +158,16 @@ export class AttestorClient {
     deps: {
       backend?: AttestorSigningBackend;
       registryFor: (signer: AttestorSigner) => AttestorRegistryPort;
-      outbox?: AttestorOutbox;
+      /** Required: a durable store in production. Pending revocations live here until they land. */
+      outbox: AttestorOutbox;
       options?: AttestorClientOptions;
     },
   ): Promise<AttestorClient> {
+    if (!deps.outbox) {
+      throw new TypeError('AttestorClient.create needs an outbox (a durable store in production); refusing a silent in-memory default');
+    }
     const signer = await resolveAttestorSigner(env, { backend: deps.backend });
-    return new AttestorClient(signer.address, deps.registryFor(signer), deps.outbox ?? new MemoryOutbox(), deps.options ?? {});
+    return new AttestorClient(signer.address, deps.registryFor(signer), deps.outbox, deps.options ?? {});
   }
 
   get haltReason(): HaltReason | undefined {
