@@ -526,8 +526,10 @@ export class KycCaseStore {
         `UPDATE kyc_cases SET tombstoned_at = $2, identity_ct = NULL, status = 'rejected', updated_at = $2 WHERE case_id = $1`,
         [caseId, now],
       );
+      await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
       return 'tombstoned';
     }
+    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
     return 'deleted';
@@ -548,6 +550,7 @@ export class KycCaseStore {
     );
     const ids = (due.rows as Record<string, unknown>[]).map((r) => String(r.case_id));
     for (const id of ids) {
+      await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [id]);
     }
