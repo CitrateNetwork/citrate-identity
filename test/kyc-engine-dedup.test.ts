@@ -215,4 +215,17 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     expect(again.decision).toBe('needs-review');
     expect(again.dedup?.reason).toBe('conflicting-records');
   });
+
+  it('review TOK-REV-3 P3: a case linked before any tag was written is completed, not stuck', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    // Simulate a run that failed after linkCase and before the first tag row.
+    const person = await index.createPerson(undefined, Date.now());
+    await index.linkCase(id, person, Date.now());
+    const res = (await engine().runCase(id))!;
+    expect(res.decision).toBe('verified');
+    expect(res.dedup?.outcome).toBe('already-bound');
+    // The tags now lead to the bound person, so a second case for the same person is refused.
+    const second = (await engine().runCase(await captured(PERSON, ID_CARD)))!;
+    expect(second.dedup?.reason).toBe('duplicate-person');
+  });
 });

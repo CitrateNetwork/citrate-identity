@@ -109,4 +109,21 @@ describe('dedup retention and DSAR', () => {
     expect(exp.sections).toEqual({});
     expect(exp.cases).toHaveLength(1);
   });
+
+  it('review TOK-REV-3 P3: a refused renewal leaves no case link', async () => {
+    const secrets = new Map<string, string>();
+    const verifier = { async verify({ priorCommitment, newCommitment }: { priorCommitment: string; newCommitment: string }) { return secrets.get(priorCommitment) === secrets.get(newCommitment); } };
+    const g = new DedupGate({ index, keySource, continuity: verifier });
+    secrets.set('c-old', 's'); secrets.set('c-new', 's');
+    const doc = { name: 'Testa Renova', dob: '1982-02-02' };
+    await g.commit(await g.check({ documents: [doc], newCommitment: 'c-old' }), T0, 'case-first');
+    const nid = { country: 'PL', number: '82020200001' };
+    const v = await g.check({ documents: [{ ...doc, nationalId: nid }], newCommitment: 'c-new', continuityProof: 'p' });
+    expect(v.outcome).toBe('renewal');
+    // Someone else binds the national id after the check.
+    await g.commit(await g.check({ documents: [{ name: 'Otra Persona', dob: '1970-01-01', nationalId: nid }] }), T0);
+    const r = await g.commit(v, T0, 'case-renewal');
+    expect(r.outcome).toBe('refused');
+    expect(await index.personForCase('case-renewal')).toBeNull();
+  });
 });

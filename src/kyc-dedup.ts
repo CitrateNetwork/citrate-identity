@@ -344,6 +344,10 @@ export class DedupIndex {
     );
   }
 
+  async unlinkCase(caseId: string): Promise<void> {
+    await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE case_id = $1', [caseId]);
+  }
+
   async personForCase(caseId: string): Promise<string | null> {
     const r = await this.pool.query('SELECT person_id FROM kyc_dedup_case_links WHERE case_id = $1', [caseId]);
     const row = r.rows[0] as { person_id: string } | undefined;
@@ -488,9 +492,25 @@ export class DedupGate {
   async commit(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
     const { index } = this.deps;
     if (v.outcome === 'refused') return v;
-    const bound = await this.bind(v, now, caseId);
-    if (caseId && bound.outcome === 'renewal' && bound.personId) await index.linkCase(caseId, bound.personId, now);
-    return bound;
+    return this.bind(v, now, caseId);
+  }
+
+  /**
+   * Finish a case that was linked to a person before any tag was written (an interrupted
+   * first bind): bind this run's tags to that person. Refused if the person already has tags
+   * or a tag belongs to someone else.
+   */
+  async completeBinding(v: DedupVerdict, personId: string, now: number): Promise<boolean> {
+    // Only an interrupted bind (the person holds no tag yet). A bound person who already has
+    // tags, meeting documents that hit none of them, is another person's documents.
+    if ((await this.deps.index.tagsOfPerson(personId)).length > 0) return false;
+    const { taken, inserted } = await this.deps.index.bindTags(personId, v.tags, now);
+    if (taken.length > 0) {
+      await this.deps.index.unbindTags(personId, inserted);
+      return false;
+    }
+    await this.deps.index.bindIssuers(personId, v.issuers);
+    return true;
   }
 
   private async bind(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
@@ -503,10 +523,14 @@ export class DedupGate {
         const p = await index.getPerson(personId);
         return { ...v, outcome: 'refused', reason: p?.status === 'revoked' ? 'person-revoked' : 'conflicting-records' };
       }
+      // Link right after the swap (a failed swap returned before any write), so an interruption
+      // from here on leaves the case pointing at its own person.
+      if (caseId) await index.linkCase(caseId, personId, now);
       const { taken, inserted } = await index.bindTags(personId, v.tags, now);
       if (taken.length > 0) {
         await index.unbindTags(personId, inserted);
         await index.swapCommitment(personId, newCommitment, priorCommitment, now); // undo the swap
+        if (caseId) await index.unlinkCase(caseId);
         return { ...v, outcome: 'refused', reason: 'conflicting-records' };
       }
       await index.bindIssuers(personId, v.issuers);
