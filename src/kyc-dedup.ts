@@ -208,6 +208,10 @@ const SCHEMA = [
     person_id  text NOT NULL,
     created_at bigint NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS kyc_dedup_erasure (
+    person_id   text PRIMARY KEY,
+    erase_after bigint NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS kyc_dedup_case_links (
     case_id    text PRIMARY KEY,
     person_id  text NOT NULL,
@@ -346,11 +350,37 @@ export class DedupIndex {
     return row ? String(row.person_id) : null;
   }
 
+  async listPersons(): Promise<{ personId: string; createdAt: number }[]> {
+    const r = await this.pool.query('SELECT person_id, created_at FROM kyc_dedup_persons ORDER BY person_id');
+    return (r.rows as Record<string, unknown>[]).map((x) => ({ personId: String(x.person_id), createdAt: Number(x.created_at) }));
+  }
+
+  async casesOfPerson(personId: string): Promise<string[]> {
+    const r = await this.pool.query('SELECT case_id FROM kyc_dedup_case_links WHERE person_id = $1 ORDER BY case_id', [personId]);
+    return (r.rows as { case_id: string }[]).map((x) => String(x.case_id));
+  }
+
+  async tagsOfPerson(personId: string): Promise<{ kind: string; tag: string; createdAt: number }[]> {
+    const r = await this.pool.query('SELECT kind, tag, created_at FROM kyc_dedup_tags WHERE person_id = $1 ORDER BY kind, tag', [personId]);
+    return (r.rows as Record<string, unknown>[]).map((x) => ({ kind: String(x.kind), tag: String(x.tag), createdAt: Number(x.created_at) }));
+  }
+
+  /** Schedule erasure (once); returns the erase-after time in force. */
+  async scheduleErasure(personId: string, eraseAfter: number): Promise<number> {
+    await this.pool.query(
+      'INSERT INTO kyc_dedup_erasure (person_id, erase_after) VALUES ($1, $2) ON CONFLICT (person_id) DO NOTHING',
+      [personId, eraseAfter],
+    );
+    const r = await this.pool.query('SELECT erase_after FROM kyc_dedup_erasure WHERE person_id = $1', [personId]);
+    return Number((r.rows[0] as { erase_after: string }).erase_after);
+  }
+
   /** Erase a person and every tag (right to erasure, retention end). */
   async erasePerson(personId: string): Promise<void> {
     await this.pool.query('DELETE FROM kyc_dedup_tags WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_issuers WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE person_id = $1', [personId]);
+    await this.pool.query('DELETE FROM kyc_dedup_erasure WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_persons WHERE person_id = $1', [personId]);
   }
 }
@@ -496,4 +526,80 @@ export class DedupGate {
     await index.bindIssuers(personId, v.issuers);
     return { ...v, personId };
   }
+}
+
+// ── retention and data-subject access (TOK-COMP gaps 1 and 3) ───────────────
+
+const DAY_MS = 864e5;
+/** A person record with no linked case (an interrupted bind) is erased after this. */
+export const DEDUP_ORPHAN_MS = 30 * DAY_MS;
+/** After an erased case, the index is held this long (the revocation time limit d). */
+export const DEDUP_ERASURE_HOLD_MS = 30 * DAY_MS;
+
+/**
+ * Retention of the index (its own line; `docs/DEDUP_INDEX_RETENTION.md`): a person record and
+ * its tags live no longer than the identity records they were derived from. A person is
+ * erased once every linked case is past `retentionUntil` (12 months from the decision). If a
+ * linked case was erased on request, the index is held for d first, so the person cannot
+ * re-enrol at once while the old token still carries weight (ADR one-person-one-SBT 2.7).
+ * Returns the number of persons erased.
+ */
+export async function purgeExpiredDedup(
+  index: DedupIndex,
+  cases: { getCase(caseId: string): Promise<{ retentionUntil?: number } | undefined> },
+  now: number,
+): Promise<number> {
+  let erased = 0;
+  for (const { personId, createdAt } of await index.listPersons()) {
+    const linked = await index.casesOfPerson(personId);
+    if (linked.length === 0) {
+      if (createdAt + DEDUP_ORPHAN_MS < now) {
+        await index.erasePerson(personId);
+        erased++;
+      }
+      continue;
+    }
+    let anyErasedCase = false;
+    let live = false;
+    for (const caseId of linked) {
+      const c = await cases.getCase(caseId);
+      if (!c) anyErasedCase = true;
+      else if (c.retentionUntil === undefined || c.retentionUntil >= now) live = true;
+    }
+    if (live) continue; // any record still in retention keeps the person
+    if (anyErasedCase) {
+      const eraseAfter = await index.scheduleErasure(personId, now + DEDUP_ERASURE_HOLD_MS);
+      if (eraseAfter >= now) continue;
+    }
+    await index.erasePerson(personId);
+    erased++;
+  }
+  return erased;
+}
+
+/** DSAR section: the subject's person records, linked cases and tags (keyed hashes). */
+export function dedupDsarSection(index: DedupIndex): { name: string; collect(caseIds: string[]): Promise<unknown> } {
+  return {
+    name: 'dedup',
+    async collect(caseIds: string[]) {
+      const seen = new Set<string>();
+      const persons: unknown[] = [];
+      for (const caseId of caseIds) {
+        const personId = await index.personForCase(caseId);
+        if (!personId || seen.has(personId)) continue;
+        seen.add(personId);
+        const p = await index.getPerson(personId);
+        if (!p) continue;
+        persons.push({
+          personId,
+          status: p.status,
+          createdAt: p.createdAt,
+          updatedAt: p.updatedAt,
+          cases: await index.casesOfPerson(personId),
+          tags: await index.tagsOfPerson(personId),
+        });
+      }
+      return { persons };
+    },
+  };
 }
