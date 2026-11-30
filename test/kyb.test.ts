@@ -300,6 +300,10 @@ describe('review TOK-REV-1 on #71', () => {
       { caseId: 'case-carol', ownershipBp: 5000, control: true },
     ] }), deps());
     const id = await store.record(r, 'admin-a', 1000);
+    // Recording alone merges nothing (review TOK-REV-1 re-check, item 2).
+    expect(await store.ownerGroupOf(a)).toBe(ga);
+    expect(await store.ownerGroupOf(c)).toBe(gc);
+    await store.approve(id, 'admin-b', 2000);
     const merged = [ga!, gc!].sort()[0];
     expect(await store.ownerGroupOf(id)).toBe(merged);
     expect(await store.ownerGroupOf(a)).toBe(merged);
@@ -322,5 +326,21 @@ describe('review TOK-REV-1 on #71', () => {
     const r = await assessKyb(app({ deliverySites: ['GB', 'UA'] }), deps());
     expect(r.approvable).toBe(false);
     expect(r.reasons).toContain('a location is in a country with embargoed regions: review the site');
+  });
+
+  it('RED (re-check 1): concurrent approvals with a shared owner end in ONE group', async () => {
+    const mk = async (reg: string) =>
+      store.record(await assessKyb(app({ registrationNumber: reg, owners: [{ caseId: 'case-alice', ownershipBp: 10000, control: true }] }), deps()), 'admin-a', 1000);
+    const [x, y] = [await mk('X-1'), await mk('Y-2')];
+    await Promise.all([store.approve(x, 'admin-b', 2000), store.approve(y, 'admin-b', 2000)]);
+    const [gx, gy] = [await store.ownerGroupOf(x), await store.ownerGroupOf(y)];
+    expect(gx).not.toBeNull();
+    expect(gy).toBe(gx);
+  });
+
+  it('RED (re-check 2): an application that is never approved does not create or merge groups', async () => {
+    const r = await assessKyb(app({ registrationNumber: 'P-9' }), deps());
+    const id = await store.record(r, 'admin-a', 1000);
+    expect(await store.ownerGroupOf(id)).toBeNull();
   });
 });
