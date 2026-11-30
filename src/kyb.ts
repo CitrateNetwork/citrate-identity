@@ -248,6 +248,14 @@ const SCHEMA_RELABELS = `CREATE TABLE IF NOT EXISTS kyb_relabels (
   at     bigint NOT NULL
 )`;
 
+/** A one-row DB mutex for group assignment (`PgLike` is a pool, so no single-client transaction). */
+const SCHEMA_GROUP_LOCK = `CREATE TABLE IF NOT EXISTS kyb_group_lock (
+  id    integer PRIMARY KEY,
+  token text NOT NULL,
+  at    bigint NOT NULL
+)`;
+const GROUP_LOCK_STALE_MS = 10_000;
+
 const SCHEMA_OWNERS = `CREATE TABLE IF NOT EXISTS kyb_org_owners (
   org_id     text NOT NULL,
   person_ref text NOT NULL,
@@ -271,6 +279,7 @@ export class KybStore {
     await this.pool.query(SCHEMA_GROUPS);
     await this.pool.query(SCHEMA_ORG_GROUP);
     await this.pool.query(SCHEMA_RELABELS);
+    await this.pool.query(SCHEMA_GROUP_LOCK);
   }
 
   async findByTag(orgTag: string): Promise<string | null> {
@@ -292,17 +301,37 @@ export class KybStore {
         [orgId, ref],
       );
     }
-    await this.assignGroup(orgId, a.ultimateOwners, now);
     return orgId;
   }
 
   /**
-   * Put the institution in its owners' group. No group yet: a new random id (never derived
+   * Put an APPROVED institution in its owners' group, under the group lock. No group yet: a new random id (never derived
    * from identity attributes). Owners already in several groups: merge into the smallest id
    * and record every re-labelled institution.
    */
+  private async withGroupLock<T>(fn: () => Promise<T>): Promise<T> {
+    const token = randomUUID();
+    for (let i = 0; ; i++) {
+      await this.pool.query('DELETE FROM kyb_group_lock WHERE id = 1 AND at < $1', [Date.now() - GROUP_LOCK_STALE_MS]);
+      await this.pool.query('INSERT INTO kyb_group_lock (id, token, at) VALUES (1, $1, $2) ON CONFLICT (id) DO NOTHING', [token, Date.now()]);
+      const r = await this.pool.query('SELECT token FROM kyb_group_lock WHERE id = 1');
+      if ((r.rows[0] as { token: string } | undefined)?.token === token) break;
+      if (i > 500) throw new KybValidationError('owner-group lock not acquired');
+      await new Promise((res) => setTimeout(res, 10));
+    }
+    try {
+      return await fn();
+    } finally {
+      await this.pool.query('DELETE FROM kyb_group_lock WHERE id = 1 AND token = $1', [token]);
+    }
+  }
+
   private async assignGroup(orgId: string, owners: string[], now: number): Promise<void> {
     if (owners.length === 0) return;
+    await this.withGroupLock(() => this.assignGroupLocked(orgId, owners, now));
+  }
+
+  private async assignGroupLocked(orgId: string, owners: string[], now: number): Promise<void> {
     const params = owners.map((_, i) => `$${i + 1}`).join(', ');
     const r = await this.pool.query(`SELECT DISTINCT group_id FROM kyb_owner_groups WHERE person_ref IN (${params})`, owners);
     const existing = (r.rows as { group_id: string }[]).map((x) => String(x.group_id)).sort();
@@ -383,6 +412,9 @@ export class KybStore {
       `UPDATE kyb_orgs SET status = 'verified', approved_by = $2, updated_at = $3 WHERE org_id = $1 AND status = 'pending'`,
       [orgId, approver, now],
     );
+    // Groups form only for approved institutions, so an application that is never approved
+    // cannot join two owners' caps (TOK-REV-1). Serialised by the group lock.
+    await this.assignGroup(orgId, org.ultimateOwners, now);
   }
 
   /**
