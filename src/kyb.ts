@@ -55,7 +55,42 @@ export interface KybApplication {
   /** ISO alpha-2 of the registering jurisdiction. */
   jurisdiction: string;
   registrationNumber: string;
+  /** ISO alpha-2 of the headquarters (paper D.5 "headquartered in"). */
+  headquartersCountry: string;
+  /** ISO alpha-2 of the ultimate parent ("ultimately owned from"); null when there is none. */
+  ultimateParentCountry: string | null;
+  /** ISO alpha-2 of every site where granted equipment is delivered or operated. */
+  deliverySites: string[];
   owners: KybOwner[];
+}
+
+export interface KybLocations {
+  jurisdiction: string;
+  headquarters: string;
+  ultimateParent: string | null;
+  deliverySites: string[];
+}
+
+/**
+ * Destinations for which advanced-computing hardware needs a licence (paper D.5). The
+ * CONTENTS come from export-control counsel; until they do, the list is unconfigured and
+ * every grant eligibility check fails closed.
+ */
+export type AdvancedComputingDestinationList =
+  | { configured: false }
+  | { configured: true; version: string; source: string; licenceRequired: ReadonlySet<string> };
+
+export const NO_ADVANCED_COMPUTING_LIST: AdvancedComputingDestinationList = Object.freeze({ configured: false });
+
+/** Grant eligibility by location. Licence handling is out of scope: a listed location is refused. */
+export function grantEligibility(
+  loc: KybLocations,
+  list: AdvancedComputingDestinationList,
+): { eligible: true } | { eligible: false; reason: string } {
+  if (!list.configured) return { eligible: false, reason: 'destination list not configured' };
+  const places = [loc.jurisdiction, loc.headquarters, ...(loc.ultimateParent ? [loc.ultimateParent] : []), ...loc.deliverySites];
+  const hit = places.find((c) => list.licenceRequired.has(c));
+  return hit ? { eligible: false, reason: `licence required for a listed location (${hit})` } : { eligible: true };
 }
 
 /** Resolves a KYC case to its verification facts. `personRef` is the I1-2 person id, if bound. */
@@ -70,6 +105,7 @@ export interface KybAssessment {
   reasons: string[];
   orgTag: string;
   jurisdiction: string;
+  locations: KybLocations;
   ultimateOwners: string[];
 }
 
@@ -84,6 +120,13 @@ function validate(a: KybApplication): void {
   if (!COUNTRY_NAME.has(a.jurisdiction)) throw new KybValidationError('jurisdiction must be an ISO alpha-2 country code');
   if (!a.registrationNumber.replace(/[^A-Za-z0-9]/g, '')) throw new KybValidationError('registration number is required');
   if (!a.legalName.trim()) throw new KybValidationError('legal name is required');
+  if (!COUNTRY_NAME.has(a.headquartersCountry)) throw new KybValidationError('headquarters country must be an ISO alpha-2 code');
+  if (a.ultimateParentCountry !== null && !COUNTRY_NAME.has(a.ultimateParentCountry)) {
+    throw new KybValidationError('ultimate parent country must be an ISO alpha-2 code or null');
+  }
+  if (a.deliverySites.length === 0 || a.deliverySites.some((c) => !COUNTRY_NAME.has(c))) {
+    throw new KybValidationError('at least one delivery site, each an ISO alpha-2 code, is required');
+  }
   let total = 0;
   for (const o of a.owners) {
     if (!Number.isInteger(o.ownershipBp) || o.ownershipBp < 0 || o.ownershipBp > 10000) {
@@ -126,6 +169,12 @@ export async function assessKyb(
   if (s.result === 'hit') reasons.push('entity sanctions match');
   else if (s.result === 'review') reasons.push(`entity screening review: ${s.reviewReason ?? 'weak match'}`);
 
+  // Every location against the embargo list (by country name; the name match is empty).
+  const places = [a.headquartersCountry, ...(a.ultimateParentCountry ? [a.ultimateParentCountry] : []), ...a.deliverySites];
+  if (places.some((c) => deps.screener.screen({ name: '', nationality: COUNTRY_NAME.get(c) }).result !== 'clear')) {
+    reasons.push('a location is in an embargoed jurisdiction');
+  }
+
   // One organisation, one record.
   const orgTag = orgTagOf(await deps.keySource.getKey(), a.jurisdiction, a.registrationNumber);
   if (await deps.store.findByTag(orgTag)) reasons.push('organisation already registered');
@@ -138,6 +187,12 @@ export async function assessKyb(
     reasons,
     orgTag,
     jurisdiction: a.jurisdiction,
+    locations: {
+      jurisdiction: a.jurisdiction,
+      headquarters: a.headquartersCountry,
+      ultimateParent: a.ultimateParentCountry,
+      deliverySites: [...new Set(a.deliverySites)],
+    },
     ultimateOwners: [...ultimate],
   };
 }
@@ -148,6 +203,7 @@ export interface KybOrg {
   jurisdiction: string;
   approvable: boolean;
   ultimateOwners: string[];
+  locations: KybLocations;
   requestedBy: string;
   approvedBy?: string;
 }
@@ -159,6 +215,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS kyb_orgs (
   jurisdiction   text NOT NULL,
   approvable     boolean NOT NULL,
   owners         jsonb NOT NULL,
+  locations      jsonb NOT NULL,
   requested_by   text NOT NULL,
   approved_by    text,
   created_at     bigint NOT NULL,
@@ -196,9 +253,9 @@ export class KybStore {
   async record(a: KybAssessment, requestedBy: string, now: number): Promise<string> {
     const orgId = `org_${randomUUID()}`;
     await this.pool.query(
-      `INSERT INTO kyb_orgs (org_id, org_tag, status, jurisdiction, approvable, owners, requested_by, created_at, updated_at)
-       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $7)`,
-      [orgId, a.orgTag, a.jurisdiction, a.approvable, JSON.stringify(a.ultimateOwners), requestedBy, now],
+      `INSERT INTO kyb_orgs (org_id, org_tag, status, jurisdiction, approvable, owners, locations, requested_by, created_at, updated_at)
+       VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $8)`,
+      [orgId, a.orgTag, a.jurisdiction, a.approvable, JSON.stringify(a.ultimateOwners), JSON.stringify(a.locations), requestedBy, now],
     );
     for (const ref of a.ultimateOwners) {
       await this.pool.query(
@@ -214,12 +271,14 @@ export class KybStore {
     const x = r.rows[0] as Record<string, unknown> | undefined;
     if (!x) return null;
     const owners = typeof x.owners === 'string' ? JSON.parse(x.owners) : x.owners;
+    const locations = typeof x.locations === 'string' ? JSON.parse(x.locations) : x.locations;
     return {
       orgId: String(x.org_id),
       status: String(x.status) as KybOrg['status'],
       jurisdiction: String(x.jurisdiction),
       approvable: x.approvable === true || x.approvable === 't' || x.approvable === 'true',
       ultimateOwners: owners as string[],
+      locations: locations as KybLocations,
       requestedBy: String(x.requested_by),
       approvedBy: x.approved_by == null ? undefined : String(x.approved_by),
     };
