@@ -190,3 +190,21 @@ export async function rescreenLiveCases(deps: {
   console.log(`[kyc] re-screen: ${screened} screened, ${flagged} flagged, ${errors} errors`);
   return { screened, flagged, errors };
 }
+
+/**
+ * Data-subject access (TOK-COMP gap 3): the subject's revocation-queue entries, for
+ * `dsarExport({ sections })`. Structurally a `DsarSection` (`admin-kyc-actions.ts`).
+ */
+export function revocationDsarSection(queue: RevocationQueue): { name: string; collect(caseIds: string[]): Promise<unknown> } {
+  return {
+    name: 'revocations',
+    async collect(caseIds: string[]) {
+      const entries: RevocationItem[] = [];
+      for (const caseId of caseIds) {
+        const item = await queue.get(caseId);
+        if (item) entries.push(item);
+      }
+      return { entries };
+    },
+  };
+}
