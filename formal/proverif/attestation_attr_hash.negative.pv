@@ -1,0 +1,107 @@
+(* EXPECT: false weaksecret attrsAlice; others true *)
+(* NEGATIVE MODEL: the on-chain credential value is derived from the attributes  *)
+(* alone (no holder secret), as CitrateMemberSBT v1 publishes subHash. An observer *)
+(* guesses the attributes offline and checks them against the chain. ProVerif     *)
+(* must report that attrsAlice is not a weak secret.                            *)
+(* TOK1B SPEC-S2 T2-5: attestation and membership-token mint protocol (target   *)
+(* design, citrate-federation planset tok1b-mainnet 02_ARCHITECTURE section 2.2; *)
+(* white paper v0.4 Part H.4). Diagram and assumptions:                         *)
+(* docs/tok1b/T2-5_ATTESTATION_PROTOCOL.md.                                     *)
+(*                                                                              *)
+(* Roles: a person (holder secret s, attributes attrs), the attestor (signing   *)
+(* key skA), the AttestorRegistry (accepts commitment batches signed by an      *)
+(* attestor key) and the MemberSBT v2 contract (mints on a valid proof). The    *)
+(* person-attestor session is TLS plus an OIDC login: a private channel. The    *)
+(* chain and the network are the public channel. The attacker may also act as  *)
+(* any number of dishonest verified members (it can obtain real credentials).   *)
+(* The ZK proof is a constructor with a verification destructor: soundness and  *)
+(* zero knowledge are assumed (audited circuit, ID-S3 I3-1). Uniqueness (one    *)
+(* token per nullifier) is state and is checked in TLA+ (AttestorRegistry INV-I2). *)
+
+free c: channel.
+free pa: channel [private].
+
+type skey.
+type pkey.
+type wallet.
+
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+reduc forall m: bitstring, k: skey; checksign(sign(m, k), pk(k)) = m.
+
+(* idc = H(s): identity commitment the person hands to the attestor *)
+fun idcom(bitstring): bitstring.
+(* N = H(s, "citrate-sbt") *)
+fun nul(bitstring): bitstring.
+(* C = H(idc, attrs, attestor, expiry): the hiding credential commitment on chain *)
+fun commit(bitstring, bitstring, pkey, bitstring): bitstring.
+fun attrhash(bitstring): bitstring.
+
+(* zk(s, attrs, expiry, C, w): proof of knowledge of s, attrs, expiry opening a  *)
+(* registered C, revealing only the nullifier, and bound to the minting wallet w *)
+fun zk(bitstring, bitstring, bitstring, bitstring, wallet): bitstring.
+reduc forall s: bitstring, a: bitstring, e: bitstring, kA: pkey, w: wallet;
+  zkverify(zk(s, a, e, commit(idcom(s), a, kA, e), w), commit(idcom(s), a, kA, e)) = (nul(s), w).
+
+table registry(bitstring).
+
+free secretAlice: bitstring [private].
+free attrsAlice: bitstring [private].
+free skA: skey [private].
+
+event Issued(bitstring).
+event HolderProved(bitstring, wallet).
+event Minted(bitstring, wallet, bitstring).
+
+(* Secrecy of the holder secret and of the attestor key. *)
+query attacker(secretAlice).
+query attacker(skA).
+(* INV-I1: the on-chain commitment does not let anyone guess the attributes offline. *)
+weaksecret attrsAlice.
+(* Mint authenticity: a token is minted only from an attestor-issued credential. *)
+query n: bitstring, w: wallet, cc: bitstring; event(Minted(n, w, cc)) ==> event(Issued(cc)).
+(* Wallet binding: a token for Alice's nullifier goes only to the wallet Alice proved for. *)
+query w: wallet, cc: bitstring; event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w)).
+
+let Alice =
+  out(pa, (attrsAlice, idcom(secretAlice)));
+  in(pa, (cA: bitstring, e: bitstring));
+  new w: wallet;
+  out(c, w);
+  event HolderProved(nul(secretAlice), w);
+  out(c, zk(secretAlice, attrsAlice, e, cA, w)).
+
+(* The attestor after a successful KYC decision and dedup (assumption A-1). *)
+let AttestorHonest =
+  in(pa, (a: bitstring, idc: bitstring));
+  new e: bitstring;
+  let cc = commit(idc, a, pk(skA), e) in
+  event Issued(cc);
+  out(c, sign(cc, skA));
+  out(c, attrhash(a));
+  out(c, e);
+  out(pa, (cc, e)).
+
+(* The same attestor serving dishonest verified members (the attacker). *)
+let AttestorPublic =
+  in(c, (a: bitstring, idc: bitstring));
+  new e: bitstring;
+  let cc = commit(idc, a, pk(skA), e) in
+  event Issued(cc);
+  out(c, sign(cc, skA));
+  out(c, (cc, e)).
+
+let Registry =
+  in(c, sb: bitstring);
+  let cc = checksign(sb, pk(skA)) in
+  insert registry(cc).
+
+let Contract =
+  in(c, pi: bitstring);
+  get registry(cc: bitstring) in
+  let (n: bitstring, w: wallet) = zkverify(pi, cc) in
+  event Minted(n, w, cc).
+
+process
+  out(c, pk(skA));
+  ( Alice | AttestorHonest | !AttestorPublic | !Registry | !Contract )
