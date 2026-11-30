@@ -152,4 +152,21 @@ describe('VerificationEngine adult check (TOK1B X-1)', () => {
     const rej = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'rejected', reason: 'x', webhookSecret: 'wh' });
     expect(rej.ok).toBe(true);
   });
+
+  it('RED (TOK-REV-3): the stored adult result goes with its case (erasure and retention purge)', async () => {
+    const a = await captured();
+    await engine(docWith('1980-01-01')).runCase(a, NOW);
+    expect(await store.deleteCase(a)).toBe('deleted');
+    expect(await store.getAdultCheck(a)).toBeNull();
+    const b = await captured();
+    await engine(docWith('1980-01-01')).runCase(b, NOW);
+    expect(await store.getAdultCheck(b)).toBe('adult');
+    await store.purgeExpiredCases(NOW + 400 * 864e5);
+    expect(await store.getAdultCheck(b)).toBeNull();
+    const held = await captured();
+    await engine(docWith('1980-01-01')).runCase(held, NOW);
+    await store.setLegalHold(held, true);
+    expect(await store.deleteCase(held)).toBe('tombstoned');
+    expect(await store.getAdultCheck(held)).toBeNull();
+  });
 });
