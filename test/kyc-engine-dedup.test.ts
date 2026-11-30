@@ -43,7 +43,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
   async function captured(declared: { name: string; dob: string }, onDocument: Extracted | undefined) {
     const dek = newDek();
     const c = await store.createCase(`sub-${randomBytes(4).toString('hex')}`, wrapDek(dek, master));
-    await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ ...declared, nationality: 'Testland' }), dek));
+    await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ ...declared, nationality: 'FR' }), dek));
     // The "image" bytes carry the case id so the injected analyzer can return per-case attributes.
     await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from(c.caseId), dek) });
     await store.addEvidence({ caseId: c.caseId, kind: 'liveness', tier: 2, ciphertext: sealBytes(Buffer.from('FACE'), dek), destroyAfter: Date.now() + 864e5 });
@@ -71,8 +71,8 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
   }
 
   const PERSON = { name: 'Testa Personne', dob: '1988-08-08' };
-  const PASSPORT: Extracted = { name: 'PERSONNE TESTA', dob: '880808', docNumber: 'TT0000001', issuingCountry: 'UTO' };
-  const ID_CARD: Extracted = { name: 'Testa Personne', dob: '1988-08-08', nationalId: { country: 'UTO', number: '8808080001' } };
+  const PASSPORT: Extracted = { name: 'PERSONNE TESTA', dob: '880808', docNumber: 'TT0000001', issuingCountry: 'FRA' };
+  const ID_CARD: Extracted = { name: 'Testa Personne', dob: '1988-08-08', nationalId: { country: 'FR', number: '8808080001' } };
 
   it('first case verifies and binds the person to the case', async () => {
     const id = await captured(PERSON, PASSPORT);
@@ -210,7 +210,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     const id = await captured(PERSON, PASSPORT);
     expect((await engine().runCase(id))!.decision).toBe('verified');
     await recapture(id);
-    docs.set(id, { name: 'Other Testperson', dob: '1970-01-01', docNumber: 'OT0000009', issuingCountry: 'UTO' });
+    docs.set(id, { name: 'Other Testperson', dob: '1970-01-01', docNumber: 'OT0000009', issuingCountry: 'FRA' });
     const again = (await engine().runCase(id))!;
     expect(again.decision).toBe('needs-review');
     expect(again.dedup?.reason).toBe('conflicting-records');

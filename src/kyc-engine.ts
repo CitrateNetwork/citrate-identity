@@ -226,7 +226,12 @@ export class VerificationEngine {
 
     // --- Sanctions / export screening (WP3) ---
     const screening = screener.screen(
-      { name: identity.name ?? '', nationality: identity.nationality, dob: identity.dob },
+      {
+        name: identity.name ?? '',
+        nationality: identity.nationality,
+        documentNationality: document?.extracted?.nationality,
+        dob: identity.dob,
+      },
       now,
     );
     if (screening.result === 'hit') reasons.push(`sanctions hit (${screening.hits[0]?.entry.source ?? 'list'})`);
