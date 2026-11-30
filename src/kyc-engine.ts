@@ -161,12 +161,18 @@ export class VerificationEngine {
   ): Promise<NonNullable<EngineResult['dedup']>> {
     try {
       const bound = await gate.caseBinding(caseId);
-      if (bound) return bound.status === 'live' ? { outcome: 'already-bound' } : { outcome: 'refused', reason: 'person-revoked' };
       let v = await gate.check({
         documents: dedupAttributesOf(document),
         newCommitment: opts.holderCommitment,
         continuityProof: opts.continuityProof,
       });
+      if (bound) {
+        if (bound.status !== 'live') return { outcome: 'refused', reason: 'person-revoked' };
+        // The documents of this run must lead to the bound person and to no one else.
+        return v.personId === bound.personId && (v.reason === 'duplicate-person' || v.outcome !== 'refused')
+          ? { outcome: 'already-bound' }
+          : { outcome: 'refused', reason: 'conflicting-records' };
+      }
       // Bind only a would-be `verified`. The primary key decides a race with a concurrent case.
       if (v.outcome !== 'refused') v = await gate.commit(v, now, caseId);
       return { outcome: v.outcome, reason: v.reason };

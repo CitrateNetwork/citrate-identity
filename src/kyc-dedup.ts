@@ -458,12 +458,12 @@ export class DedupGate {
   async commit(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
     const { index } = this.deps;
     if (v.outcome === 'refused') return v;
-    const bound = await this.bind(v, now);
-    if (caseId && bound.outcome !== 'refused' && bound.personId) await index.linkCase(caseId, bound.personId, now);
+    const bound = await this.bind(v, now, caseId);
+    if (caseId && bound.outcome === 'renewal' && bound.personId) await index.linkCase(caseId, bound.personId, now);
     return bound;
   }
 
-  private async bind(v: DedupVerdict, now: number): Promise<DedupVerdict> {
+  private async bind(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
     const { index } = this.deps;
     if (v.outcome === 'renewal') {
       const { personId, priorCommitment, newCommitment } = v;
@@ -483,6 +483,10 @@ export class DedupGate {
       return v;
     }
     const personId = await index.createPerson(v.newCommitment, now);
+    // Link the case BEFORE binding tags: if a later write fails, a re-run finds the case's own
+    // person instead of refusing the case against an orphaned binding. A lost race erases the
+    // person and, with it, this link.
+    if (caseId) await index.linkCase(caseId, personId, now);
     const { taken } = await index.bindTags(personId, v.tags, now);
     if (taken.length > 0) {
       const owner = (await index.lookup(taken)).values().next().value as string | undefined;

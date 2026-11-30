@@ -205,4 +205,14 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     await expect(e.runCase(id)).rejects.toThrow(/model backend down/);
     expect((await store.listEvidence(id)).find((x) => x.kind === 'liveness')?.ciphertext).toBeUndefined();
   });
+
+  it('review TOK-REV-3 P3: a bound case re-run with another person\'s documents is refused', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    expect((await engine().runCase(id))!.decision).toBe('verified');
+    await recapture(id);
+    docs.set(id, { name: 'Other Testperson', dob: '1970-01-01', docNumber: 'OT0000009', issuingCountry: 'UTO' });
+    const again = (await engine().runCase(id))!;
+    expect(again.decision).toBe('needs-review');
+    expect(again.dedup?.reason).toBe('conflicting-records');
+  });
 });
