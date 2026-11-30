@@ -168,6 +168,12 @@ export class VerificationEngine {
       });
       if (bound) {
         if (bound.status !== 'live') return { outcome: 'refused', reason: 'person-revoked' };
+        // Linked before any tag was written (an interrupted first bind): finish the binding.
+        if (v.outcome === 'new-person') {
+          return (await gate.completeBinding(v, bound.personId, now))
+            ? { outcome: 'already-bound' }
+            : { outcome: 'refused', reason: 'conflicting-records' };
+        }
         // The documents of this run must lead to the bound person and to no one else.
         return v.personId === bound.personId && (v.reason === 'duplicate-person' || v.outcome !== 'refused')
           ? { outcome: 'already-bound' }

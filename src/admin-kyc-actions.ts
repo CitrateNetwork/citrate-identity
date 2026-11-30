@@ -183,8 +183,8 @@ export async function requestDsar(
 export async function approveDsar(
   store: KycCaseStore,
   audit: KycAuditLog,
-  opts: { approver: string; requestId: string; getDek: GetDek },
-): Promise<{ ok: true; sub: string; cases: unknown[] } | { ok: false; error: string }> {
+  opts: { approver: string; requestId: string; getDek: GetDek; sections?: DsarSection[] },
+): Promise<{ ok: true; sub: string; cases: unknown[]; sections: Record<string, unknown> } | { ok: false; error: string }> {
   const req = await store.getDsarRequest(opts.requestId);
   if (!req) return { ok: false, error: 'dsar_not_found' };
   if (req.consumedAt) return { ok: false, error: 'dsar_already_used' };
@@ -198,6 +198,7 @@ export async function approveDsar(
     actor: opts.approver,
     sub: claimed.sub,
     getDek: opts.getDek,
+    sections: opts.sections,
     detail: { requestId: claimed.requestId, requestedBy: claimed.requestedBy, approvedBy: opts.approver },
   });
 }
@@ -207,11 +208,17 @@ export async function approveDsar(
  * export. NOT routed directly (PBA-L3a-006): the HTTP surface reaches it only
  * through {@link approveDsar}.
  */
+/** An extra DSAR section held outside the case store (TOK1B: dedup index, revocation queue). */
+export interface DsarSection {
+  name: string;
+  collect(caseIds: string[]): Promise<unknown>;
+}
+
 export async function dsarExport(
   store: KycCaseStore,
   audit: KycAuditLog,
-  opts: { actor: string; sub: string; getDek: GetDek; detail?: Record<string, unknown> },
-): Promise<{ ok: true; sub: string; cases: unknown[] }> {
+  opts: { actor: string; sub: string; getDek: GetDek; detail?: Record<string, unknown>; sections?: DsarSection[] },
+): Promise<{ ok: true; sub: string; cases: unknown[]; sections: Record<string, unknown> }> {
   // Gather (non-tombstoned) cases for the sub via the admin list, then decrypt each.
   const summaries = (await listCases(store, undefined)).filter((s) => s.externalUserId === opts.sub);
   const cases: unknown[] = [];
@@ -233,6 +240,9 @@ export async function dsarExport(
       evidence,
     });
   }
-  await audit.record({ actor: opts.actor, action: 'dsar.export', detail: { sub: opts.sub, caseCount: cases.length, ...(opts.detail ?? {}) } });
-  return { ok: true, sub: opts.sub, cases };
+  const sections: Record<string, unknown> = {};
+  const caseIds = summaries.map((s) => s.caseId);
+  for (const sec of opts.sections ?? []) sections[sec.name] = await sec.collect(caseIds);
+  await audit.record({ actor: opts.actor, action: 'dsar.export', detail: { sub: opts.sub, caseCount: cases.length, sections: Object.keys(sections), ...(opts.detail ?? {}) } });
+  return { ok: true, sub: opts.sub, cases, sections };
 }
