@@ -25,6 +25,7 @@ import type { KycCaseStore } from './kyc-cases-pg.js';
 import { openBytes, openField } from './kyc-crypto.js';
 import type { SanctionsScreener, ScreeningResult } from './kyc-screening.js';
 import { sendKycReviewNeededEmail } from './kyc-mailer.js';
+import { adultCheck, type AdultResult } from './kyc-adult.js';
 
 export interface LivenessResult {
   /** True only if the frame is a live human AND matches the ID portrait (1:1). */
@@ -59,6 +60,8 @@ export interface EngineResult {
   liveness?: LivenessResult;
   document?: DocumentResult;
   biometricsDestroyed: number;
+  /** TOK1B X-1 adult check on the document date of birth. Only `adult` can verify. */
+  adult: AdultResult;
   /** Signed decision event for POST /kyc/webhook (the unchanged entitlement path). */
   signedWebhook: { body: Buffer; headers: Record<string, string> };
 }
@@ -141,8 +144,13 @@ export class VerificationEngine {
     if (screening.result === 'hit') reasons.push(`sanctions hit (${screening.hits[0]?.entry.source ?? 'list'})`);
     if (screening.result === 'review') reasons.push(`screening review: ${screening.reviewReason ?? 'weak match'}`);
 
+    // --- Adult check (TOK1B X-1): the document date of birth decides; never auto-rejects ---
+    const adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
+    if (adult === 'minor') reasons.push('applicant is under 18 (adult check)');
+    if (adult === 'unknown') reasons.push('no date of birth read from the document (adult check)');
+
     // --- Combine → decision ---
-    const decision = this.decide({ liveness, document, screening, hasFace: !!faceEv, hasDoc: !!docEv });
+    const decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });
 
     // --- Destroy the biometric immediately (BIPA) ---
     const biometricsDestroyed = await store.destroyBiometricsForCase(caseId, now);
@@ -176,13 +184,14 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, signedWebhook };
+    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, adult, signedWebhook };
   }
 
   private decide(x: {
     liveness?: LivenessResult;
     document?: DocumentResult;
     screening: ScreeningResult;
+    adult: AdultResult;
     hasFace: boolean;
     hasDoc: boolean;
   }): EngineDecision {
@@ -211,6 +220,7 @@ export class VerificationEngine {
     if (!x.liveness.pass) return 'needs-review'; // weak/failed match or PAD → review, NOT reject
     if (!x.document.authentic) return 'needs-review'; // unreadable / expired / tampered → review
     if (x.screening.result !== 'clear') return 'needs-review'; // hit OR review → human confirms
+    if (x.adult !== 'adult') return 'needs-review'; // minor or unreadable DOB → human (OCR can err)
 
     // Confident pass: a live human matching a clean ID, clear of sanctions.
     return 'verified';
