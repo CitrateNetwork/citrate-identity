@@ -81,7 +81,9 @@ describe('SanctionsScreener embargo routing (TOK1B X-2)', () => {
   it('no substring false positives', () => {
     // "Niger" must not match "Nigeria" style substrings of a listed name, and vice versa.
     expect(screener.screen({ name: 'Testa Example', nationality: 'Nigeria' }).result).toBe('clear');
-    expect(screener.screen({ name: 'Testa Example', nationality: 'Cubano Islands' }).result).toBe('clear');
+    // Not matched to Cuba by substring; as unrecognised free text it is held (fail closed).
+    const r = screener.screen({ name: 'Testa Example', nationality: 'Cubano Islands' });
+    expect(r.embargo).toEqual({ list: 'unrecognised', country: null });
   });
 });
 

@@ -209,7 +209,9 @@ export class SanctionsScreener {
       // Keep a DOB-conflict reason if we already set one; otherwise state the listing.
       if (corroboration !== 'dob-conflict') {
         reviewReason =
-          embargo.list === 'export-control'
+          embargo.list === 'unrecognised'
+            ? 'nationality not recognised; manual review'
+            : embargo.list === 'export-control'
             ? `nationality is an export-controlled destination (${embargo.country}); review against current export rules`
             : embargo.list === 'region'
               ? `declared location in an embargoed region (${embargo.country})`
