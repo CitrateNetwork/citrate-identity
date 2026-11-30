@@ -6,7 +6,9 @@ import {
   BENEFICIAL_OWNER_THRESHOLD_BP,
   KybStore,
   KybValidationError,
+  NO_ADVANCED_COMPUTING_LIST,
   assessKyb,
+  grantEligibility,
   type KybApplication,
   type PersonLookup,
 } from '../src/kyb.js';
@@ -38,6 +40,9 @@ function app(over: Partial<KybApplication> = {}): KybApplication {
     legalName: 'Testco Example Ltd',
     jurisdiction: 'GB',
     registrationNumber: '00000001',
+    headquartersCountry: 'GB',
+    ultimateParentCountry: null,
+    deliverySites: ['GB'],
     owners: [
       { caseId: 'case-alice', ownershipBp: 6000, control: true },
       { caseId: 'case-bob', ownershipBp: 4000, control: false },
@@ -214,5 +219,45 @@ describe('staff operators (INV-W6) and the per-owner staff bound (INV-W3)', () =
 
   it('an owner of nothing has an empty aggregate', async () => {
     expect(await store.ownerAggregate('p_carol')).toEqual({ institutions: 0, distinctStaff: 0, staffBound: 0 });
+  });
+});
+
+describe('locations and grant eligibility (paper D.5; TOK-COMP export-control gap)', () => {
+  let store: KybStore;
+  const deps = () => ({ lookupPerson: lookup, screener, keySource, store });
+  beforeEach(async () => {
+    store = new KybStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+  });
+
+  it('RED: headquarters, parent and delivery-site countries are required and validated', async () => {
+    await expect(assessKyb(app({ headquartersCountry: '' }), deps())).rejects.toThrow(/headquarters/);
+    await expect(assessKyb(app({ ultimateParentCountry: 'Atlantis' }), deps())).rejects.toThrow(/parent/);
+    await expect(assessKyb(app({ deliverySites: [] }), deps())).rejects.toThrow(/delivery/);
+    const r = await assessKyb(app({ ultimateParentCountry: 'US', deliverySites: ['GB', 'IE'] }), deps());
+    expect(r.locations).toEqual({ jurisdiction: 'GB', headquarters: 'GB', ultimateParent: 'US', deliverySites: ['GB', 'IE'] });
+  });
+
+  it('RED: a headquarters or parent in an embargoed jurisdiction is held', async () => {
+    for (const over of [{ headquartersCountry: 'IR' }, { ultimateParentCountry: 'KP' }, { deliverySites: ['GB', 'CU'] }]) {
+      const r = await assessKyb(app(over), deps());
+      expect(r.approvable).toBe(false);
+      expect(r.reasons).toContain('a location is in an embargoed jurisdiction');
+    }
+  });
+
+  it('RED: grant eligibility fails closed while the advanced-computing list is not configured', async () => {
+    const r = await assessKyb(app(), deps());
+    expect(NO_ADVANCED_COMPUTING_LIST.configured).toBe(false);
+    expect(grantEligibility(r.locations, NO_ADVANCED_COMPUTING_LIST)).toEqual({ eligible: false, reason: 'destination list not configured' });
+  });
+
+  it('with a configured list, any listed location needs a licence', async () => {
+    // SYNTHETIC list for the test only. The real contents come from counsel.
+    const list = { configured: true as const, version: 'test', source: 'test fixture', licenceRequired: new Set(['NZ']) };
+    const r = await assessKyb(app({ ultimateParentCountry: 'NZ' }), deps());
+    expect(grantEligibility(r.locations, list)).toEqual({ eligible: false, reason: 'licence required for a listed location (NZ)' });
+    const ok = await assessKyb(app({ registrationNumber: '00000009' }), deps());
+    expect(grantEligibility(ok.locations, list)).toEqual({ eligible: true });
   });
 });
