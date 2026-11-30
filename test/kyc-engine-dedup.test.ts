@@ -1,0 +1,133 @@
+import { describe, expect, it, beforeEach } from 'vitest';
+import { newDb } from 'pg-mem';
+import { randomBytes } from 'node:crypto';
+import { KycCaseStore } from '../src/kyc-cases-pg.js';
+import { newDek, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
+import { loadSanctionsList } from '../src/kyc-screening.js';
+import { VerificationEngine, type DocumentAnalyzer, type LivenessAnalyzer } from '../src/kyc-engine.js';
+import { DedupGate, DedupIndex, type DedupKeySource } from '../src/kyc-dedup.js';
+
+/**
+ * TOK1B I1-2 (2/2): the engine verifies a case only when the one-person gate admits it.
+ * Synthetic identities only. The document analyzer is injected (as in kyc-engine.test.ts),
+ * so "what the document says" is controlled per case.
+ */
+const KEY = randomBytes(32);
+const keySource: DedupKeySource = { keyRef: 'op://test-vault/dedup/key', getKey: async () => KEY };
+const passLiveness: LivenessAnalyzer = { async analyze() { return { pass: true, confidence: 0.99 }; } };
+
+type Extracted = NonNullable<Awaited<ReturnType<DocumentAnalyzer['analyze']>>['extracted']>;
+
+describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
+  let store: KycCaseStore;
+  let index: DedupIndex;
+  const master = randomBytes(32);
+  /** Document attributes per case id, as the analyzer would read them. */
+  const docs = new Map<string, Extracted | undefined>();
+  const docAnalyzer: DocumentAnalyzer = {
+    async analyze({ docImage }) {
+      return { authentic: true, extracted: docs.get(docImage.toString('utf8')) };
+    },
+  };
+
+  beforeEach(async () => {
+    const pg = newDb().adapters.createPg();
+    const pool = new pg.Pool();
+    store = new KycCaseStore(pool);
+    await store.ensureSchema();
+    index = new DedupIndex(pool);
+    await index.ensureSchema();
+    docs.clear();
+  });
+
+  async function captured(declared: { name: string; dob: string }, onDocument: Extracted | undefined) {
+    const dek = newDek();
+    const c = await store.createCase(`sub-${randomBytes(4).toString('hex')}`, wrapDek(dek, master));
+    await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ ...declared, nationality: 'Testland' }), dek));
+    // The "image" bytes carry the case id so the injected analyzer can return per-case attributes.
+    await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from(c.caseId), dek) });
+    await store.addEvidence({ caseId: c.caseId, kind: 'liveness', tier: 2, ciphertext: sealBytes(Buffer.from('FACE'), dek), destroyAfter: Date.now() + 864e5 });
+    docs.set(c.caseId, onDocument);
+    return c.caseId;
+  }
+
+  function engine(withGate = true) {
+    return new VerificationEngine({
+      store,
+      getDek: async (id) => { const c = await store.getCase(id); return c ? unwrapDek(c.wrappedDek, master) : null; },
+      screener: loadSanctionsList([], 'test'),
+      webhookSecret: 'wh',
+      liveness: passLiveness,
+      document: docAnalyzer,
+      dedup: withGate ? new DedupGate({ index, keySource }) : undefined,
+    });
+  }
+
+  const PERSON = { name: 'Testa Personne', dob: '1988-08-08' };
+  const PASSPORT: Extracted = { name: 'PERSONNE TESTA', dob: '880808', docNumber: 'TT0000001', issuingCountry: 'UTO' };
+  const ID_CARD: Extracted = { name: 'Testa Personne', dob: '1988-08-08', nationalId: { country: 'UTO', number: '8808080001' } };
+
+  it('first case verifies and binds the person to the case', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    const res = (await engine().runCase(id))!;
+    expect(res.decision).toBe('verified');
+    expect(res.dedup).toEqual({ outcome: 'new-person', reason: undefined });
+    expect(await index.personForCase(id)).toMatch(/^p_/);
+  });
+
+  it('RED I1-2 (engine): the same person passing twice is not verified the second time', async () => {
+    const first = (await engine().runCase(await captured(PERSON, PASSPORT)))!;
+    expect(first.decision).toBe('verified');
+    const secondId = await captured(PERSON, ID_CARD); // other document, same person
+    const second = (await engine().runCase(secondId))!;
+    expect(second.decision).not.toBe('verified');
+    expect(second.decision).toBe('needs-review');
+    expect(second.dedup?.reason).toBe('duplicate-person');
+    expect(second.reasons.some((r) => /one-person check refused: duplicate-person/.test(r))).toBe(true);
+    expect(await index.personForCase(secondId)).toBeNull();
+    expect((await store.getCase(secondId))?.status).not.toBe('verified');
+  });
+
+  it('RED I1-2 (engine): a renewal with a new secret is not verified', async () => {
+    await engine().runCase(await captured(PERSON, PASSPORT), Date.now(), { holderCommitment: 'c-old' });
+    const res = (await engine().runCase(await captured(PERSON, ID_CARD), Date.now(), {
+      holderCommitment: 'c-new-secret',
+      continuityProof: 'any',
+    }))!;
+    expect(res.decision).toBe('needs-review');
+    // No continuity verifier exists yet (ID-S3): refused fail-closed before any proof is checked.
+    expect(res.dedup?.reason).toBe('renewal-proof-unavailable');
+  });
+
+  it('fails closed when the document gives no name and date of birth', async () => {
+    const res = (await engine().runCase(await captured(PERSON, undefined)))!;
+    expect(res.decision).toBe('needs-review');
+    expect(res.dedup?.reason).toBe('insufficient-attributes');
+  });
+
+  it('self-declared identity is never indexed: a false declaration cannot block the real person', async () => {
+    // An applicant declares the victim's name and date of birth, but their document says otherwise.
+    const attacker = (await engine().runCase(
+      await captured(PERSON, { name: 'Other Testperson', dob: '1970-01-01' }),
+    ))!;
+    expect(attacker.decision).toBe('verified');
+    // The real person then verifies normally.
+    const victim = (await engine().runCase(await captured(PERSON, PASSPORT)))!;
+    expect(victim.decision).toBe('verified');
+    expect(victim.dedup?.outcome).toBe('new-person');
+  });
+
+  it('without a gate the engine behaves as before (no dedup field, second case verifies)', async () => {
+    await engine(false).runCase(await captured(PERSON, PASSPORT));
+    const res = (await engine(false).runCase(await captured(PERSON, ID_CARD)))!;
+    expect(res.decision).toBe('verified');
+    expect(res.dedup).toBeUndefined();
+  });
+
+  it('a lost race is downgraded to needs-review', async () => {
+    const [a, b] = [await captured(PERSON, PASSPORT), await captured(PERSON, ID_CARD)];
+    const [ra, rb] = await Promise.all([engine().runCase(a), engine().runCase(b)]);
+    const decisions = [ra!.decision, rb!.decision].sort();
+    expect(decisions).toEqual(['needs-review', 'verified']);
+  });
+});
