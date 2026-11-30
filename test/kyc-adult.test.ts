@@ -92,7 +92,7 @@ describe('VerificationEngine adult check (TOK1B X-1)', () => {
   async function captured(declaredDob = '1990-01-01') {
     const dek = newDek();
     const c = await store.createCase('sub-x1', wrapDek(dek, master));
-    await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ name: 'Testa Adulta', dob: declaredDob, nationality: 'Testland' }), dek));
+    await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ name: 'Testa Adulta', dob: declaredDob, nationality: 'FR' }), dek));
     await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from('DOC'), dek) });
     await store.addEvidence({ caseId: c.caseId, kind: 'liveness', tier: 2, ciphertext: sealBytes(Buffer.from('FACE'), dek), destroyAfter: NOW + 864e5 });
     return c.caseId;
