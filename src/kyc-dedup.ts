@@ -393,6 +393,14 @@ export class DedupGate {
     },
   ) {}
 
+  /** The person a case was already bound to, with that person's status, or null. */
+  async caseBinding(caseId: string): Promise<{ personId: string; status: DedupPerson['status'] } | null> {
+    const personId = await this.deps.index.personForCase(caseId);
+    if (!personId) return null;
+    const p = await this.deps.index.getPerson(personId);
+    return p ? { personId, status: p.status } : null;
+  }
+
   /** Decide whether a credential may be issued for these documents. Read-only. */
   async check(input: {
     documents: DedupAttributes[];

@@ -51,6 +51,13 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     return c.caseId;
   }
 
+  /** A fresh liveness capture on an existing case (a re-run after the first run destroyed it). */
+  async function recapture(caseId: string) {
+    const c = (await store.getCase(caseId))!;
+    const dek = unwrapDek(c.wrappedDek, master);
+    await store.addEvidence({ caseId, kind: 'liveness', tier: 2, ciphertext: sealBytes(Buffer.from('FACE2'), dek), destroyAfter: Date.now() + 864e5 });
+  }
+
   function engine(withGate: boolean | DedupGate = true) {
     return new VerificationEngine({
       store,
@@ -148,6 +155,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     const first = (await engine().runCase(id))!;
     expect(first.decision).toBe('verified');
     const person = await index.personForCase(id);
+    await recapture(id); // the first run destroyed the biometric, as it must
     const again = (await engine().runCase(id))!;
     expect(again.decision).toBe('verified');
     expect(again.dedup?.outcome).toBe('already-bound');
@@ -158,6 +166,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     const id = await captured(PERSON, PASSPORT);
     await engine().runCase(id);
     await index.markRevoked((await index.personForCase(id))!, Date.now());
+    await recapture(id);
     const again = (await engine().runCase(id))!;
     expect(again.decision).toBe('needs-review');
     expect(again.dedup?.reason).toBe('person-revoked');
@@ -180,5 +189,20 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     expect(res.decision).toBe('needs-review');
     expect(reads).toBe(0);
     expect(res.dedup).toBeUndefined();
+  });
+
+  it('review TOK-REV-3 1: any error before the decision still destroys the biometric, and propagates', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    const throwing: DocumentAnalyzer = { async analyze() { throw new Error('model backend down'); } };
+    const e = new VerificationEngine({
+      store,
+      getDek: async (c) => { const k = await store.getCase(c); return k ? unwrapDek(k.wrappedDek, master) : null; },
+      screener: loadSanctionsList([], 'test'),
+      webhookSecret: 'wh',
+      liveness: passLiveness,
+      document: throwing,
+    });
+    await expect(e.runCase(id)).rejects.toThrow(/model backend down/);
+    expect((await store.listEvidence(id)).find((x) => x.kind === 'liveness')?.ciphertext).toBeUndefined();
   });
 });

@@ -73,7 +73,7 @@ export interface EngineResult {
    * One-person check (TOK1B I1-2), present when a dedup gate is configured. Never carries
    * attributes; `personId` is internal and is not returned here.
    */
-  dedup?: { outcome: 'new-person' | 'renewal' | 'refused'; reason?: DedupRefusal };
+  dedup?: { outcome: 'new-person' | 'renewal' | 'refused' | 'already-bound'; reason?: DedupRefusal | 'dedup-unavailable' };
   /** Signed decision event for POST /kyc/webhook (the unchanged entitlement path). */
   signedWebhook: { body: Buffer; headers: Record<string, string> };
 }
@@ -136,6 +136,46 @@ export class VerificationEngine {
 
   /** Run the decision pipeline for a captured case. Returns null for an unknown case. */
   async runCase(caseId: string, now: number = Date.now(), opts: RunCaseOptions = {}): Promise<EngineResult | null> {
+    try {
+      return await this.runCaseInner(caseId, now, opts);
+    } catch (err) {
+      // BIPA: a failure anywhere in the run must not leave the biometric behind. The error
+      // still propagates (the case stays pending for review, as before).
+      await this.deps.store.destroyBiometricsForCase(caseId, now).catch(() => 0);
+      throw err;
+    }
+  }
+
+  /**
+   * TOK1B I1-2. Never throws: a gate failure (secret store, index) is a refusal
+   * (`dedup-unavailable`). Idempotent per case: a case already bound to a person is admitted
+   * again for that person (or refused if the person was revoked), never re-checked against
+   * its own binding.
+   */
+  private async onePersonCheck(
+    gate: DedupGate,
+    caseId: string,
+    document: DocumentResult | undefined,
+    opts: RunCaseOptions,
+    now: number,
+  ): Promise<NonNullable<EngineResult['dedup']>> {
+    try {
+      const bound = await gate.caseBinding(caseId);
+      if (bound) return bound.status === 'live' ? { outcome: 'already-bound' } : { outcome: 'refused', reason: 'person-revoked' };
+      let v = await gate.check({
+        documents: dedupAttributesOf(document),
+        newCommitment: opts.holderCommitment,
+        continuityProof: opts.continuityProof,
+      });
+      // Bind only a would-be `verified`. The primary key decides a race with a concurrent case.
+      if (v.outcome !== 'refused') v = await gate.commit(v, now, caseId);
+      return { outcome: v.outcome, reason: v.reason };
+    } catch {
+      return { outcome: 'refused', reason: 'dedup-unavailable' };
+    }
+  }
+
+  private async runCaseInner(caseId: string, now: number, opts: RunCaseOptions): Promise<EngineResult | null> {
     const { store, screener } = this.deps;
     const c = await store.getCase(caseId);
     if (!c) return null;
@@ -186,25 +226,18 @@ export class VerificationEngine {
     if (screening.result === 'hit') reasons.push(`sanctions hit (${screening.hits[0]?.entry.source ?? 'list'})`);
     if (screening.result === 'review') reasons.push(`screening review: ${screening.reviewReason ?? 'weak match'}`);
 
-    // --- One person, one credential (TOK1B I1-2) ---
-    let dedupVerdict = this.deps.dedup
-      ? await this.deps.dedup.check({
-          documents: dedupAttributesOf(document),
-          newCommitment: opts.holderCommitment,
-          continuityProof: opts.continuityProof,
-        })
-      : undefined;
-    if (dedupVerdict?.outcome === 'refused') reasons.push(`one-person check refused: ${dedupVerdict.reason}`);
-
     // --- Combine → decision ---
     let decision = this.decide({ liveness, document, screening, hasFace: !!faceEv, hasDoc: !!docEv });
-    if (decision === 'verified' && dedupVerdict && this.deps.dedup) {
-      if (dedupVerdict.outcome !== 'refused') {
-        // Bind only a final `verified`. The primary key decides a race with a concurrent case.
-        dedupVerdict = await this.deps.dedup.commit(dedupVerdict, now, caseId);
-        if (dedupVerdict.outcome === 'refused') reasons.push(`one-person check refused: ${dedupVerdict.reason}`);
+
+    // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
+    let dedup: EngineResult['dedup'];
+    if (decision === 'verified' && this.deps.dedup) {
+      dedup = await this.onePersonCheck(this.deps.dedup, caseId, document, opts, now);
+      if (dedup.outcome === 'refused') {
+        decision = 'needs-review';
+        // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
+        reasons.push('one-person check refused');
       }
-      if (dedupVerdict.outcome === 'refused') decision = 'needs-review';
     }
 
     // --- Destroy the biometric immediately (BIPA) ---
@@ -239,7 +272,6 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    const dedup = dedupVerdict ? { outcome: dedupVerdict.outcome, reason: dedupVerdict.reason } : undefined;
     return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, dedup, signedWebhook };
   }
 
