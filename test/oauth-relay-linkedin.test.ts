@@ -22,6 +22,7 @@ import {
   SOCIAL_ASSERTION_AUD,
   SOCIAL_ASSERTION_TTL_S,
   SOCIAL_ASSERTION_TYP,
+  signSocialAssertion,
 } from '../src/oauth-relay/linkedin.js';
 import type { RedisLike } from '../src/redis.js';
 import {
@@ -353,6 +354,17 @@ describe('GET /oauth/linkedin/callback', () => {
     expect(r.status).toBe(404);
     expect(await r.json()).toMatchObject({ error: 'unknown_provider' });
     expect(up.seen).toHaveLength(0);
+  });
+});
+
+describe('signSocialAssertion', () => {
+  it('refuses a signing key without a kid', async () => {
+    await expect(
+      signSocialAssertion(
+        { signingJwk: { kty: 'RSA', n: 'x', e: 'AQAB' }, issuer: 'https://auth.example' },
+        { sub: 's', handle: 'h', network: 'linkedin', state: 'st' },
+      ),
+    ).rejects.toThrow(/kid/);
   });
 });
 

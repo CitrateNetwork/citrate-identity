@@ -303,14 +303,10 @@ export async function createProvider(
   const relayLimiter = options.rateLimiter ?? createRateLimiter(options.redis);
   mountOAuthRelay(provider, { ...(options.oauthRelay ?? {}), rateLimiter: relayLimiter });
   // LinkedIn social-identity relay (GET /oauth/linkedin/start|callback): the
-  // server-side code exchange returns only {handle, sub} to the loopback; the
-  // LinkedIn token never leaves this authority. State in Redis when wired.
+  // server-side code exchange returns only a signed assertion to the loopback;
+  // the LinkedIn token never leaves this authority. State in Redis when wired.
+  // Mounted below, once the signing key is loaded.
   // See src/oauth-relay/linkedin.ts and citrate-core docs/LINKEDIN_RELAY_SPEC.md.
-  mountLinkedInRelay(provider, {
-    ...(options.oauthRelay ?? {}),
-    rateLimiter: relayLimiter,
-    ...(options.redis ? { redis: options.redis } : {}),
-  });
 
   // SIWE login. The signing JWK is the same RS256 key the authority publishes
   // via JWKS, so direct-path ID tokens verify against `/jwks`. `keys[0]` is
@@ -318,6 +314,14 @@ export async function createProvider(
   // keys are published-but-retiring verify-only keys kept for the rotation
   // overlap window (FUA-IDENTITY-06).
   const jwks = await loadOrCreateJwks();
+  // The LinkedIn relay signs its social assertion with the same active key
+  // (`keys[0]`), so Core verifies it against this authority's `/jwks` (L6-WP16a).
+  mountLinkedInRelay(provider, {
+    ...(options.oauthRelay ?? {}),
+    rateLimiter: relayLimiter,
+    ...(options.redis ? { redis: options.redis } : {}),
+    assertionSigner: { signingJwk: jwks.keys[0], issuer },
+  });
   const rpcUrl = options.rpcUrl ?? process.env.CITRATE_RPC_URL;
   const publicClient =
     options.publicClient ??

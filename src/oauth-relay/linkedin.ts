@@ -6,7 +6,13 @@
  *   GET /oauth/linkedin/callback?code&state
  *     exchanges the code server side (with the secret), reads `sub` and a
  *     handle from userinfo, discards the LinkedIn token, and 302s to
- *     http://127.0.0.1:8975/oauth/callback?state&handle&sub.
+ *     http://127.0.0.1:8975/oauth/callback?state&assertion, where `assertion`
+ *     is a JWS (RS256, `typ: citrate-social-assertion+jwt`, `aud:
+ *     citrate-core-social`) over `{ iss, sub, handle, network, state_hash,
+ *     iat, exp }` (5 minutes), signed with this authority's active signing key
+ *     (its `kid` is in `/jwks`). The desktop verifies it, so it never takes a
+ *     handle from an unsigned URL (L6-WP16a). `state_hash` is the base64url
+ *     SHA-256 of the desktop's `state`, binding the assertion to one link.
  *
  * LinkedIn is a confidential client without public-client PKCE, and identity
  * needs only the handle plus proof of ownership, so the LinkedIn token never
@@ -26,7 +32,12 @@
  * - LinkedIn errors reach the loopback as a fixed code, never echoed.
  * - Never logs a code, state, token, handle or secret. `Cache-Control: no-store`.
  * - Per-IP rate limit on both routes. `OAUTH_RELAY=0` turns them off.
+ * - No signing key configured: the callback answers `server_error`, never an
+ *   unsigned handle. The assertion audience is not an OIDC client id, so an ID
+ *   token never passes as an assertion and an assertion never as an ID token.
  */
+import { createHash } from 'node:crypto';
+import { importJWK, SignJWT, type JWK } from 'jose';
 import type { ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
 import { clientIp, type RateLimiter } from '../auth/rate-limit.js';
@@ -52,6 +63,41 @@ export const LINKEDIN_TOKEN_URL = 'https://www.linkedin.com/oauth/v2/accessToken
 export const LINKEDIN_USERINFO_URL = 'https://api.linkedin.com/v2/userinfo';
 export const LINKEDIN_SCOPE = 'openid profile';
 export const LINKEDIN_STATE_TTL_MS = 5 * 60 * 1000;
+/** The signed assertion's JOSE `typ`, audience and lifetime (L6-WP16a). */
+export const SOCIAL_ASSERTION_TYP = 'citrate-social-assertion+jwt';
+export const SOCIAL_ASSERTION_AUD = 'citrate-core-social';
+export const SOCIAL_ASSERTION_TTL_S = 300;
+
+/** Which key signs assertions, and the issuer they name. */
+export interface SocialAssertionSigner {
+  /** A private RS256 JWK with a `kid` (the authority's active signer). */
+  signingJwk: JWK;
+  issuer: string;
+}
+
+/** base64url(SHA-256(state)), no padding. */
+export function socialStateHash(state: string): string {
+  return createHash('sha256').update(state, 'utf8').digest('base64url');
+}
+
+/** Signs the social assertion for one completed link. */
+export async function signSocialAssertion(
+  signer: SocialAssertionSigner,
+  claims: { sub: string; handle: string; network: 'linkedin'; state: string },
+  nowS: number = Math.floor(Date.now() / 1000),
+): Promise<string> {
+  const kid = signer.signingJwk.kid;
+  if (!kid) throw new Error('the signing key has no kid');
+  const key = await importJWK(signer.signingJwk, 'RS256');
+  return new SignJWT({ handle: claims.handle, network: claims.network, state_hash: socialStateHash(claims.state) })
+    .setProtectedHeader({ alg: 'RS256', kid, typ: SOCIAL_ASSERTION_TYP })
+    .setIssuer(signer.issuer)
+    .setSubject(claims.sub)
+    .setAudience(SOCIAL_ASSERTION_AUD)
+    .setIssuedAt(nowS)
+    .setExpirationTime(nowS + SOCIAL_ASSERTION_TTL_S)
+    .sign(key);
+}
 
 /** Opaque desktop state: 16 to 128 unreserved characters. */
 const STATE_RE = /^[A-Za-z0-9\-._~]{16,128}$/;
@@ -159,7 +205,7 @@ function loopback(params: Record<string, string>): string {
 
 export function mountLinkedInRelay(
   provider: Provider,
-  opts: OAuthRelayOptions & { rateLimiter: RateLimiter; redis?: RedisLike },
+  opts: OAuthRelayOptions & { rateLimiter: RateLimiter; redis?: RedisLike; assertionSigner?: SocialAssertionSigner },
 ): void {
   const env = opts.env ?? process.env;
   const enabled = env['OAUTH_RELAY'] !== '0';
@@ -309,7 +355,14 @@ export function mountLinkedInRelay(
       if (typeof sub !== 'string' || !sub || !handle) {
         return back({ error: 'server_error' }, 'userinfo_rejected', ui.status);
       }
-      back({ handle, sub }, 'linked', ui.status);
+      if (!opts.assertionSigner) return back({ error: 'server_error' }, 'no_signer');
+      let assertion: string;
+      try {
+        assertion = await signSocialAssertion(opts.assertionSigner, { sub, handle, network: 'linkedin', state });
+      } catch {
+        return back({ error: 'server_error' }, 'sign_failed');
+      }
+      back({ assertion }, 'linked', ui.status);
     } catch {
       note(op, 'internal_error', 500);
       if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
