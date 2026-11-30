@@ -11,11 +11,13 @@
  * (the feeds change multiple times/week) that hands entries to this module. This
  * file is the matcher + adjudication logic, fully offline-testable.
  *
- * EMBARGO (ITAR/EAR + OFAC comprehensive): declared nationality against the
- * comprehensively-embargoed jurisdictions routes to `review` (human adjudication),
- * never an auto-grant. The exact list is confirmed by export-control counsel in the
- * go-live packet (planset O4); the default below is the standard comprehensive set.
+ * EMBARGO (ITAR/EAR + OFAC comprehensive): the declared AND the document nationality are
+ * classified against the dated list in `kyc-embargo.ts` (TOK1B X-2). A comprehensively
+ * embargoed jurisdiction, a covered region or an export-controlled destination routes to
+ * `review` (human adjudication), never an auto-grant. Counsel confirms the list (planset O4).
  */
+
+import { DEFAULT_EMBARGO_LIST, embargoStatus, type EmbargoList, type EmbargoStatus } from './kyc-embargo.js';
 
 export interface SanctionsEntry {
   /** Primary name as listed. */
@@ -59,13 +61,13 @@ export interface ScreeningResult {
    */
   corroboration?: 'dob-match' | 'dob-conflict' | 'name-only';
   listVersion: string;
+  /** Embargo listing that applied, if any (TOK1B X-2). */
+  embargo?: EmbargoStatus;
+  /** Version of the embargo list used, so a stale list shows in every result. */
+  embargoListVersion: string;
   screenedAt: number;
 }
 
-/** Comprehensive-embargo jurisdictions (default; counsel confirms — planset O4). */
-export const DEFAULT_EMBARGOED = new Set(
-  ['cuba', 'iran', 'north korea', 'dprk', 'syria', 'crimea', 'donetsk', 'luhansk'].map((s) => s),
-);
 
 /** Strong-match threshold (adjudicate as a hit) and weak-match (route to review). */
 const HIT_THRESHOLD = 0.87;
@@ -155,10 +157,13 @@ export class SanctionsScreener {
   constructor(
     private readonly entries: SanctionsEntry[],
     private readonly listVersion: string,
-    private readonly embargoed: Set<string> = DEFAULT_EMBARGOED,
+    private readonly embargoList: EmbargoList = DEFAULT_EMBARGO_LIST,
   ) {}
 
-  screen(input: { name: string; nationality?: string; dob?: string }, now: number = Date.now()): ScreeningResult {
+  screen(
+    input: { name: string; nationality?: string; documentNationality?: string; dob?: string },
+    now: number = Date.now(),
+  ): ScreeningResult {
     const hits: SanctionsHit[] = [];
     for (const entry of this.entries) {
       const candidates = [entry.name, ...(entry.aliases ?? [])];
@@ -175,9 +180,8 @@ export class SanctionsScreener {
     }
     hits.sort((a, b) => b.score - a.score);
 
-    // Embargoed nationality → route to review (adjudication), never auto-grant.
-    const nat = input.nationality ? normalizeName(input.nationality) : '';
-    const embargoHit = nat && [...this.embargoed].some((e) => nat.includes(e));
+    // Embargoed or export-controlled nationality (declared or on the document) → review.
+    const embargo = embargoStatus([input.nationality, input.documentNationality], this.embargoList) ?? undefined;
 
     let result: ScreeningResult['result'] = 'clear';
     let reviewReason: string | undefined;
@@ -200,15 +204,31 @@ export class SanctionsScreener {
       result = 'review';
       reviewReason = 'weak name match — manual adjudication';
     }
-    if (embargoHit && result !== 'hit') {
+    if (embargo && result !== 'hit') {
       result = 'review';
-      // Keep a DOB-conflict reason if we already set one; otherwise state the embargo.
+      // Keep a DOB-conflict reason if we already set one; otherwise state the listing.
       if (corroboration !== 'dob-conflict') {
-        reviewReason = `declared nationality in an embargoed jurisdiction (${input.nationality})`;
+        reviewReason =
+          embargo.list === 'unrecognised'
+            ? 'nationality not recognised; manual review'
+            : embargo.list === 'export-control'
+            ? `nationality is an export-controlled destination (${embargo.country}); review against current export rules`
+            : embargo.list === 'region'
+              ? `declared location in an embargoed region (${embargo.country})`
+              : `nationality in an embargoed jurisdiction (${embargo.country})`;
       }
     }
 
-    return { result, hits, reviewReason, corroboration, listVersion: this.listVersion, screenedAt: now };
+    return {
+      result,
+      hits,
+      reviewReason,
+      corroboration,
+      listVersion: this.listVersion,
+      embargo,
+      embargoListVersion: this.embargoList.version,
+      screenedAt: now,
+    };
   }
 }
 
