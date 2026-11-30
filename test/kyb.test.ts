@@ -158,3 +158,61 @@ describe('KybStore dual control', () => {
     await expect(store.approve(badId, 'admin-b', 4000)).rejects.toThrow(/not approvable/);
   });
 });
+
+describe('staff operators (INV-W6) and the per-owner staff bound (INV-W3)', () => {
+  let store: KybStore;
+  const deps = () => ({ lookupPerson: lookup, screener, keySource, store });
+
+  beforeEach(async () => {
+    store = new KybStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+  });
+
+  /** Register and approve an organisation owned 100% by `ownerCase`. */
+  async function org(registrationNumber: string, ownerCase = 'case-alice') {
+    const r = await assessKyb(app({ registrationNumber, owners: [{ caseId: ownerCase, ownershipBp: 10000, control: true }] }), deps());
+    const id = await store.record(r, 'admin-a', 1000);
+    await store.approve(id, 'admin-b', 2000);
+    return id;
+  }
+
+  it('RED I1-5: the same person as staff in a second institution is refused', async () => {
+    const a = await org('A-0001');
+    const b = await org('B-0002');
+    await store.bindStaff(a, 'case-alice', lookup, 3000);
+    await expect(store.bindStaff(b, 'case-alice', lookup, 4000)).rejects.toThrow(/already staff/);
+    // Re-binding to the same institution is a no-op, not an error.
+    await expect(store.bindStaff(a, 'case-alice', lookup, 5000)).resolves.toBeUndefined();
+  });
+
+  it('RED I1-5: an owner with two companies cannot exceed the aggregate staff bound', async () => {
+    // BDD F3 "Splitting a fleet across companies adds no weight".
+    const a = await org('A-0001');
+    const b = await org('B-0002');
+    await store.bindStaff(a, 'case-alice', lookup, 3000);
+    await expect(store.bindStaff(b, 'case-alice', lookup, 3000)).rejects.toThrow(/already staff/);
+    expect(await store.ownerAggregate('p_alice')).toEqual({ institutions: 2, distinctStaff: 1, staffBound: 2 });
+
+    // Distinct staff across both companies, never a per-company sum.
+    await store.bindStaff(b, 'case-bob', lookup, 4000);
+    expect(await store.ownerAggregate('p_alice')).toEqual({ institutions: 2, distinctStaff: 2, staffBound: 4 });
+    const perCompany = await Promise.all([a, b].map((id) => store.staffOf(id)));
+    expect(perCompany.map((s) => s.length)).toEqual([1, 1]);
+  });
+
+  it('staff must be verified, person-bound adults, bound to an approved institution', async () => {
+    const a = await org('A-0001');
+    await expect(store.bindStaff(a, 'case-unbound', lookup, 3000)).rejects.toThrow(/verified, person-bound adult/);
+    await expect(store.bindStaff(a, 'case-nobody', lookup, 3000)).rejects.toThrow(/verified, person-bound adult/);
+    const pending = await store.record(
+      await assessKyb(app({ registrationNumber: 'P-0003' }), deps()),
+      'admin-a',
+      1000,
+    );
+    await expect(store.bindStaff(pending, 'case-carol', lookup, 3000)).rejects.toThrow(/approved/);
+  });
+
+  it('an owner of nothing has an empty aggregate', async () => {
+    expect(await store.ownerAggregate('p_carol')).toEqual({ institutions: 0, distinctStaff: 0, staffBound: 0 });
+  });
+});
