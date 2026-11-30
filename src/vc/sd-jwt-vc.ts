@@ -62,8 +62,17 @@ export async function issueKycAttestation(input: {
   issuer: { iss: string; kid: string; privateKey: KeyLike };
   status: { list: StatusList; uri: string };
   now: number;
+  /**
+   * `sbt`: the credential backs the membership token path, so the case MUST be bound to a
+   * deduplicated person (I1-2); a manually approved case without that link is refused.
+   * `kyc` (default): a plain KYC attestation; `unique_person` is disclosed only if bound.
+   */
+  purpose?: 'kyc' | 'sbt';
 }): Promise<{ sdJwt: string; statusIdx: number }> {
   const { facts, now } = input;
+  if (input.purpose === 'sbt' && !facts.personBound) {
+    throw new VcIssueError('SBT-path credential requires a deduplicated person record (TOK1B I1-2)');
+  }
   if (facts.status !== 'verified') throw new VcIssueError('KYC record is not verified');
   if (facts.expiresAt <= now) throw new VcIssueError('KYC record has expired');
   if (facts.adult !== 'adult') throw new VcIssueError('adult check has not passed (TOK1B X-1)');
