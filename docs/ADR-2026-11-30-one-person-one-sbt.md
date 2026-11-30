@@ -5,7 +5,7 @@ author: Larry Klosowski
 status: proposed
 planset: tok1b-mainnet (citrate-federation branch planset/tok1b-mainnet)
 work-package: TOK1B-I1-1
-invariants: INV-I1, INV-I2, INV-I3, INV-I6, INV-I7, INV-W1, INV-W5, assumption A-1
+invariants: INV-I1, INV-I2, INV-I3, INV-I6, INV-I7, INV-W1, INV-W3, INV-W4, INV-W5, INV-W6, assumption A-1
 ---
 
 # ADR: one natural person, one live membership token
@@ -91,6 +91,10 @@ rule against the TOK1B institution pool (section 6).
    recoverable credential plus the retention window of the identity record, and it is erased
    with the person record. It is never exported, never written on chain and never put in a
    credential.
+   Erasing a person record while its credential is live or recoverable first revokes the
+   credential (the revocation recorded on the ledger), and no new credential issues against
+   an erased record's attributes before d has passed. Otherwise an erasure request followed
+   by re-enrolment with a new secret would yield two live tokens.
 
 ### 3. What leaves the attestor
 
@@ -130,11 +134,19 @@ two are reconciled as follows:
 2. **Consensus weight: separate, capped pool.** An institution verified through the KYB tier
    (I1-5), with its beneficial owners identified, receives an organisation credential and an
    OrgSBT. Its fleet weight comes from the institution pool and is capped per beneficial owner;
-   it is never attributed to its staff or owners (INV-W4).
-3. **Staff stay persons.** Each member of staff who operates nodes holds their own MemberSBT.
-   Nodes on employer hardware count for the employer (A-3). A person's individual weight, from
-   their own nodes and any employer nodes not counted in an institution fleet, is at most 2
-   (INV-W5). A one-person company therefore gives its owner no more weight than a person.
+   it is never attributed to its staff or owners (INV-W4). The KYB tier resolves every
+   beneficial owner through the section 2 keyed index to a person record, and the
+   organisation credential carries an opaque owner reference derived from that record (never
+   PII). Two companies of one owner, verified separately, therefore aggregate under one owner:
+   the fleet size N_O and the staff count S_O are summed over every institution the owner
+   holds (INV-W3), so splitting a fleet across companies adds no weight.
+3. **Staff stay persons.** Each member of staff who operates nodes holds their own MemberSBT,
+   and an SBT is bound as staff operator to at most one institution; a second binding is
+   refused (INV-W6). Nodes on employer hardware count for the employer (A-3). A person's
+   individual weight, from their own nodes and any employer nodes not counted in an institution
+   fleet, is at most 2 (INV-W5). A one-person company is bounded by its staff bound (at most
+   2 x 1 = 2 institution weight), and that institution weight is not attributed to its owner
+   as a person; the owner's individual weight stays at most 2, from their own nodes only.
 4. **Governance: persons only.** One live MemberSBT, one vote (paper G.7). An OrgSBT carries no
    vote and cannot receive delegations.
 
