@@ -30,7 +30,7 @@ sequenceDiagram
     Note over A: KYC decision, 1:1 face match, sanctions screen,<br/>dedup index (assumption A-1); biometric destroyed
     A->>A: e = expiry, C = H(idc, attrs, pk(skA), e)
     A->>R: sign_skA(C) (commitment batch)
-    R->>R: verify signature of a governed, in-scope attestor; insert C into the tree
+    R->>R: verify the attestor signature (scope and governance: AttestorRegistry TLA+); insert C into the tree
     A->>P: C, e
     P->>M: pi = ZK{ s, attrs, e : C = H(H(s), attrs, pk(skA), e) is in tree(R), C not revoked }, public N = H(s, "citrate-sbt"), bound to wallet w
     M->>M: verify pi against the root; N unused; mint token to w
@@ -38,13 +38,24 @@ sequenceDiagram
 
 ## Security goals and ProVerif queries
 
-| Goal | Query in `formal/proverif/attestation.pv` | Invariant |
+| Goal | Query in `formal/proverif/attestation.pv` | Relation to the register |
 |---|---|---|
-| The holder secret never leaks | `query attacker(secretAlice)` | INV-I2, INV-I3 (nullifier unforgeable) |
-| The attestor key never leaks | `query attacker(skA)` | INV-I4 |
+| The holder secret never leaks (so nobody else can derive the nullifier or prove for the credential) | `query attacker(secretAlice)` | supports INV-I2/I3, which are state and checked in TLA+ |
+| The attestor signing key never leaks | `query attacker(skA)` | precondition of INV-I4 (scope is not modelled here) |
 | The chain does not let anyone confirm a guess of a person's attributes offline | `weaksecret attrsAlice` | INV-I1 |
-| A token is minted only from an attestor-issued credential | `event(Minted(n, w, cc)) ==> event(Issued(cc))` | INV-I4, INV-I5 |
-| Alice's token goes only to the wallet she proved for (no front-running of the proof) | `event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w))` | INV-I6 |
+| Only attestor-signed commitments mint (non-injective: signature authenticity) | `event(Minted(n, w, cc)) ==> event(Issued(cc))` | precondition of INV-I4 |
+| Mint authenticity: Alice's token goes only to the wallet she proved for (no front-running of the proof) | `event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w))` | no register row; a requirement on the I3-1 circuit and I3-3 contract |
+
+Not covered here, and where each is checked: INV-I2 (one token per nullifier) and INV-I3
+(nullifier never reused): AttestorRegistry TLA+ (citrate-chain#511); INV-I4 (attestor scope,
+removal stops attestations): AttestorRegistry TLA+; INV-I5 (per-attestor mint cap per epoch,
+payout non-revocation proof): AttestorRegistry TLA+; INV-I6 (the token is non-transferable):
+AttestorRegistry TLA+ and the MemberSBT v2 forge tests (I3-3).
+
+The model runs replicated sessions of two honest persons (Alice and Bob) and the honest
+attestor, each person-attestor session on its own private channel, plus an attestor that
+issues for any attacker-chosen attributes. The expiry is a public constant (a guessable
+timestamp), so hiding rests on the holder secret alone.
 
 Negative models (each must FAIL its named query, proving the query constrains something):
 
@@ -62,6 +73,10 @@ Negative models (each must FAIL its named query, proving the query constrains so
   `specs/tla/tok1b/AttestorRegistry.tla`, INV-I2 and INV-I3).
 - One person, one credential is assumption A-1 (the attestor's dedup index, ID-S1 I1-2).
 - The person-attestor channel is confidential and authenticated (TLS and the OIDC session).
+- One attestor key; the registry accepts any signature under it. Attestor scope, governed
+  add and removal, and mint caps are not modelled here (AttestorRegistry TLA+, chain#511).
+- The mint correspondence is non-injective: it shows signature authenticity only; one mint
+  per credential is state (AttestorRegistry INV-I2/I3).
 - The attacker controls the network and the chain inputs and may act as any number of
   dishonest verified members (it can obtain real credentials for its own attributes).
 - Attestor key compromise, revocation and the 30-day non-revocation re-proof are out of
@@ -82,4 +97,4 @@ Negative models (each must FAIL its named query, proving the query constrains so
 | | the other four | true |
 
 Run: `proverif formal/proverif/attestation.pv` and each `*.negative.pv`. Every model
-terminates in under a second.
+terminates in about 3 seconds (replicated sessions, two persons).

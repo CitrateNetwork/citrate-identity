@@ -47,6 +47,10 @@ table registry(bitstring).
 
 free secretAlice: bitstring [private].
 free attrsAlice: bitstring [private].
+free secretBob: bitstring [private].
+free attrsBob: bitstring [private].
+(* The expiry is a guessable timestamp, so it is public and carries no entropy. *)
+free expiry: bitstring.
 free skA: skey [private].
 
 event Issued(bitstring).
@@ -58,34 +62,37 @@ query attacker(secretAlice).
 query attacker(skA).
 (* INV-I1: the on-chain commitment does not let anyone guess the attributes offline. *)
 weaksecret attrsAlice.
-(* Mint authenticity: a token is minted only from an attestor-issued credential. *)
+(* Only attestor-signed commitments mint (non-injective: signature authenticity; *)
+(* one mint per credential is state, checked in TLA+ AttestorRegistry).          *)
 query n: bitstring, w: wallet, cc: bitstring; event(Minted(n, w, cc)) ==> event(Issued(cc)).
 (* Wallet binding: a token for Alice's nullifier goes only to the wallet Alice proved for. *)
 query w: wallet, cc: bitstring; event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w)).
 
-let Alice =
-  out(pa, (attrsAlice, idcom(secretAlice)));
-  in(pa, (cA: bitstring, e: bitstring));
+let Person(sec: bitstring, at: bitstring) =
+  new sess: channel;
+  out(pa, sess);
+  out(sess, (at, idcom(sec)));
+  in(sess, (cA: bitstring, e: bitstring));
   new w: wallet;
   out(c, w);
-  event HolderProved(nul(secretAlice), w);
-  out(c, zk(secretAlice, attrsAlice, e, cA, w)).
+  event HolderProved(nul(sec), w);
+  out(c, zk(sec, at, e, cA, w)).
 
 (* The attestor after a successful KYC decision and dedup (assumption A-1). *)
 let AttestorHonest =
-  in(pa, (a: bitstring, idc: bitstring));
-  new e: bitstring;
+  in(pa, sess: channel);
+  in(sess, (a: bitstring, idc: bitstring));
+  let e = expiry in
   let cc = commit(idc, a, pk(skA), e) in
   event Issued(cc);
   out(c, sign(cc, skA));
   out(c, attrhash(a));
-  out(c, e);
-  out(pa, (cc, e)).
+  out(sess, (cc, e)).
 
 (* The same attestor serving dishonest verified members (the attacker). *)
 let AttestorPublic =
   in(c, (a: bitstring, idc: bitstring));
-  new e: bitstring;
+  let e = expiry in
   let cc = commit(idc, a, pk(skA), e) in
   event Issued(cc);
   out(c, sign(cc, skA));
@@ -104,4 +111,4 @@ let Contract =
 
 process
   out(c, pk(skA));
-  ( Alice | AttestorHonest | !AttestorPublic | !Registry | !Contract )
+  ( !Person(secretAlice, attrsAlice) | !Person(secretBob, attrsBob) | !AttestorHonest | !AttestorPublic | !Registry | !Contract )
