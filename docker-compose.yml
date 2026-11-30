@@ -28,6 +28,22 @@ services:
       PORT: "3000"
       ISSUER_URL: ${ISSUER_URL}
       COOKIE_KEYS: ${COOKIE_KEYS}
+      # Browser session lifetime on auth.citrate.ai (seconds). Unset = 14 days
+      # idle, no absolute limit (src/auth/session-lifetime.ts).
+      SESSION_IDLE_TTL_SECONDS: ${SESSION_IDLE_TTL_SECONDS:-}
+      SESSION_ABSOLUTE_TTL_SECONDS: ${SESSION_ABSOLUTE_TTL_SECONDS:-}
+      # 1 = Sign out / Sign out of all sessions on /account, the per-account
+      # Session/Grant index, and POST /logout everywhere ending them. Unset = off.
+      ACCOUNT_SESSION_CONTROLS: ${ACCOUNT_SESSION_CONTROLS:-}
+      # RP-initiated logout with no confirm click for a valid id_token_hint, and
+      # a logout that ends the whole browser session (src/logout-ui.ts). Unset = off.
+      RP_LOGOUT_SEAMLESS: ${RP_LOGOUT_SEAMLESS:-}
+      # 1 = register <orchard origin>/join?signed_out=1 as a post-logout URI.
+      ORCHARD_SIGNED_OUT_URI: ${ORCHARD_SIGNED_OUT_URI:-}
+      # 1 = accept prompt=select_account (shows the sign-in page). Unset = refused.
+      OIDC_PROMPT_SELECT_ACCOUNT: ${OIDC_PROMPT_SELECT_ACCOUNT:-}
+      # GET / redirects here (https only). Unset = GET / is a 404.
+      AUTH_ROOT_REDIRECT_URL: ${AUTH_ROOT_REDIRECT_URL:-}
       EXPLORER_ORIGIN: ${EXPLORER_ORIGIN}
       DASHBOARD_ORIGIN: ${DASHBOARD_ORIGIN}
       # memrizz RP (federated agent-memory webapp). Echoed for CORS + the memrizz
@@ -56,9 +72,12 @@ services:
       STUDIO_ORIGIN: ${STUDIO_ORIGIN:-}
       WALLETCONNECT_PROJECT_ID: ${WALLETCONNECT_PROJECT_ID:-}
       KYC_WEBHOOK_SECRET: ${KYC_WEBHOOK_SECRET}
-      # Optional dedicated secret for the server-side /kyc/status re-check; falls
-      # back to KYC_WEBHOOK_SECRET when unset (endpoint disabled if both unset).
+      # Dedicated secret for the server-side /kyc/status re-check. NO fallback to
+      # KYC_WEBHOOK_SECRET: with neither this nor KYC_STATUS_SECRETS set, the
+      # endpoint is disabled (503), and core-membership's grant re-check fails closed.
       KYC_STATUS_SECRET: ${KYC_STATUS_SECRET:-}
+      # Per-caller status secrets, "name:secret,name:secret" (see .env.production.example).
+      KYC_STATUS_SECRETS: ${KYC_STATUS_SECRETS:-}
       # Operator alert recipients when a KYC case parks in needs-review
       # (comma-separated). MUST be listed here: this service has an explicit
       # `environment:` map and NO env_file, so a var added only to .env never
@@ -133,6 +152,30 @@ services:
       CITRATE_AA_DISCORD_CLIENT_SECRET: ${CITRATE_AA_DISCORD_CLIENT_SECRET:-}
       CITRATE_AA_X_CLIENT_ID: ${CITRATE_AA_X_CLIENT_ID:-}
       CITRATE_AA_X_CLIENT_SECRET: ${CITRATE_AA_X_CLIENT_SECRET:-}
+      # L6-WP04 OAuth token relay (POST /oauth/relay/v1/{provider}/token|refresh|revoke).
+      # The relay adds the provider client secret server side so desktop builds never
+      # hold one. A provider with either value unset answers 503 not_configured and is
+      # never called. OAUTH_RELAY=0 turns every relay route off (503 relay_disabled).
+      # These are the CONNECTIONS apps, separate from the CITRATE_AA_GITHUB_* login
+      # federation app above. Values come from 1Password; see docs/OAUTH_RELAY.md.
+      # LinkedIn social-identity relay (GET /oauth/linkedin/start|callback); its own
+      # 1Password item. Either unset = /start answers 503. See docs/OAUTH_LINKEDIN.md.
+      LINKEDIN_CLIENT_ID: ${LINKEDIN_CLIENT_ID:-}
+      LINKEDIN_CLIENT_SECRET: ${LINKEDIN_CLIENT_SECRET:-}
+      OAUTH_RELAY: ${OAUTH_RELAY:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      NOTION_CLIENT_ID: ${NOTION_CLIENT_ID:-}
+      NOTION_CLIENT_SECRET: ${NOTION_CLIENT_SECRET:-}
+      # Slack: Core Slack MCP user app (user scopes only). Same 503 rule.
+      SLACK_CLIENT_ID: ${SLACK_CLIENT_ID:-}
+      SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET:-}
+      # Core Asana and HubSpot MCP apps (identity #59). Same 503 rule. Without
+      # these lines the values in .env never reach the container.
+      ASANA_CLIENT_ID: ${ASANA_CLIENT_ID:-}
+      ASANA_CLIENT_SECRET: ${ASANA_CLIENT_SECRET:-}
+      HUBSPOT_CLIENT_ID: ${HUBSPOT_CLIENT_ID:-}
+      HUBSPOT_CLIENT_SECRET: ${HUBSPOT_CLIENT_SECRET:-}
       # FWA #87.1 — Resend transactional email (verification codes). SMTP egress
       # is blocked on the droplet, so this HTTPS sender is REQUIRED for the
       # password verified-email flow (else register/login 503).
@@ -206,7 +249,9 @@ services:
       start_period: 5s
 
   caddy:
-    image: caddy:2-alpine
+    # Pinned by digest (L9-WP08): the Caddyfile's TLS policy needs Caddy 2.10+ for the
+    # x25519mlkem768 curve, and a floating tag could move the TLS stack under us.
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     # OPTIONAL ingress. Remove this service if the VPS already fronts identity with
     # its own TLS/ingress (then publish identity's port instead).

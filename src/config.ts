@@ -1,4 +1,7 @@
+import { ORCHARD_CLIENTS, ORCHARD_SIGNED_OUT_PATH } from './orchard-clients.js';
 import { isRevokedByEpoch, tokenAuthSec } from './auth/account-epoch.js';
+import { logoutSource, postLogoutSuccessSource } from './logout-ui.js';
+import { sessionLifetimeFromEnv, sessionTtlSeconds } from './auth/session-lifetime.js';
 import {
   readFileSync,
   writeFileSync,
@@ -11,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { getAddress, isAddress } from 'viem';
-import type { Account, Configuration, FindAccount } from 'oidc-provider';
+import { interactionPolicy, type Account, type Configuration, type FindAccount } from 'oidc-provider';
 import { getKycStore, effectiveVerified, type KycStatus } from './kyc.js';
 import { getUserStore } from './auth/stores.js';
 import { resolveEntitlementClaim, ENTITLEMENT_CLAIM } from './entitlements.js';
@@ -316,6 +319,10 @@ export const TRUSTED_FIRST_PARTY_CLIENT_IDS: ReadonlySet<string> = new Set([
   // citrate-studio. First-party, Citrate-owned end-to-end, so consent is
   // auto-granted like the web RPs.
   'citrate-core',
+  // citrate-account — auth.citrate.ai's own /account/reauth (sign in again
+  // before adding a passkey). Same-origin with the issuer, openid only; its
+  // client is registered in server.ts.
+  'citrate-account',
 ]);
 
 /** True iff `clientId` is a Citrate-owned trusted first-party RP (TD-8). */
@@ -323,11 +330,108 @@ export function isTrustedFirstPartyClient(clientId: string): boolean {
   return TRUSTED_FIRST_PARTY_CLIENT_IDS.has(clientId);
 }
 
+/**
+ * Desktop clients that sign in through the system browser. Signing out of the
+ * app revokes its token, but the browser keeps its auth.citrate.ai session, so
+ * without a prompt every later sign-in would complete silently as that same
+ * account and the member could never switch. For these clients the sign-in
+ * page is always shown; completing it as any account finishes the request.
+ */
+export const ACCOUNT_CHOICE_CLIENT_IDS: ReadonlySet<string> = new Set([
+  'citrate-core',
+  'citrate-gui-native',
+]);
+
+/**
+ * The interaction policy: panva's base prompts plus two login checks that show
+ * the sign-in page even when a session exists:
+ *   - desktop clients, always (they cannot otherwise switch accounts);
+ *   - any client that sends `prompt=select_account` (2026-11-12; panva
+ *     rejected the value before). The sign-in page is where a member picks an
+ *     account (the current one or another), so it is the account chooser.
+ *     `select_account` is registered as a requestable prompt only so panva
+ *     accepts the value; it has no checks of its own, because the interaction
+ *     page serves login and consent prompts only.
+ * (`prompt=login` is panva's own login check.) Once this interaction has a
+ * login result the checks are satisfied, so they cannot loop.
+ *
+ * `select_account` is behind OIDC_PROMPT_SELECT_ACCOUNT=1; unset, panva keeps
+ * rejecting the value, as before.
+ */
+export function buildInteractionPolicy(
+  opts: { selectAccount?: boolean } = { selectAccount: envFlag('OIDC_PROMPT_SELECT_ACCOUNT') },
+): ReturnType<typeof interactionPolicy.base> {
+  const policy = interactionPolicy.base();
+  const login = policy.get('login');
+  if (!login) throw new Error('interaction policy has no login prompt');
+  addDesktopAccountChoice(login);
+  if (opts.selectAccount) addSelectAccount(policy, login);
+  return policy;
+}
+
+type LoginPrompt = NonNullable<ReturnType<ReturnType<typeof interactionPolicy.base>['get']>>;
+
+function addSelectAccount(policy: ReturnType<typeof interactionPolicy.base>, login: LoginPrompt): void {
+  const selectAccount = new interactionPolicy.Prompt({ name: 'select_account', requestable: true });
+  selectAccount.checks.clear();
+  policy.add(selectAccount);
+  login.checks.add(
+    new interactionPolicy.Check(
+      'select_account_requested',
+      'The relying party asks the member to choose the account',
+      (ctx) => {
+        const { oidc } = ctx;
+        if (!oidc.session?.accountId) return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        if (!oidc.prompts.has('select_account')) return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        if (oidc.result?.login) return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        return interactionPolicy.Check.REQUEST_PROMPT;
+      },
+    ),
+  );
+}
+
+function addDesktopAccountChoice(login: LoginPrompt): void {
+  login.checks.add(
+    new interactionPolicy.Check(
+      'desktop_account_choice',
+      'The desktop app asks the member to choose the account',
+      (ctx) => {
+        const { oidc } = ctx;
+        if (!oidc.session?.accountId) return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        if (!oidc.client || !ACCOUNT_CHOICE_CLIENT_IDS.has(oidc.client.clientId)) {
+          return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        }
+        if (oidc.result?.login) return interactionPolicy.Check.NO_NEED_TO_PROMPT;
+        return interactionPolicy.Check.REQUEST_PROMPT;
+      },
+    ),
+  );
+}
+
 /** The dev-default cookie key shipped in source — must never run in production. */
 export const DEV_DEFAULT_COOKIE_KEY = 'citrate-identity-dev-cookie-key';
 
 /** Minimum length (chars) for a production cookie signing key. */
 export const MIN_COOKIE_KEY_LENGTH = 32;
+
+/** A boolean env flag: `1` or `true` turns it on; anything else (or unset) is off. */
+export function envFlag(name: string, env: Record<string, string | undefined> = process.env): boolean {
+  const v = env[name]?.trim().toLowerCase();
+  return v === '1' || v === 'true';
+}
+
+/** RP_LOGOUT_SEAMLESS=1|true turns on the seamless RP-initiated logout pages. */
+export function rpLogoutSeamless(env: { RP_LOGOUT_SEAMLESS?: string } = process.env): boolean {
+  return envFlag('RP_LOGOUT_SEAMLESS', env);
+}
+
+/** The cookie signing keys (COOKIE_KEYS, comma-separated; first signs). */
+export function cookieKeys(env: { COOKIE_KEYS?: string } = process.env): string[] {
+  return (env.COOKIE_KEYS ?? DEV_DEFAULT_COOKIE_KEY)
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
 
 /**
  * Where to persist the signing keys so they survive restarts in dev. If absent,
@@ -940,6 +1044,9 @@ export async function buildConfiguration(
   redis?: RedisLike,
 ): Promise<Configuration> {
   const jwks = await loadOrCreateJwks();
+  const orchardSignedOutUri = envFlag('ORCHARD_SIGNED_OUT_URI');
+  // Read once per provider so a bad value refuses to boot.
+  const sessionLifetime = sessionLifetimeFromEnv();
 
   return {
     jwks,
@@ -1227,6 +1334,22 @@ export async function buildConfiguration(
         ],
         scope: 'openid profile wallet kyc offline_access',
       },
+      ...Object.entries(ORCHARD_CLIENTS).map(([client_id, origins]) => ({
+        client_id,
+        token_endpoint_auth_method: 'none' as const,
+        application_type: client_id === 'citrate-orchard-preview' ? 'native' as const : 'web' as const,
+        grant_types: ['authorization_code'],
+        response_types: ['code' as const],
+        redirect_uris: origins.map(origin => `${origin}/auth/callback`),
+        // `/join?signed_out=1` is where the landing app's /auth/logout sends a
+        // member after RP-initiated logout (exact match, query included).
+        // Behind ORCHARD_SIGNED_OUT_URI=1; unset registers only `<origin>/`.
+        post_logout_redirect_uris: origins.flatMap((origin) => [
+          `${origin}/`,
+          ...(orchardSignedOutUri ? [`${origin}${ORCHARD_SIGNED_OUT_PATH}`] : []),
+        ]),
+        scope: 'openid profile wallet',
+      })),
       {
         // american-learning-federation — the public cooperative applicant flow on
         // the citrate-landing marketing site, hosted at www.citrate.ai (+ the
@@ -1387,7 +1510,12 @@ export async function buildConfiguration(
       // every RP gets the centralized access tier in the id_token without having
       // to request an extra scope. Minted only when the principal is on the
       // entitlements roster; absent otherwise (RP falls back to Public).
-      openid: ['sub', ENTITLEMENT_CLAIM],
+      // `acr` / `amr` (OIDC Core §2) are the login's own values, set by each
+      // sign-in route (webauthn → ['webauthn'], password → ['pwd'], …). Listing
+      // them under `openid` lets panva's claim mask keep them in every ID token
+      // and advertises them in discovery; RPs that require a passkey or MFA
+      // sign-in (the landing admin check) read `amr`. `auth_time` unchanged.
+      openid: ['sub', 'acr', 'amr', ENTITLEMENT_CLAIM],
       profile: ['name', 'email', 'email_verified'],
       // Citrate extension: canonical wallet + linked wallets + the most
       // recent signing method, surfaced under the `wallet` scope (EW-S1
@@ -1404,10 +1532,7 @@ export async function buildConfiguration(
       // Keys for signing/verifying interaction + session cookies so tampered
       // cookies are detected and ignored. In production set COOKIE_KEYS to a
       // comma-separated list of high-entropy secrets (supports rotation).
-      keys: (process.env.COOKIE_KEYS ?? 'citrate-identity-dev-cookie-key')
-        .split(',')
-        .map((k) => k.trim())
-        .filter(Boolean),
+      keys: cookieKeys(),
       // panva defaults `_interaction` to `path=/interaction/<uid>` and
       // `_interaction_resume` to `path=/auth/<uid>`. That breaks every
       // sign-in flow whose form-submit hits a NON-`/interaction/<uid>/...`
@@ -1435,6 +1560,7 @@ export async function buildConfiguration(
       required: () => true,
     },
     interactions: {
+      policy: buildInteractionPolicy(),
       // Replace panva's generic dev login page (which cannot speak SIWE) with
       // our own SIWE interaction view, mounted at /interaction/:uid by
       // mountSiweRoutes. panva 303s the browser here when an /auth request needs
@@ -1470,6 +1596,19 @@ export async function buildConfiguration(
       // devInteractions OFF: panva's built-in dev login page cannot perform a
       // SIWE signature. We serve our own interaction view (see interactions.url).
       devInteractions: { enabled: false },
+      // RP-initiated logout (`/session/end`). RP_LOGOUT_SEAMLESS=1: a valid
+      // id_token_hint for the browser's own account signs out with no extra
+      // click, and confirming always ends the whole browser session (see
+      // logout-ui.ts). Unset: panva's default pages, as before 2026-11-12.
+      ...(rpLogoutSeamless()
+        ? {
+            rpInitiatedLogout: {
+              enabled: true,
+              logoutSource: logoutSource as never,
+              postLogoutSuccessSource: postLogoutSuccessSource as never,
+            },
+          }
+        : {}),
       // RFC 8628 Device Authorization Grant — for headless / server-side agents
       // (e.g. Hermes on citrate-agent-runtime) that cannot open a loopback
       // browser. The device POSTs /device/auth for a user_code, the human enters
@@ -1496,9 +1635,13 @@ export async function buildConfiguration(
       IdToken: 60 * 60,
       RefreshToken: 14 * 24 * 60 * 60,
       // PBA-L3a-013: pinned explicitly instead of inheriting library defaults.
-      // A browser SSO session lasts at most as long as a refresh token; a
-      // grant the same; a login/consent interaction one hour.
-      Session: 14 * 24 * 60 * 60,
+      // A grant lasts as long as a refresh token; a login/consent interaction
+      // one hour. The browser session: an idle window (SESSION_IDLE_TTL_SECONDS,
+      // default 14 days, no longer than a refresh token) and an optional limit
+      // from the last sign-in (SESSION_ABSOLUTE_TTL_SECONDS); see
+      // auth/session-lifetime.ts. panva calls this on every save.
+      Session: (_ctx: unknown, session: { loginTs?: number }) =>
+        sessionTtlSeconds(sessionLifetime, session),
       Grant: 14 * 24 * 60 * 60,
       Interaction: 60 * 60,
     },
