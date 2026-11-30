@@ -59,9 +59,13 @@ describe('normalisation', () => {
     expect(normaliseName('Тест Пример')).toBe(normaliseName('пример тест'));
   });
 
-  it('accepts only full ISO dates of birth', () => {
-    expect(normaliseDob('1991-04-17')).toBe('1991-04-17');
-    expect(normaliseDob(' 1991-04-17T00:00:00Z ')).toBe('1991-04-17');
+  it('dates of birth: ISO and MRZ forms meet at YYMMDD; ambiguous forms refused', () => {
+    expect(normaliseDob('1991-04-17')).toBe('910417');
+    expect(normaliseDob(' 1991-04-17T00:00:00Z ')).toBe('910417');
+    expect(normaliseDob('910417')).toBe('910417'); // MRZ (src/kyc-mrz.ts birthDate)
+    expect(normaliseDob('911317')).toBeNull(); // month 13
+    expect(normaliseDob('000229')).toBe('000229');
+    expect(normaliseDob('1900-02-29')).toBeNull(); // full year known: not a leap year
     expect(normaliseDob('1991')).toBeNull();
     expect(normaliseDob('17/04/1991')).toBeNull(); // ambiguous order: never guessed
     expect(normaliseDob('1991-02-30')).toBeNull();
@@ -72,6 +76,7 @@ describe('normalisation', () => {
     expect(normaliseIdNumber('pl', ' 9104-1700 001 ')).toBe('PL:91041700001');
     expect(normaliseIdNumber('PL', '91041700001')).not.toBe(normaliseIdNumber('CZ', '91041700001'));
     expect(normaliseIdNumber('', '123')).toBeNull();
+    expect(normaliseIdNumber('D', 'C01X00T47')).toBe('D:C01X00T47'); // MRZ issuing state for Germany
     expect(normaliseIdNumber('PL', '--')).toBeNull();
   });
 });
@@ -84,6 +89,12 @@ describe('keyed index', () => {
     expect(new Set(t1.map((t) => t.kind))).toEqual(new Set(['name_dob', 'national_id']));
     const blob = JSON.stringify(t1).toLowerCase();
     for (const s of ['zofia', 'kowal', '1991', '91041700001']) expect(blob).not.toContain(s);
+  });
+
+  it('an MRZ date and the ISO date of the same person give the same tag', () => {
+    const mrzDoc = { name: 'TESTOWA KOWAL ZOFIA', dob: '910417' };
+    const isoDoc = { name: 'Zofia Testowa-Kowal', dob: '1991-04-17' };
+    expect(dedupTags([mrzDoc], KEY)[0].tag).toBe(dedupTags([isoDoc], KEY)[0].tag);
   });
 
   it('the same attributes in two documents give one name_dob tag', () => {
@@ -268,7 +279,7 @@ describe('DedupGate (one person, one credential)', () => {
     const logged = spies.flatMap((s) => s.mock.calls.flat().map(String)).join(' ').toLowerCase();
     spies.forEach((s) => s.mockRestore());
     const rows = JSON.stringify(await index.dumpForTest()).toLowerCase();
-    for (const s of ['zofia', 'kowal', '1991-04-17', '91041700001', 'xt0000001']) {
+    for (const s of ['zofia', 'kowal', '1991-04-17', '910417', '91041700001', 'xt0000001']) {
       expect(logged).not.toContain(s);
       expect(rows).not.toContain(s);
     }

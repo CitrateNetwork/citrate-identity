@@ -6,7 +6,7 @@
  *
  * Before the attestor signs a credential it computes keyed tags over the normalised
  * attributes of EVERY document the person presents:
- *   - `name_dob`    HMAC(key, normalised name, full ISO date of birth)
+ *   - `name_dob`    HMAC(key, normalised name, date of birth as YYMMDD)
  *   - `national_id` HMAC(key, issuing country, national identity number), when present
  *   - `document`    HMAC(key, issuing country, document number), when present
  * and checks them against the index. A hit links the case to the existing person, and a
@@ -52,22 +52,40 @@ export function normaliseName(s: string | undefined): string {
   return tokens.sort().join(' ');
 }
 
-/** Date of birth: only a full, valid ISO date (YYYY-MM-DD, optional time suffix). */
+/**
+ * Date of birth, canonical form `YYMMDD`. Accepts a full ISO date (YYYY-MM-DD, optional
+ * time suffix) or the MRZ form YYMMDD (`src/kyc-mrz.ts`), and validates month and day.
+ * The century is deliberately dropped: an MRZ carries only two year digits, and inferring
+ * the century from today's date would change a person's tag over time. Two people with the
+ * same normalised name and the same YYMMDD a century apart is a negligible collision.
+ * Ambiguous forms (17/04/1991, year only) are refused, never guessed.
+ */
 export function normaliseDob(s: string | undefined): string | null {
   if (!s) return null;
-  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(s.trim());
-  if (!m) return null;
-  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  const dt = new Date(Date.UTC(y, mo - 1, d));
-  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
-  return `${m[1]}-${m[2]}-${m[3]}`;
+  const t = s.trim();
+  let yy: string, mo: string, d: string, fullYear: number | null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(t);
+  const mrz = /^(\d{2})(\d{2})(\d{2})$/.exec(t);
+  if (iso) {
+    [yy, mo, d, fullYear] = [iso[1].slice(2), iso[2], iso[3], Number(iso[1])];
+  } else if (mrz) {
+    [yy, mo, d, fullYear] = [mrz[1], mrz[2], mrz[3], null];
+  } else {
+    return null;
+  }
+  // Validate against a leap year when the century is unknown (accepts 29 Feb of any YY
+  // divisible by 4, the most permissive reading of an MRZ date).
+  const y = fullYear ?? 2000 + Number(yy);
+  const dt = new Date(Date.UTC(y, Number(mo) - 1, Number(d)));
+  if (dt.getUTCMonth() !== Number(mo) - 1 || dt.getUTCDate() !== Number(d)) return null;
+  return `${yy}${mo}${d}`;
 }
 
-/** Identity numbers: issuing country (ISO alpha-2/3) plus uppercase alphanumerics. */
+/** Identity numbers: issuing country (ICAO / ISO code, 1-3 letters, e.g. MRZ `D`) plus uppercase alphanumerics. */
 export function normaliseIdNumber(country: string | undefined, number: string | undefined): string | null {
   const c = (country ?? '').trim().toUpperCase();
   const n = (number ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!/^[A-Z]{2,3}$/.test(c) || n.length === 0) return null;
+  if (!/^[A-Z]{1,3}$/.test(c) || n.length === 0) return null;
   return `${c}:${n}`;
 }
 
