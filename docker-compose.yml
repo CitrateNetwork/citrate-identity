@@ -249,7 +249,9 @@ services:
       start_period: 5s
 
   caddy:
-    image: caddy:2-alpine
+    # Pinned by digest (L9-WP08): the Caddyfile's TLS policy needs Caddy 2.10+ for the
+    # x25519mlkem768 curve, and a floating tag could move the TLS stack under us.
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     # OPTIONAL ingress. Remove this service if the VPS already fronts identity with
     # its own TLS/ingress (then publish identity's port instead).
