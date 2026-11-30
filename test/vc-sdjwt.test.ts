@@ -150,6 +150,20 @@ describe('issueKycAttestation', () => {
     expect(v.claims).not.toHaveProperty('unique_person');
   });
 
+  it('RED (review TOK-REV-3 5): the SBT-path credential requires a deduplicated person link', async () => {
+    const k = await keys();
+    const base = {
+      holderJwk: k.holderJwk,
+      issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
+      status: { list: new StatusList(16), uri: `${ISS}/s/1` },
+      now: NOW,
+    };
+    // A manual approval leaves no case-person link: never an SBT-path credential.
+    await expect(issueKycAttestation({ ...base, facts: facts({ personBound: false }), purpose: 'sbt' })).rejects.toThrow(/deduplicated person/);
+    const ok = await issueKycAttestation({ ...base, facts: facts({ personBound: true }), purpose: 'sbt' });
+    expect((await verifyIssuedSdJwt(ok.sdJwt, k.issuer.publicKey)).claims.unique_person).toBe(true);
+  });
+
   it('refuses a holder key that is not a P-256 public key', async () => {
     const k = await keys();
     const ed = await exportJWK((await generateKeyPair('EdDSA')).publicKey);
