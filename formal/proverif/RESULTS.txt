@@ -1,0 +1,41 @@
+Proverif 2.05. Cryptographic protocol verifier, by Bruno Blanchet, Vincent Cheval, and Marc Sylvestre
+== attestation.pv (sha256 19239fa510c4ddd2)
+RESULT not attacker(secretAlice[]) is true.
+RESULT not attacker(skA[]) is true.
+RESULT Weak secret attrsAlice is true.
+RESULT event(Minted(nul(mintScope,secretAlice[]),w_4)) ==> event(HolderProved(nul(mintScope,secretAlice[]),w_4)) is true.
+RESULT event(Renewed(lf(ipk(secretAlice[])))) ==> event(RenewalRequested(lf(ipk(secretAlice[])))) is true.
+RESULT not event(Renewed(lf(ipk(secretBob[])))) cannot be proved.
+RESULT not event(Reproved(nul(reproofScope,sMal[]))) is true.
+== attestation_wallet_unbound.negative.pv (sha256 c29f3671586b1c17)
+RESULT not attacker(secretAlice[]) is true.
+RESULT not attacker(skA[]) is true.
+RESULT Weak secret attrsAlice is true.
+RESULT event(Minted(nul(mintScope,secretAlice[]),w_4)) ==> event(HolderProved(nul(mintScope,secretAlice[]),w_4)) is false.
+RESULT event(Renewed(lf(ipk(secretAlice[])))) ==> event(RenewalRequested(lf(ipk(secretAlice[])))) is true.
+RESULT not event(Renewed(lf(ipk(secretBob[])))) cannot be proved.
+RESULT not event(Reproved(nul(reproofScope,sMal[]))) is true.
+== attestation_renewal_nosig.negative.pv (sha256 ace8a3567fe215c6)
+RESULT not attacker(secretAlice[]) is true.
+RESULT not attacker(skA[]) is true.
+RESULT Weak secret attrsAlice is true.
+RESULT event(Minted(nul(mintScope,secretAlice[]),w_4)) ==> event(HolderProved(nul(mintScope,secretAlice[]),w_4)) is true.
+RESULT event(Renewed(lf(ipk(secretAlice[])))) ==> event(RenewalRequested(lf(ipk(secretAlice[])))) is false.
+RESULT not event(Renewed(lf(ipk(secretBob[])))) cannot be proved.
+RESULT not event(Reproved(nul(reproofScope,sMal[]))) is true.
+== attestation_reproof_anyattestor.negative.pv (sha256 e2c21c968cccd582)
+RESULT not attacker(secretAlice[]) is true.
+RESULT not attacker(skA[]) is true.
+RESULT Weak secret attrsAlice is true.
+RESULT event(Minted(nul(mintScope,secretAlice[]),w_4)) ==> event(HolderProved(nul(mintScope,secretAlice[]),w_4)) is true.
+RESULT event(Renewed(lf(ipk(secretAlice[])))) ==> event(RenewalRequested(lf(ipk(secretAlice[])))) is true.
+RESULT not event(Renewed(lf(ipk(secretBob[])))) cannot be proved.
+RESULT not event(Reproved(nul(reproofScope,sMal[]))) is false.
+== attestation_attr_hash.negative.pv (sha256 297c8b00ee3ed1c7)
+RESULT not attacker(secretAlice[]) is true.
+RESULT not attacker(skA[]) is true.
+RESULT Weak secret attrsAlice is false.
+RESULT event(Minted(nul(mintScope,secretAlice[]),w_4)) ==> event(HolderProved(nul(mintScope,secretAlice[]),w_4)) is true.
+RESULT event(Renewed(lf(ipk(secretAlice[])))) ==> event(RenewalRequested(lf(ipk(secretAlice[])))) is true.
+RESULT not event(Renewed(lf(ipk(secretBob[])))) cannot be proved.
+RESULT not event(Reproved(nul(reproofScope,sMal[]))) is true.

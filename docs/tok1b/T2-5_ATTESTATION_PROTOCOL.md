@@ -1,100 +1,97 @@
 ---
 created: 2026-11-30T02:20:00Z
+updated: 2026-11-30T08:45:00Z
 branch: spec/tok1b-t2-5-proverif
 author: Larry Klosowski
-status: active (TOK1B SPEC-S2 T2-5; target design, not the shipped service)
+status: active (TOK1B SPEC-S2 T2-5; models the as-built Semaphore design, not the shipped OIDC service)
 planset: tok1b-mainnet (citrate-federation .agentile/planset/2026-11-22-tok1b-mainnet/)
 method: Trail of Bits crypto-protocol-diagram, then mermaid-to-proverif
 ---
 
 # T2-5: attestation and membership-token mint protocol (ProVerif)
 
-This models the TARGET attestation protocol of the TOK1B planset (02_ARCHITECTURE section
-2.2, white paper v0.4 Part H.4). Today's service exports KYC status only as OIDC claims
-(`src/config.ts` `findAccount().claims()`) and has no attestation key, credential or
-on-chain writer, so nothing here describes shipped behaviour. The model fixes the message
-flow and the security goals that ID-S1 I1-3 (attestation key, EIP-712 format), ID-S2 I2-3
-(attestor client) and ID-S3 I3-1/I3-3 (circuit, MemberSBT v2) must keep.
+Design of record: Semaphore v4.14.5 used unchanged (owner 2026-11-30 05:20Z, Q15), as built
+in citrate-chain#525 and #530 and recorded in ADR fed#718:
+
+- the leaf is the member's Semaphore identity commitment; no attributes are in it;
+- the attestor adds the leaf to its group (a Merkle tree) after KYC and dedup;
+- revocation removes the leaf;
+- renewal keeps the leaf; the attestor checks continuity off chain against a signature under
+  the member's existing identity key (no renewal circuit);
+- a token's re-proof (non-revocation) is checked against the group of the token's attestor.
+
+The circuit is assumed sound and zero knowledge here. The Semaphore 4.13 Merkle change is in
+the audit scope, so that change is exactly the assumption the external circuit audit must
+cover. Today's identity service exports KYC status only as OIDC claims; nothing here
+describes shipped service behaviour.
 
 ## Protocol diagram
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant P as Person (secret s, attrs)
-    participant A as Attestor (key skA)
-    participant R as AttestorRegistry (chain)
+    participant P as Member (identity secret s)
+    participant A as Attestor A (key skA)
+    participant G as Group of A (chain)
     participant M as MemberSBT v2 (chain)
     Note over P,A: private channel: TLS + OIDC session (auth.citrate.ai)
-    P->>A: attrs (documents, liveness), idc = H(s)
-    Note over A: KYC decision, 1:1 face match, sanctions screen,<br/>dedup index (assumption A-1); biometric destroyed
-    A->>A: e = expiry, C = H(idc, attrs, pk(skA), e)
-    A->>R: sign_skA(C) (commitment batch)
-    R->>R: verify the attestor signature (scope and governance: AttestorRegistry TLA+); insert C into the tree
-    A->>P: C, e
-    P->>M: pi = ZK{ s, attrs, e : C = H(H(s), attrs, pk(skA), e) is in tree(R), C not revoked }, public N = H(s, "citrate-sbt"), bound to wallet w
-    M->>M: verify pi against the root; N unused; mint token to w
+    P->>A: documents, liveness, leaf = commit(ipk(s))
+    Note over A: KYC decision, 1:1 face match, sanctions screen,<br/>dedup index (assumption A-1); attributes stay with A
+    A->>G: add leaf
+    P->>M: Semaphore proof: leaf in G, nullifier nul(mint scope, s), message = wallet w
+    M->>M: verify against G's root; nullifier unused; mint to w
+    Note over A,G: revocation: A removes the leaf (new root)
+    P->>M: re-proof: leaf in the group of the token's attestor, current root
+    P->>A: renewal (new document) + signature under ipk(s), off chain
+    A->>A: accept only if the signature verifies under the existing leaf's key
 ```
 
-## Security goals and ProVerif queries
+## Security goals and ProVerif queries (`formal/proverif/attestation.pv`)
 
-| Goal | Query in `formal/proverif/attestation.pv` | Relation to the register |
+| Goal | Query | Relation to the register |
 |---|---|---|
-| The holder secret never leaks (so nobody else can derive the nullifier or prove for the credential) | `query attacker(secretAlice)` | supports INV-I2/I3, which are state and checked in TLA+ |
-| The attestor signing key never leaks | `query attacker(skA)` | precondition of INV-I4 (scope is not modelled here) |
-| The chain does not let anyone confirm a guess of a person's attributes offline | `weaksecret attrsAlice` | INV-I1 |
-| Only attestor-signed commitments mint (non-injective: signature authenticity) | `event(Minted(n, w, cc)) ==> event(Issued(cc))` | precondition of INV-I4 |
-| Mint authenticity: Alice's token goes only to the wallet she proved for (no front-running of the proof) | `event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w))` | no register row; a requirement on the I3-1 circuit and I3-3 contract |
+| The identity secret never leaks | `query attacker(secretAlice)` | supports INV-I2/I3 (state, checked in TLA+) |
+| The attestor key never leaks | `query attacker(skA)` | precondition of INV-I4 |
+| Nothing about a member's attributes reaches the chain | `weaksecret attrsAlice` | INV-I1 (a regression guard: in the as-built design the attributes never leave the attestor) |
+| Alice's token goes only to the wallet she proved for (no front-running) | `Minted(nul(mint, sA), w) ==> HolderProved(nul(mint, sA), w)` | mint authenticity (I3-3) |
+| A renewal of Alice's record is accepted only if Alice signed it | `Renewed(leaf(sA)) ==> RenewalRequested(leaf(sA))` (Alice never asks in the model, so any renewal of her record is unauthorised) | renewal continuity (ID-S1 I1-2) |
+| After A removes Mallory's leaf, Mallory's token cannot re-prove, even through an attacker-run attestor B | `not event(Reproved(nul(reproof, sMal)))` | INV-W1 / INV-I7 (revocation), re-proof pinning |
+| Sanity: a signed renewal does go through | `event(Renewed(leaf(sBob)))` | expected "cannot be proved" (not shown unreachable) |
 
-Not covered here, and where each is checked: INV-I2 (one token per nullifier) and INV-I3
-(nullifier never reused): AttestorRegistry TLA+ (citrate-chain#511); INV-I4 (attestor scope,
-removal stops attestations): AttestorRegistry TLA+; INV-I5 (per-attestor mint cap per epoch,
-payout non-revocation proof): AttestorRegistry TLA+; INV-I6 (the token is non-transferable):
-AttestorRegistry TLA+ and the MemberSBT v2 forge tests (I3-3).
+The attacker controls the network, attestor B (its key is public) and a member Mallory (its
+secret is public, so it can prove for its own leaf).
 
-The model runs replicated sessions of two honest persons (Alice and Bob) and the honest
-attestor, each person-attestor session on its own private channel, plus an attestor that
-issues for any attacker-chosen attributes. The expiry is a public constant (a guessable
-timestamp), so hiding rests on the holder secret alone.
+Negative models, each failing exactly one query of the main model:
 
-Negative models (each must FAIL its named query, proving the query constrains something):
-
-| File | Change | Expected |
+| File | Change | Expected and observed |
 |---|---|---|
-| `attestation_wallet_unbound.negative.pv` | the proof does not bind the wallet; the contract reads the wallet beside it | wallet-binding query false (front-running) |
-| `attestation_attr_hash.negative.pv` | the attestor also publishes a value derived from the attributes alone (as `CitrateMemberSBT` v1 publishes `subHash`) | `weaksecret attrsAlice` false |
+| `attestation_wallet_unbound.negative.pv` | the proof has no bound message; the contract reads the wallet beside it | wallet binding false |
+| `attestation_renewal_nosig.negative.pv` | the attestor renews without the identity-key signature | renewal query false |
+| `attestation_reproof_anyattestor.negative.pv` | re-proofs accept any attestor's group | `Reproved(nul(reproof, sMal))` reachable (false) |
+| `attestation_attr_hash.negative.pv` | the attestor publishes an attribute-derived value next to the leaf (as CitrateMemberSBT v1 publishes subHash) | `weaksecret attrsAlice` false |
+
+All five files are generated from one template by `formal/proverif/gen_models.py`, so the
+negatives differ from the main model only by the stated change.
+
+## Not covered here, and where each is checked
+
+- INV-I2 (one token per nullifier), INV-I3 (nullifier never reused), INV-I4 (scope, governed
+  add and removal), INV-I5 (mint cap per epoch, payout re-check), INV-I6 (non-transferable):
+  AttestorRegistry TLA+ (citrate-chain#511) and the MemberSBT v2 forge tests (I3-3).
+- Unlinkability (a mint does not reveal which leaf of the group proved): an equivalence
+  property of the Semaphore circuit's zero knowledge, assumed here, not checked.
+- The mint correspondence is non-injective; one mint per nullifier is state (TLA+).
+- Attestor key compromise; revocation timing (IdentityWeight INV-I7, TLA+).
 
 ## Assumptions (not proven here)
 
-- The ZK proof is sound and zero knowledge (audited circuit, ID-S3 I3-1). It is modelled as a
-  constructor with a verification destructor; which commitment it opens is not revealed to
-  the contract (unlinkability across tokens is an equivalence property, not checked here).
-- One token per nullifier is state, checked in TLA+ (citrate-chain
-  `specs/tla/tok1b/AttestorRegistry.tla`, INV-I2 and INV-I3).
-- One person, one credential is assumption A-1 (the attestor's dedup index, ID-S1 I1-2).
-- The person-attestor channel is confidential and authenticated (TLS and the OIDC session).
-- One attestor key; the registry accepts any signature under it. Attestor scope, governed
-  add and removal, and mint caps are not modelled here (AttestorRegistry TLA+, chain#511).
-- The mint correspondence is non-injective: it shows signature authenticity only; one mint
-  per credential is state (AttestorRegistry INV-I2/I3).
-- The attacker controls the network and the chain inputs and may act as any number of
-  dishonest verified members (it can obtain real credentials for its own attributes).
-- Attestor key compromise, revocation and the 30-day non-revocation re-proof are out of
-  this model; revocation timing is in TLA+ (IdentityWeight INV-I7).
+- Semaphore v4.14.5 circuit soundness and zero knowledge (external audit; 4.13 Merkle change).
+- One person, one identity at the attestor (assumption A-1, ID-S1 I1-2).
+- The member-attestor channel is confidential and authenticated (TLS and the OIDC session).
+- Group membership is abstracted as a table per (attestor, root state); revocation is the
+  state-1 group without the removed leaf.
 
-## Results (ProVerif 2.05, built from source on build host 1, 2026-11-30)
+## Results
 
-| Model | Query | Result |
-|---|---|---|
-| `attestation.pv` | `not attacker(secretAlice)` | true |
-| | `not attacker(skA)` | true |
-| | `weaksecret attrsAlice` | true |
-| | `Minted ==> Issued` | true |
-| | `Minted(nul(secretAlice), w) ==> HolderProved(nul(secretAlice), w)` | true |
-| `attestation_wallet_unbound.negative.pv` | wallet binding | **false** (expected: front-running) |
-| | the other four | true |
-| `attestation_attr_hash.negative.pv` | `weaksecret attrsAlice` | **false** (expected: offline guess) |
-| | the other four | true |
-
-Run: `proverif formal/proverif/attestation.pv` and each `*.negative.pv`. Every model
-terminates in about 3 seconds (replicated sessions, two persons).
+ProVerif 2.05 built from source on build host 1. Output lines, with each model's sha256
+prefix, are in `formal/proverif/RESULTS.txt`. Every model terminates in about a second.

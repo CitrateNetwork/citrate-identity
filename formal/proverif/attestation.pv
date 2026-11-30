@@ -1,18 +1,19 @@
-(* EXPECT: all true *)
-(* TOK1B SPEC-S2 T2-5: attestation and membership-token mint protocol (target   *)
-(* design, citrate-federation planset tok1b-mainnet 02_ARCHITECTURE section 2.2; *)
-(* white paper v0.4 Part H.4). Diagram and assumptions:                         *)
-(* docs/tok1b/T2-5_ATTESTATION_PROTOCOL.md.                                     *)
-(*                                                                              *)
-(* Roles: a person (holder secret s, attributes attrs), the attestor (signing   *)
-(* key skA), the AttestorRegistry (accepts commitment batches signed by an      *)
-(* attestor key) and the MemberSBT v2 contract (mints on a valid proof). The    *)
-(* person-attestor session is TLS plus an OIDC login: a private channel. The    *)
-(* chain and the network are the public channel. The attacker may also act as  *)
-(* any number of dishonest verified members (it can obtain real credentials).   *)
-(* The ZK proof is a constructor with a verification destructor: soundness and  *)
-(* zero knowledge are assumed (audited circuit, ID-S3 I3-1). Uniqueness (one    *)
-(* token per nullifier) is state and is checked in TLA+ (AttestorRegistry INV-I2). *)
+(* EXPECT: all true except the two reachability queries (Renewed Bob: false = reachable, intended; Reproved Mallory: true = unreachable) *)
+(* TOK1B SPEC-S2 T2-5: attestation and membership-token mint, AS BUILT on    *)
+(* Semaphore v4.14.5 used unchanged (owner 2026-11-30 05:20Z, Q15; chain#525, *)
+(* chain#530, ADR fed#718). Doc: docs/tok1b/T2-5_ATTESTATION_PROTOCOL.md.     *)
+(*                                                                            *)
+(* A member holds a Semaphore identity: secret s, identity key ipk(s), leaf  *)
+(* lf(ipk(s)) (the identity commitment; no attributes in it). After KYC and  *)
+(* dedup the attestor adds the leaf to its group. A proof shows "some leaf   *)
+(* of group G" with nullifier nul(scope, s) and the wallet as the bound      *)
+(* message. Revocation removes the leaf (phase 1: the group without the      *)
+(* revoked leaf). Renewal keeps the leaf; the attestor accepts it off chain  *)
+(* only with a signature under the member's existing identity key. A token's *)
+(* re-proof (non-revocation) is pinned to the token's attestor group.        *)
+(* The circuit is assumed sound and zero knowledge (the 4.13 Merkle change   *)
+(* is in the audit scope). The attacker controls the network, a second       *)
+(* attestor B (its key is public) and a member Mallory (its secret is public). *)
 
 free c: channel.
 free pa: channel [private].
@@ -20,89 +21,122 @@ free pa: channel [private].
 type skey.
 type pkey.
 type wallet.
+type group.
 
 fun pk(skey): pkey.
 fun sign(bitstring, skey): bitstring.
 reduc forall m: bitstring, k: skey; checksign(sign(m, k), pk(k)) = m.
 
-(* idc = H(s): identity commitment the person hands to the attestor *)
-fun idcom(bitstring): bitstring.
-(* N = H(s, "citrate-sbt") *)
-fun nul(bitstring): bitstring.
-(* C = H(idc, attrs, attestor, expiry): the hiding credential commitment on chain *)
-fun commit(bitstring, bitstring, pkey, bitstring): bitstring.
+(* Semaphore identity: key pair from the secret; leaf = commitment of the key *)
+fun ipk(bitstring): bitstring.
+fun isign(bitstring, bitstring): bitstring.
+reduc forall m: bitstring, s: bitstring; icheck(isign(m, s), ipk(s)) = m.
+fun lf(bitstring): bitstring.
 
-(* zk(s, attrs, expiry, C, w): proof of knowledge of s, attrs, expiry opening a  *)
-(* registered C, revealing only the nullifier, and bound to the minting wallet w *)
-fun zk(bitstring, bitstring, bitstring, bitstring, wallet): bitstring.
-reduc forall s: bitstring, a: bitstring, e: bitstring, kA: pkey, w: wallet;
-  zkverify(zk(s, a, e, commit(idcom(s), a, kA, e), w), commit(idcom(s), a, kA, e)) = (nul(s), w).
+(* Nullifier nul(scope, s) *)
+fun nul(bitstring, bitstring): bitstring.
 
-table registry(bitstring).
+(* Group of an attestor at a given root state (phase): g(pk, st) *)
+fun g(pkey, bitstring): group.
+const st0: bitstring.
+const st1: bitstring.
+
+(* Semaphore proof: knowledge of s with lf(ipk(s)) in group gr, for scope sc and *)
+(* message (wallet) w. Public outputs: the nullifier and the message.            *)
+fun zk(bitstring, group, bitstring, wallet): bitstring.
+reduc forall s: bitstring, gr: group, sc: bitstring, w: wallet;
+  zkverify(zk(s, gr, sc, w), gr, sc, lf(ipk(s))) = (nul(sc, s), w).
+
+table member(group, bitstring).
+
+const mintScope: bitstring.
+const reproofScope: bitstring.
+const renewReq: bitstring.
 
 free secretAlice: bitstring [private].
 free attrsAlice: bitstring [private].
 free secretBob: bitstring [private].
 free attrsBob: bitstring [private].
-(* The expiry is a guessable timestamp, so it is public and carries no entropy. *)
-free expiry: bitstring.
+free sMal: bitstring.
+free attrsMal: bitstring.
 free skA: skey [private].
+free skB: skey.
 
-event Issued(bitstring).
 event HolderProved(bitstring, wallet).
-event Minted(bitstring, wallet, bitstring).
+event Minted(bitstring, wallet).
+event RenewalRequested(bitstring).
+event Renewed(bitstring).
+event Reproved(bitstring).
 
-(* Secrecy of the holder secret and of the attestor key. *)
 query attacker(secretAlice).
 query attacker(skA).
-(* INV-I1: the on-chain commitment does not let anyone guess the attributes offline. *)
+(* INV-I1 guard: nothing about a member's attributes reaches the chain. *)
 weaksecret attrsAlice.
-(* Only attestor-signed commitments mint (non-injective: signature authenticity; *)
-(* one mint per credential is state, checked in TLA+ AttestorRegistry).          *)
-query n: bitstring, w: wallet, cc: bitstring; event(Minted(n, w, cc)) ==> event(Issued(cc)).
-(* Wallet binding: a token for Alice's nullifier goes only to the wallet Alice proved for. *)
-query w: wallet, cc: bitstring; event(Minted(nul(secretAlice), w, cc)) ==> event(HolderProved(nul(secretAlice), w)).
+(* Wallet binding: Alice's token goes only to the wallet she proved for. *)
+query w: wallet; event(Minted(nul(mintScope, secretAlice), w)) ==> event(HolderProved(nul(mintScope, secretAlice), w)).
+(* Renewal: a renewal of Alice's record is accepted only if Alice signed it. *)
+query event(Renewed(lf(ipk(secretAlice)))) ==> event(RenewalRequested(lf(ipk(secretAlice)))).
+(* Sanity: a signed renewal does go through (expected: reachable, i.e. "false"). *)
+query event(Renewed(lf(ipk(secretBob)))).
+(* Revocation + pinning: after A removes Mallory's leaf, Mallory's token cannot *)
+(* re-prove, even with Mallory's leaf in attacker-run attestor B's group.     *)
+query event(Reproved(nul(reproofScope, sMal))).
 
-let Person(sec: bitstring, at: bitstring) =
+let Person(sec: bitstring, at: bitstring, renews: bool) =
   new sess: channel;
   out(pa, sess);
-  out(sess, (at, idcom(sec)));
-  in(sess, (cA: bitstring, e: bitstring));
+  out(sess, (at, lf(ipk(sec))));
   new w: wallet;
   out(c, w);
-  event HolderProved(nul(sec), w);
-  out(c, zk(sec, at, e, cA, w)).
+  event HolderProved(nul(mintScope, sec), w);
+  out(c, (zk(sec, g(pk(skA), st0), mintScope, w), pk(skA)));
+  (* renewal request (a new document), signed with the existing identity key; *)
+  (* Alice never asks, so any renewal of her record is unauthorised.        *)
+  if renews then
+  event RenewalRequested(lf(ipk(sec)));
+  out(c, (lf(ipk(sec)), ipk(sec), isign((renewReq, lf(ipk(sec))), sec))).
 
-(* The attestor after a successful KYC decision and dedup (assumption A-1). *)
-let AttestorHonest =
+(* Attestor A after KYC and dedup (assumption A-1): adds the leaf to its group. *)
+(* The attributes stay with the attestor (never output).                     *)
+let AttestorAdd =
   in(pa, sess: channel);
-  in(sess, (a: bitstring, idc: bitstring));
-  let e = expiry in
-  let cc = commit(idc, a, pk(skA), e) in
-  event Issued(cc);
-  out(c, sign(cc, skA));
-  out(sess, (cc, e)).
+  in(sess, (a: bitstring, leaf: bitstring));
+  out(c, leaf);  (* the group is public on chain *)
+  insert member(g(pk(skA), st0), leaf);
+  insert member(g(pk(skA), st1), leaf).
 
-(* The same attestor serving dishonest verified members (the attacker). *)
-let AttestorPublic =
-  in(c, (a: bitstring, idc: bitstring));
-  let e = expiry in
-  let cc = commit(idc, a, pk(skA), e) in
-  event Issued(cc);
-  out(c, sign(cc, skA));
-  out(c, (cc, e)).
+(* A admits Mallory in state 0 only: its leaf is removed (revoked) for state 1. *)
+let AttestorAddMallory =
+  insert member(g(pk(skA), st0), lf(ipk(sMal))).
 
-let Registry =
-  in(c, sb: bitstring);
-  let cc = checksign(sb, pk(skA)) in
-  insert registry(cc).
+(* Off-chain renewal at A: keeps the leaf; needs the existing identity key's signature. *)
+let AttestorRenew =
+  in(c, (leaf: bitstring, ik: bitstring, sg: bitstring));
+  let (=renewReq, =leaf) = icheck(sg, ik) in
+  if lf(ik) = leaf then
+  event Renewed(leaf).
 
-let Contract =
-  in(c, pi: bitstring);
-  get registry(cc: bitstring) in
-  let (n: bitstring, w: wallet) = zkverify(pi, cc) in
-  event Minted(n, w, cc).
+(* Attestor B is attacker-run: anyone can add any leaf to B's groups. *)
+let AttestorB =
+  in(c, (leaf: bitstring, st: bitstring));
+  insert member(g(pk(skB), st), leaf).
+
+let ContractMint =
+  in(c, (pi: bitstring, ak: pkey));
+  get member(=g(ak, st0), leaf) in
+  let (n: bitstring, w: wallet) = zkverify(pi, g(ak, st0), mintScope, leaf) in
+  event Minted(n, w).
+
+(* Re-proof of a token minted under attestor A, against the current root (state 1). *)
+let ContractReproof =
+  in(c, (pi: bitstring, ak: pkey, w: wallet));
+  let gr = g(pk(skA), st1) in  (* the token's attestor, current root *)
+  get member(=gr, leaf) in
+  let (n: bitstring, =w) = zkverify(pi, gr, reproofScope, leaf) in
+  event Reproved(n).
 
 process
   out(c, pk(skA));
-  ( !Person(secretAlice, attrsAlice) | !Person(secretBob, attrsBob) | !AttestorHonest | !AttestorPublic | !Registry | !Contract )
+  ( !Person(secretAlice, attrsAlice, false) | !Person(secretBob, attrsBob, true)
+  | !AttestorAdd | AttestorAddMallory | !AttestorRenew | !AttestorB
+  | !ContractMint | !ContractReproof )
