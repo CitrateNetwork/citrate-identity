@@ -5,31 +5,54 @@
  * is DEFLATE-compressed in the ZLIB format and base64url-encoded into `status_list.lst`, and
  * the list is published as a signed `statuslist+jwt` (fed ADR-2026-07-11 section 5).
  * Revocation is one way: a bit never returns to 0 (renewal issues a new credential).
+ * Indexes are assigned at random among unused ones (the draft's privacy considerations), so
+ * an index in a presentation does not reveal issuance order.
  *
  * In-memory here; persistence and the `/credentials/status/<id>` endpoint come with the
  * issuance endpoints once the production signing key exists (I1-3).
  */
 
+import { randomInt } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { SignJWT, type KeyLike } from 'jose';
 
 export class StatusList {
   private readonly bytes: Uint8Array;
-  private next = 0;
+  private readonly used: Uint8Array;
+  private count = 0;
 
   constructor(readonly capacity: number) {
     if (!Number.isInteger(capacity) || capacity <= 0) throw new Error('status list capacity must be a positive integer');
     this.bytes = new Uint8Array(Math.ceil(capacity / 8));
+    this.used = new Uint8Array(capacity);
   }
 
-  /** Reserve the next index for a new credential. */
+  /** Reserve a random unused index for a new credential. */
   allocate(): number {
-    if (this.next >= this.capacity) throw new Error('status list is full');
-    return this.next++;
+    if (this.count >= this.capacity) throw new Error('status list is full');
+    // Rejection sampling; when the list is nearly full, fall back to a scan from a random start.
+    for (let tries = 0; tries < 64; tries++) {
+      const i = randomInt(this.capacity);
+      if (!this.used[i]) return this.take(i);
+    }
+    const start = randomInt(this.capacity);
+    for (let k = 0; k < this.capacity; k++) {
+      const i = (start + k) % this.capacity;
+      if (!this.used[i]) return this.take(i);
+    }
+    throw new Error('status list is full');
+  }
+
+  private take(i: number): number {
+    this.used[i] = 1;
+    this.count++;
+    return i;
   }
 
   private check(idx: number): void {
-    if (!Number.isInteger(idx) || idx < 0 || idx >= this.next) throw new Error(`status index ${idx} out of range`);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.capacity || !this.used[idx]) {
+      throw new Error(`status index ${idx} out of range or not allocated`);
+    }
   }
 
   get(idx: number): 0 | 1 {

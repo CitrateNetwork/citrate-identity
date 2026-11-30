@@ -13,6 +13,16 @@
  *
  * The issuer key is passed in by the caller. The production key lives in KMS or an HSM
  * (I1-3, owner infra); this module never loads, stores or logs key material.
+ *
+ * Privacy: `_sd` is padded with decoy digests to a fixed length (SD-JWT section 4.2.5), so
+ * its length does not reveal which claims exist; disclosed dates are calendar dates; the
+ * status index is random (`status-list.ts`).
+ *
+ * FOR THE ENDPOINT PR (OpenID4VCI, not built yet): this library binds whatever public JWK
+ * the caller passes. The endpoint MUST verify the proof-of-possession JWT for that key, tie
+ * it to the authenticated subject, and cap live credentials per person (revoke the prior one
+ * on reissue). Otherwise one verified person could mint any number of `unique_person`
+ * credentials bound to other people's keys.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -22,6 +32,8 @@ import type { StatusList } from './status-list.js';
 export const KYC_ATTESTATION_VCT = 'https://citrate.ai/credentials/kyc-attestation/v1';
 /** A credential lives at most this long, and never past the KYC record. */
 export const MAX_VC_TTL_MS = 30 * 864e5;
+/** Fixed `_sd` length: real digests plus decoys. Must be at least the number of claims. */
+export const SD_DIGEST_COUNT = 8;
 
 export class VcIssueError extends Error {
   constructor(message: string) {
@@ -54,7 +66,12 @@ function assertHolderJwk(jwk: JWK): JWK {
   return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
 }
 
-const iso = (ms: number) => new Date(ms).toISOString();
+/** Calendar date only: a full timestamp would match the KYC case's log and DB times. */
+const isoDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+function decoyDigest(): string {
+  return createHash('sha256').update(randomBytes(32)).digest('base64url');
+}
 
 export async function issueKycAttestation(input: {
   facts: KycAttestationFacts;
@@ -86,15 +103,18 @@ export async function issueKycAttestation(input: {
 
   const claims: [string, unknown][] = [
     ['verified', true],
-    ['verified_at', iso(facts.verifiedAt)],
-    ['expires_at', iso(facts.expiresAt)],
+    ['verified_at', isoDate(facts.verifiedAt)],
+    ['expires_at', isoDate(facts.expiresAt)],
     ['level', 'T1'],
     ['adult', true],
   ];
   if (facts.personBound) claims.push(['unique_person', true]);
   const ds = claims.map(([n, v]) => disclosure(n, v));
-  // Shuffle digest order so position does not reveal which claim a digest is.
-  const sd = ds.map((d) => d.digest).sort();
+  // Pad with decoys to a fixed length, then sort, so neither length nor position reveals
+  // which claims exist or which digest is which.
+  const sd = ds.map((d) => d.digest);
+  while (sd.length < SD_DIGEST_COUNT) sd.push(decoyDigest());
+  sd.sort();
 
   const statusIdx = input.status.list.allocate();
   const iat = Math.floor(now / 1000);
@@ -125,11 +145,15 @@ export async function verifyIssuedSdJwt(
   issuerKey: KeyLike,
 ): Promise<{ payload: Record<string, unknown>; claims: Record<string, unknown> }> {
   const [jwt, ...rest] = sdJwt.split('~');
-  const { payload } = await jwtVerify(jwt, issuerKey, { typ: 'dc+sd-jwt' });
+  const { payload } = await jwtVerify(jwt, issuerKey, { typ: 'dc+sd-jwt', algorithms: ['ES256'] });
+  if (payload._sd_alg !== 'sha-256') throw new VcIssueError('unsupported _sd_alg');
   const sd = new Set((payload._sd as string[] | undefined) ?? []);
   const claims: Record<string, unknown> = {};
+  const seen = new Set<string>();
   for (const d of rest.filter(Boolean)) {
     const digest = createHash('sha256').update(d, 'ascii').digest('base64url');
+    if (seen.has(digest)) throw new VcIssueError('repeated disclosure');
+    seen.add(digest);
     if (!sd.has(digest)) throw new VcIssueError('disclosure does not match any _sd digest');
     const [, name, value] = JSON.parse(Buffer.from(d, 'base64url').toString('utf8')) as [string, string, unknown];
     claims[name] = value;
