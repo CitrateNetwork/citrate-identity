@@ -208,6 +208,11 @@ const SCHEMA = [
     person_id  text NOT NULL,
     created_at bigint NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS kyc_dedup_case_links (
+    case_id    text PRIMARY KEY,
+    person_id  text NOT NULL,
+    created_at bigint NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS kyc_dedup_issuers (
     person_id  text NOT NULL,
     issuer_tag text NOT NULL,
@@ -307,17 +312,32 @@ export class DedupIndex {
     ]);
   }
 
+  /** Record which person a verified case was bound to (the SBT credential export needs it). */
+  async linkCase(caseId: string, personId: string, now: number): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO kyc_dedup_case_links (case_id, person_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (case_id) DO NOTHING',
+      [caseId, personId, now],
+    );
+  }
+
+  async personForCase(caseId: string): Promise<string | null> {
+    const r = await this.pool.query('SELECT person_id FROM kyc_dedup_case_links WHERE case_id = $1', [caseId]);
+    const row = r.rows[0] as { person_id: string } | undefined;
+    return row ? String(row.person_id) : null;
+  }
+
   /** Erase a person and every tag (right to erasure, retention end). */
   async erasePerson(personId: string): Promise<void> {
     await this.pool.query('DELETE FROM kyc_dedup_tags WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_issuers WHERE person_id = $1', [personId]);
+    await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_persons WHERE person_id = $1', [personId]);
   }
 
   /** Test seam: every stored row (used to prove no plaintext attribute is stored). */
   async dumpForTest(): Promise<unknown[]> {
     const out: unknown[] = [];
-    for (const t of ['kyc_dedup_persons', 'kyc_dedup_tags', 'kyc_dedup_issuers']) {
+    for (const t of ['kyc_dedup_persons', 'kyc_dedup_tags', 'kyc_dedup_issuers', 'kyc_dedup_case_links']) {
       out.push(...(await this.pool.query(`SELECT * FROM ${t}`)).rows);
     }
     return out;
@@ -414,9 +434,16 @@ export class DedupGate {
    * Bind an admitted verdict after the credential decision is final. Race-safe: if another
    * case bound any of these tags first, this one is refused and its rows are removed.
    */
-  async commit(v: DedupVerdict, now: number): Promise<DedupVerdict> {
+  async commit(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
     const { index } = this.deps;
     if (v.outcome === 'refused') return v;
+    const bound = await this.bind(v, now);
+    if (caseId && bound.outcome !== 'refused' && bound.personId) await index.linkCase(caseId, bound.personId, now);
+    return bound;
+  }
+
+  private async bind(v: DedupVerdict, now: number): Promise<DedupVerdict> {
+    const { index } = this.deps;
     if (v.outcome === 'renewal' && v.personId) {
       const taken = await index.bindTags(v.personId, v.tags, now);
       if (taken.length > 0) return { ...v, outcome: 'refused', reason: 'conflicting-records' };

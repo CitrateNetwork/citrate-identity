@@ -23,6 +23,7 @@ import { VerificationEngine } from './kyc-engine.js';
 import type { DocumentAnalyzer, DocumentResult, LivenessAnalyzer, LivenessResult } from './kyc-engine.js';
 import type { InhouseKycProvider } from './kyc-providers/inhouse.js';
 import type { SanctionsScreener } from './kyc-screening.js';
+import type { DedupGate } from './kyc-dedup.js';
 
 export interface InferenceConfig {
   baseUrl: string;
@@ -137,6 +138,7 @@ export class HttpDocumentAnalyzer implements DocumentAnalyzer {
             dob: mrz.birthDate,
             docNumber: mrz.documentNumber,
             nationality: mrz.nationality,
+            issuingCountry: mrz.issuingState || undefined,
           }
         : undefined,
     };
@@ -172,6 +174,8 @@ export function buildVerificationEngine(args: {
   screener: SanctionsScreener;
   webhookSecret: string;
   env?: NodeJS.ProcessEnv;
+  /** TOK1B I1-2 one-person gate; wired once the dedup key reference has a resolver backend. */
+  dedup?: DedupGate;
 }): VerificationEngine {
   const { liveness, document } = inferenceAnalyzersFromEnv(args.env);
   const env = args.env ?? process.env;
@@ -185,5 +189,6 @@ export function buildVerificationEngine(args: {
     liveness,
     document,
     autoRejectEnabled,
+    dedup: args.dedup,
   });
 }

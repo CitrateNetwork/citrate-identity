@@ -24,6 +24,7 @@ import { createHmac } from 'node:crypto';
 import type { KycCaseStore } from './kyc-cases-pg.js';
 import { openBytes, openField } from './kyc-crypto.js';
 import type { SanctionsScreener, ScreeningResult } from './kyc-screening.js';
+import type { DedupAttributes, DedupGate, DedupRefusal } from './kyc-dedup.js';
 import { sendKycReviewNeededEmail } from './kyc-mailer.js';
 
 export interface LivenessResult {
@@ -35,7 +36,16 @@ export interface LivenessResult {
 }
 export interface DocumentResult {
   authentic: boolean;
-  extracted?: { name?: string; dob?: string; docNumber?: string; nationality?: string };
+  extracted?: {
+    name?: string;
+    dob?: string;
+    docNumber?: string;
+    nationality?: string;
+    /** Issuing state of the document (MRZ issuing state). Binds the document number. */
+    issuingCountry?: string;
+    /** A national identity number read from the document, with its issuing country. */
+    nationalId?: { country: string; number: string };
+  };
   reason?: string;
   requiresReview?: boolean;
 }
@@ -59,6 +69,11 @@ export interface EngineResult {
   liveness?: LivenessResult;
   document?: DocumentResult;
   biometricsDestroyed: number;
+  /**
+   * One-person check (TOK1B I1-2), present when a dedup gate is configured. Never carries
+   * attributes; `personId` is internal and is not returned here.
+   */
+  dedup?: { outcome: 'new-person' | 'renewal' | 'refused'; reason?: DedupRefusal };
   /** Signed decision event for POST /kyc/webhook (the unchanged entitlement path). */
   signedWebhook: { body: Buffer; headers: Record<string, string> };
 }
@@ -78,6 +93,36 @@ export interface VerificationEngineDeps {
    * validates the auto-reject decisions. Wired from `KYC_AUTO_REJECT_ENABLE`.
    */
   autoRejectEnabled?: boolean;
+  /**
+   * TOK1B I1-2 one-person check (`docs/ADR-2026-11-30-one-person-one-sbt.md`). When set, a
+   * case is verified only if the gate admits it, and the admitted person is bound to the
+   * case. Unset keeps today's behaviour (no dedup key is provisioned yet).
+   */
+  dedup?: DedupGate;
+}
+
+/** Holder inputs for the SBT path. Absent today (the in-app prover is ID-S3). */
+export interface RunCaseOptions {
+  holderCommitment?: string;
+  continuityProof?: string;
+}
+
+/**
+ * Dedup attributes come ONLY from what the document analyzer read off the document, never
+ * from the applicant's self-declared identity: binding self-declared values would let an
+ * applicant pre-claim someone else's name and date of birth and block that person.
+ */
+function dedupAttributesOf(document: DocumentResult | undefined): DedupAttributes[] {
+  const x = document?.extracted;
+  if (!x) return [];
+  return [
+    {
+      name: x.name,
+      dob: x.dob,
+      nationalId: x.nationalId,
+      document: x.docNumber && x.issuingCountry ? { country: x.issuingCountry, number: x.docNumber } : undefined,
+    },
+  ];
 }
 
 const DECISION_TO_KIND: Record<EngineDecision, 'verified' | 'rejected' | 'pending'> = {
@@ -90,7 +135,7 @@ export class VerificationEngine {
   constructor(private readonly deps: VerificationEngineDeps) {}
 
   /** Run the decision pipeline for a captured case. Returns null for an unknown case. */
-  async runCase(caseId: string, now: number = Date.now()): Promise<EngineResult | null> {
+  async runCase(caseId: string, now: number = Date.now(), opts: RunCaseOptions = {}): Promise<EngineResult | null> {
     const { store, screener } = this.deps;
     const c = await store.getCase(caseId);
     if (!c) return null;
@@ -141,8 +186,26 @@ export class VerificationEngine {
     if (screening.result === 'hit') reasons.push(`sanctions hit (${screening.hits[0]?.entry.source ?? 'list'})`);
     if (screening.result === 'review') reasons.push(`screening review: ${screening.reviewReason ?? 'weak match'}`);
 
+    // --- One person, one credential (TOK1B I1-2) ---
+    let dedupVerdict = this.deps.dedup
+      ? await this.deps.dedup.check({
+          documents: dedupAttributesOf(document),
+          newCommitment: opts.holderCommitment,
+          continuityProof: opts.continuityProof,
+        })
+      : undefined;
+    if (dedupVerdict?.outcome === 'refused') reasons.push(`one-person check refused: ${dedupVerdict.reason}`);
+
     // --- Combine → decision ---
-    const decision = this.decide({ liveness, document, screening, hasFace: !!faceEv, hasDoc: !!docEv });
+    let decision = this.decide({ liveness, document, screening, hasFace: !!faceEv, hasDoc: !!docEv });
+    if (decision === 'verified' && dedupVerdict && this.deps.dedup) {
+      if (dedupVerdict.outcome !== 'refused') {
+        // Bind only a final `verified`. The primary key decides a race with a concurrent case.
+        dedupVerdict = await this.deps.dedup.commit(dedupVerdict, now, caseId);
+        if (dedupVerdict.outcome === 'refused') reasons.push(`one-person check refused: ${dedupVerdict.reason}`);
+      }
+      if (dedupVerdict.outcome === 'refused') decision = 'needs-review';
+    }
 
     // --- Destroy the biometric immediately (BIPA) ---
     const biometricsDestroyed = await store.destroyBiometricsForCase(caseId, now);
@@ -176,7 +239,8 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, signedWebhook };
+    const dedup = dedupVerdict ? { outcome: dedupVerdict.outcome, reason: dedupVerdict.reason } : undefined;
+    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, dedup, signedWebhook };
   }
 
   private decide(x: {
