@@ -1,7 +1,9 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { randomBytes } from 'node:crypto';
-import { adultCheck, ageOn, resolveBirthDate, ADULT_AGE } from '../src/kyc-adult.js';
+import { adultCheck, ageOn, resolveBirthDate, ADULT_AGE, ADULT_CHECK_MARGIN_MS } from '../src/kyc-adult.js';
+import { KycAuditLog } from '../src/kyc-audit-pg.js';
+import { adjudicateCase } from '../src/admin-kyc-actions.js';
 import { KycCaseStore } from '../src/kyc-cases-pg.js';
 import { newDek, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
 import { loadSanctionsList } from '../src/kyc-screening.js';
@@ -47,7 +49,11 @@ describe('age', () => {
 describe('adultCheck', () => {
   it('adult from the document', () => {
     expect(adultCheck({ documentDob: '1990-01-01' }, NOW)).toEqual({ result: 'adult', basis: 'document' });
-    expect(adultCheck({ documentDob: '081130' }, NOW).result).toBe('adult'); // exactly 18 today
+    // Exactly 18 today in UTC, but still 17 in the westernmost zone until 12:00 UTC.
+    const noonUtc = Date.UTC(2026, 10, 30, 12, 0, 1);
+    expect(adultCheck({ documentDob: '081130' }, noonUtc).result).toBe('adult');
+    expect(adultCheck({ documentDob: '081130' }, Date.UTC(2026, 10, 30, 6)).result).toBe('minor');
+    expect(ADULT_CHECK_MARGIN_MS).toBe(12 * 3600_000);
   });
 
   it('minor from the document', () => {
@@ -105,7 +111,9 @@ describe('VerificationEngine adult check (TOK1B X-1)', () => {
     const res = (await engine(docWith('2009-06-01')).runCase(await captured(), NOW))!;
     expect(res.decision).toBe('needs-review');
     expect(res.adult).toBe('minor');
-    expect(res.reasons.some((r) => /under 18/.test(r))).toBe(true);
+    // Generic reason (reasons reach server logs); the result itself is in `adult`.
+    expect(res.reasons).toContain('adult check not passed');
+    expect(res.reasons.join(' ')).not.toMatch(/under 18/);
   });
 
   it('RED X-1: no date of birth on the document is never verified', async () => {
@@ -123,5 +131,25 @@ describe('VerificationEngine adult check (TOK1B X-1)', () => {
   it('the result never carries the date itself', async () => {
     const res = (await engine(docWith('1988-08-08')).runCase(await captured(), NOW))!;
     expect(JSON.stringify({ adult: res.adult, reasons: res.reasons })).not.toContain('1988');
+  });
+
+  it('RED (TOK-REV-3 1): the adult result is stored with the decision (enum only)', async () => {
+    const id = await captured();
+    await engine(docWith('2009-06-01')).runCase(id, NOW);
+    expect(await store.getAdultCheck(id)).toBe('minor');
+    const id2 = await captured();
+    await engine(docWith('1980-01-01')).runCase(id2, NOW);
+    expect(await store.getAdultCheck(id2)).toBe('adult');
+  });
+
+  it('RED (TOK-REV-3 1): an admin cannot mark a stored minor verified', async () => {
+    const audit = new KycAuditLog((store as unknown as { pool: never }).pool);
+    await audit.ensureSchema();
+    const id = await captured();
+    await engine(docWith('2009-06-01')).runCase(id, NOW);
+    const r = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'verified', reason: 'x', webhookSecret: 'wh' });
+    expect(r).toEqual({ ok: false, error: 'adult_check_minor: re-run the engine after correcting the document reading' });
+    const rej = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'rejected', reason: 'x', webhookSecret: 'wh' });
+    expect(rej.ok).toBe(true);
   });
 });
