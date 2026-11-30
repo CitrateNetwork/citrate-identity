@@ -111,7 +111,10 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
   it('fails closed when the document gives no name and date of birth', async () => {
     const res = (await engine().runCase(await captured(PERSON, undefined)))!;
     expect(res.decision).toBe('needs-review');
-    expect(res.dedup?.reason).toBe('insufficient-attributes');
+    // With the X-1 adult check (#67) a document without a date of birth is held before the
+    // one-person gate runs (the gate is consulted only for a would-be verified case).
+    expect(res.adult).toBe('unknown');
+    expect(res.dedup).toBeUndefined();
   });
 
   it('self-declared identity is never indexed: a false declaration cannot block the real person', async () => {
