@@ -26,7 +26,7 @@
  * name, registration number or owner identity is stored in clear.
  */
 
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { PgLike } from './kyc-cases-pg.js';
 import type { SanctionsScreener } from './kyc-screening.js';
 import { COUNTRIES } from './verify-geo.js';
@@ -110,6 +110,11 @@ export interface KybAssessment {
 }
 
 const COUNTRY_NAME = new Map(COUNTRIES.map(([code, name]) => [code, name]));
+/**
+ * Countries with embargoed REGIONS (the covered regions of Ukraine). Locations are country
+ * codes, so a site there cannot be told apart from a covered region: it is held for review.
+ */
+const REGION_EMBARGO_COUNTRIES = new Set(['UA']);
 
 function orgTagOf(key: Buffer, jurisdiction: string, registrationNumber: string): string {
   const reg = registrationNumber.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -174,6 +179,9 @@ export async function assessKyb(
   if (places.some((c) => deps.screener.screen({ name: '', nationality: COUNTRY_NAME.get(c) }).result !== 'clear')) {
     reasons.push('a location is in an embargoed jurisdiction');
   }
+  if (places.some((c) => REGION_EMBARGO_COUNTRIES.has(c))) {
+    reasons.push('a location is in a country with embargoed regions: review the site');
+  }
 
   // One organisation, one record.
   const orgTag = orgTagOf(await deps.keySource.getKey(), a.jurisdiction, a.registrationNumber);
@@ -222,6 +230,24 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS kyb_orgs (
   updated_at     bigint NOT NULL
 )`;
 
+/**
+ * Owner groups (TOK1B INTERFACE X7): one opaque id per connected component of the beneficial
+ * owner graph; it is the chain's `beneficialOwner` for every institution in the component.
+ */
+const SCHEMA_GROUPS = `CREATE TABLE IF NOT EXISTS kyb_owner_groups (
+  person_ref text PRIMARY KEY,
+  group_id   text NOT NULL
+)`;
+const SCHEMA_ORG_GROUP = `CREATE TABLE IF NOT EXISTS kyb_org_group (
+  org_id   text PRIMARY KEY,
+  group_id text NOT NULL
+)`;
+/** Institutions whose owner group changed by a merge (the chain needs a beneficialOwner update). */
+const SCHEMA_RELABELS = `CREATE TABLE IF NOT EXISTS kyb_relabels (
+  org_id text PRIMARY KEY,
+  at     bigint NOT NULL
+)`;
+
 const SCHEMA_OWNERS = `CREATE TABLE IF NOT EXISTS kyb_org_owners (
   org_id     text NOT NULL,
   person_ref text NOT NULL,
@@ -242,6 +268,9 @@ export class KybStore {
     await this.pool.query(SCHEMA);
     await this.pool.query(SCHEMA_OWNERS);
     await this.pool.query(SCHEMA_STAFF);
+    await this.pool.query(SCHEMA_GROUPS);
+    await this.pool.query(SCHEMA_ORG_GROUP);
+    await this.pool.query(SCHEMA_RELABELS);
   }
 
   async findByTag(orgTag: string): Promise<string | null> {
@@ -263,7 +292,67 @@ export class KybStore {
         [orgId, ref],
       );
     }
+    await this.assignGroup(orgId, a.ultimateOwners, now);
     return orgId;
+  }
+
+  /**
+   * Put the institution in its owners' group. No group yet: a new random id (never derived
+   * from identity attributes). Owners already in several groups: merge into the smallest id
+   * and record every re-labelled institution.
+   */
+  private async assignGroup(orgId: string, owners: string[], now: number): Promise<void> {
+    if (owners.length === 0) return;
+    const params = owners.map((_, i) => `$${i + 1}`).join(', ');
+    const r = await this.pool.query(`SELECT DISTINCT group_id FROM kyb_owner_groups WHERE person_ref IN (${params})`, owners);
+    const existing = (r.rows as { group_id: string }[]).map((x) => String(x.group_id)).sort();
+    const group = existing[0] ?? `0x${randomBytes(32).toString('hex')}`;
+    for (const other of existing.slice(1)) {
+      await this.pool.query('UPDATE kyb_owner_groups SET group_id = $2 WHERE group_id = $1', [other, group]);
+      const moved = await this.pool.query('SELECT org_id FROM kyb_org_group WHERE group_id = $1', [other]);
+      for (const row of moved.rows as { org_id: string }[]) {
+        await this.pool.query('UPDATE kyb_org_group SET group_id = $2 WHERE org_id = $1', [row.org_id, group]);
+        await this.pool.query('INSERT INTO kyb_relabels (org_id, at) VALUES ($1, $2) ON CONFLICT (org_id) DO NOTHING', [row.org_id, now]);
+      }
+    }
+    for (const ref of owners) {
+      await this.pool.query('DELETE FROM kyb_owner_groups WHERE person_ref = $1', [ref]);
+      await this.pool.query('INSERT INTO kyb_owner_groups (person_ref, group_id) VALUES ($1, $2)', [ref, group]);
+    }
+    await this.pool.query('INSERT INTO kyb_org_group (org_id, group_id) VALUES ($1, $2) ON CONFLICT (org_id) DO NOTHING', [orgId, group]);
+  }
+
+  /** The chain's `beneficialOwner` for an institution (X7), or null without identified owners. */
+  async ownerGroupOf(orgId: string): Promise<string | null> {
+    const r = await this.pool.query('SELECT group_id FROM kyb_org_group WHERE org_id = $1', [orgId]);
+    return (r.rows[0] as { group_id: string } | undefined)?.group_id ?? null;
+  }
+
+  /** Institutions re-labelled by a group merge, for the attestor's chain update. */
+  async relabelled(): Promise<string[]> {
+    const r = await this.pool.query('SELECT org_id FROM kyb_relabels ORDER BY org_id');
+    return (r.rows as { org_id: string }[]).map((x) => String(x.org_id));
+  }
+
+  /** INV-W3 inputs per owner group: approved institutions in it, distinct staff, 2 x S. */
+  async groupAggregate(groupId: string): Promise<{ institutions: number; distinctStaff: number; staffBound: number }> {
+    const orgs = await this.pool.query(
+      `SELECT m.org_id FROM kyb_org_group m JOIN kyb_orgs g ON g.org_id = m.org_id
+       WHERE m.group_id = $1 AND g.status = 'verified'`,
+      [groupId],
+    );
+    const ids = (orgs.rows as { org_id: string }[]).map((x) => String(x.org_id));
+    const staff = new Set<string>();
+    for (const id of ids) for (const ref of await this.staffOf(id)) staff.add(ref);
+    return { institutions: ids.length, distinctStaff: staff.size, staffBound: 2 * staff.size };
+  }
+
+  /**
+   * Release a person's staff binding (they changed employer, the institution retired, or the
+   * person was revoked), so INV-W6 does not block them for ever. Mirrors chain releaseStaff.
+   */
+  async releaseStaff(personRef: string, _now: number): Promise<void> {
+    await this.pool.query('DELETE FROM kyb_staff WHERE person_ref = $1', [personRef]);
   }
 
   async get(orgId: string): Promise<KybOrg | null> {
