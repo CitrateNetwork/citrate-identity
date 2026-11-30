@@ -51,7 +51,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     return c.caseId;
   }
 
-  function engine(withGate = true) {
+  function engine(withGate: boolean | DedupGate = true) {
     return new VerificationEngine({
       store,
       getDek: async (id) => { const c = await store.getCase(id); return c ? unwrapDek(c.wrappedDek, master) : null; },
@@ -59,7 +59,7 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
       webhookSecret: 'wh',
       liveness: passLiveness,
       document: docAnalyzer,
-      dedup: withGate ? new DedupGate({ index, keySource }) : undefined,
+      dedup: withGate instanceof DedupGate ? withGate : withGate ? new DedupGate({ index, keySource }) : undefined,
     });
   }
 
@@ -83,7 +83,9 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     expect(second.decision).not.toBe('verified');
     expect(second.decision).toBe('needs-review');
     expect(second.dedup?.reason).toBe('duplicate-person');
-    expect(second.reasons.some((r) => /one-person check refused: duplicate-person/.test(r))).toBe(true);
+    // The reason line is generic (it reaches server logs); the specific outcome is in `dedup`.
+    expect(second.reasons).toContain('one-person check refused');
+    expect(second.reasons.join(' ')).not.toMatch(/duplicate-person|person-revoked/);
     expect(await index.personForCase(secondId)).toBeNull();
     expect((await store.getCase(secondId))?.status).not.toBe('verified');
   });
@@ -129,5 +131,54 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     const [ra, rb] = await Promise.all([engine().runCase(a), engine().runCase(b)]);
     const decisions = [ra!.decision, rb!.decision].sort();
     expect(decisions).toEqual(['needs-review', 'verified']);
+  });
+
+  it('RED (review TOK-REV-3 1): a gate error destroys the biometric and holds the case', async () => {
+    const broken = new DedupGate({ index, keySource: { keyRef: 'op://v/i/f', getKey: async () => { throw new Error('secret store down'); } } });
+    const id = await captured(PERSON, PASSPORT);
+    const res = (await engine(broken).runCase(id))!;
+    expect(res.decision).toBe('needs-review');
+    expect(res.dedup?.reason).toBe('dedup-unavailable');
+    expect(res.biometricsDestroyed).toBe(1);
+    expect((await store.listEvidence(id)).find((e) => e.kind === 'liveness')?.ciphertext).toBeUndefined();
+  });
+
+  it('RED (review TOK-REV-3 2): re-running an admitted case verifies again without a new person', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    const first = (await engine().runCase(id))!;
+    expect(first.decision).toBe('verified');
+    const person = await index.personForCase(id);
+    const again = (await engine().runCase(id))!;
+    expect(again.decision).toBe('verified');
+    expect(again.dedup?.outcome).toBe('already-bound');
+    expect(await index.personForCase(id)).toBe(person);
+  });
+
+  it('a re-run of an admitted case whose person was revoked is held', async () => {
+    const id = await captured(PERSON, PASSPORT);
+    await engine().runCase(id);
+    await index.markRevoked((await index.personForCase(id))!, Date.now());
+    const again = (await engine().runCase(id))!;
+    expect(again.decision).toBe('needs-review');
+    expect(again.dedup?.reason).toBe('person-revoked');
+  });
+
+  it('review TOK-REV-3 3: the gate is not consulted when the case would not verify anyway', async () => {
+    let reads = 0;
+    const counting = new DedupGate({ index, keySource: { keyRef: 'op://v/i/f', getKey: async () => { reads++; return KEY; } } });
+    const failing: LivenessAnalyzer = { async analyze() { return { pass: false, confidence: 0.9, reason: 'spoof' }; } };
+    const e = new VerificationEngine({
+      store,
+      getDek: async (id) => { const c = await store.getCase(id); return c ? unwrapDek(c.wrappedDek, master) : null; },
+      screener: loadSanctionsList([], 'test'),
+      webhookSecret: 'wh',
+      liveness: failing,
+      document: docAnalyzer,
+      dedup: counting,
+    });
+    const res = (await e.runCase(await captured(PERSON, PASSPORT)))!;
+    expect(res.decision).toBe('needs-review');
+    expect(reads).toBe(0);
+    expect(res.dedup).toBeUndefined();
   });
 });
