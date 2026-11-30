@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_EMBARGO_LIST, embargoStatus, normaliseCountry } from '../src/kyc-embargo.js';
+import { ALPHA3_OF, DEFAULT_EMBARGO_LIST, embargoStatus, normaliseCountry } from '../src/kyc-embargo.js';
 import { loadSanctionsList } from '../src/kyc-screening.js';
 import { COUNTRIES } from '../src/verify-geo.js';
 
@@ -82,5 +82,46 @@ describe('SanctionsScreener embargo routing (TOK1B X-2)', () => {
     // "Niger" must not match "Nigeria" style substrings of a listed name, and vice versa.
     expect(screener.screen({ name: 'Testa Example', nationality: 'Nigeria' }).result).toBe('clear');
     expect(screener.screen({ name: 'Testa Example', nationality: 'Cubano Islands' }).result).toBe('clear');
+  });
+});
+
+describe('review TOK-REV-2 on #68', () => {
+  const screener = loadSanctionsList([], 'test');
+
+  it('RED: demonyms and short forms of listed countries classify', () => {
+    for (const [s, c] of [['Iranian', 'IR'], ['Persia', 'IR'], ['Cuban', 'CU'], ['Republic of Cuba', 'CU'], ['North Korean', 'KP'], ['Korea, North', 'KP'], ['Syrian', 'SY']] as const) {
+      expect(normaliseCountry(s)).toBe(c);
+    }
+  });
+
+  it('RED: region forms classify', () => {
+    for (const s of ['DNR', 'LNR', 'DPR', 'LPR', 'Krym', 'Simferopol', "so-called Donetsk People's Republic"]) {
+      expect(embargoStatus([s])?.list).toBe('region');
+    }
+  });
+
+  it('RED: a non-empty nationality that does not normalise is held for review (fail closed)', () => {
+    const r = screener.screen({ name: 'Testa Example', nationality: 'Atlantean' });
+    expect(r.result).toBe('review');
+    expect(r.reviewReason).toMatch(/not recognised/);
+    expect(r.embargo?.list).toBe('unrecognised');
+  });
+
+  it('every capture-form country has an alpha-3 code, all distinct, so MRZ nationalities are recognised', () => {
+    const seen = new Set<string>();
+    for (const [code] of COUNTRIES) {
+      const a3 = ALPHA3_OF[code];
+      expect(a3, code).toMatch(/^[A-Z]{3}$/);
+      expect(seen.has(a3)).toBe(false);
+      seen.add(a3);
+      expect(normaliseCountry(a3)).toBe(code);
+    }
+    // A clean MRZ nationality stays clear.
+    expect(screener.screen({ name: 'Testa Example', nationality: 'FR', documentNationality: 'ESP' }).result).toBe('clear');
+    expect(normaliseCountry('D')).toBe('DE'); // ICAO Germany
+  });
+
+  it('the source line records the open counsel question on Russia and Belarus', () => {
+    expect(DEFAULT_EMBARGO_LIST.source).toMatch(/Russia and Belarus/);
   });
 });
