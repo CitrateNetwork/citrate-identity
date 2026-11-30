@@ -12,8 +12,8 @@ import {
 } from '../src/kyb.js';
 
 /**
- * TOK1B I1-5: the KYB tier (T4) with beneficial ownership (ADR one-person-one-SBT section 6).
- * Staff-operator rules are deliberately absent pending an owner ruling.
+ * TOK1B I1-5: the KYB tier (T4) with beneficial ownership (ADR one-person-one-SBT section 6),
+ * one staff binding per SBT (INV-W6) and the per-owner staff bound (INV-W3).
  * Synthetic organisations and person references only.
  */
 const KEY = randomBytes(32);

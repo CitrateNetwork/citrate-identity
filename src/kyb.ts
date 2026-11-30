@@ -17,10 +17,13 @@
  *   - a registry extract cannot be machine-verified yet (no registry backend), so even a
  *     complete application is held for human review, and approval needs a second admin.
  *
- * Output: `ultimateOwners`, opaque person refs of the identified beneficial owners. How
- * staff operators bind to an institution's weight is NOT decided here: it waits on an owner
- * ruling, so this module records no staff-operator rule. No legal name,
- * registration number or owner identity is stored in clear.
+ * Staff operators (owner-accepted P1-4 fix, planset 02 section 3.2): a person's SBT is bound
+ * as staff operator to at most one institution (INV-W6, `kyb_staff` primary key), and the
+ * staff bound `2 x S_O` counts distinct staff across EVERY institution the beneficial owner
+ * O holds (INV-W3), so splitting a fleet across companies adds nothing (`ownerAggregate`).
+ *
+ * Output: `ultimateOwners`, opaque person refs of the identified beneficial owners. No legal
+ * name, registration number or owner identity is stored in clear.
  */
 
 import { createHmac, randomUUID } from 'node:crypto';
@@ -162,11 +165,26 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS kyb_orgs (
   updated_at     bigint NOT NULL
 )`;
 
+const SCHEMA_OWNERS = `CREATE TABLE IF NOT EXISTS kyb_org_owners (
+  org_id     text NOT NULL,
+  person_ref text NOT NULL,
+  PRIMARY KEY (org_id, person_ref)
+)`;
+
+/** INV-W6: one row per person, so a person is staff of at most one institution. */
+const SCHEMA_STAFF = `CREATE TABLE IF NOT EXISTS kyb_staff (
+  person_ref text PRIMARY KEY,
+  org_id     text NOT NULL,
+  bound_at   bigint NOT NULL
+)`;
+
 export class KybStore {
   constructor(private readonly pool: PgLike) {}
 
   async ensureSchema(): Promise<void> {
     await this.pool.query(SCHEMA);
+    await this.pool.query(SCHEMA_OWNERS);
+    await this.pool.query(SCHEMA_STAFF);
   }
 
   async findByTag(orgTag: string): Promise<string | null> {
@@ -182,6 +200,12 @@ export class KybStore {
        VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $7)`,
       [orgId, a.orgTag, a.jurisdiction, a.approvable, JSON.stringify(a.ultimateOwners), requestedBy, now],
     );
+    for (const ref of a.ultimateOwners) {
+      await this.pool.query(
+        'INSERT INTO kyb_org_owners (org_id, person_ref) VALUES ($1, $2) ON CONFLICT (org_id, person_ref) DO NOTHING',
+        [orgId, ref],
+      );
+    }
     return orgId;
   }
 
@@ -211,5 +235,46 @@ export class KybStore {
       `UPDATE kyb_orgs SET status = 'verified', approved_by = $2, updated_at = $3 WHERE org_id = $1 AND status = 'pending'`,
       [orgId, approver, now],
     );
+  }
+
+  /**
+   * Bind a verified, person-bound adult as staff operator of an approved institution.
+   * INV-W6: refused if the person is already staff of another institution; idempotent for
+   * the same institution. The primary key decides a race.
+   */
+  async bindStaff(orgId: string, caseId: string, lookupPerson: PersonLookup, now: number): Promise<void> {
+    const org = await this.get(orgId);
+    if (!org || org.status !== 'verified') throw new KybValidationError('staff can be bound only to an approved institution');
+    const p = await lookupPerson(caseId);
+    if (!isAdultPerson(p)) throw new KybValidationError('staff operator must be a verified, person-bound adult');
+    await this.pool.query(
+      'INSERT INTO kyb_staff (person_ref, org_id, bound_at) VALUES ($1, $2, $3) ON CONFLICT (person_ref) DO NOTHING',
+      [p.personRef, orgId, now],
+    );
+    const r = await this.pool.query('SELECT org_id FROM kyb_staff WHERE person_ref = $1', [p.personRef]);
+    const boundTo = (r.rows[0] as { org_id: string } | undefined)?.org_id;
+    if (boundTo !== orgId) throw new KybValidationError('person is already staff operator of another institution');
+  }
+
+  /** Opaque person refs of an institution's staff operators. */
+  async staffOf(orgId: string): Promise<string[]> {
+    const r = await this.pool.query('SELECT person_ref FROM kyb_staff WHERE org_id = $1 ORDER BY person_ref', [orgId]);
+    return (r.rows as { person_ref: string }[]).map((x) => String(x.person_ref));
+  }
+
+  /**
+   * INV-W3 inputs for beneficial owner O: approved institutions O owns, and S_O, the distinct
+   * staff operators across all of them. `staffBound` = 2 x S_O.
+   */
+  async ownerAggregate(ownerRef: string): Promise<{ institutions: number; distinctStaff: number; staffBound: number }> {
+    const orgs = await this.pool.query(
+      `SELECT o.org_id FROM kyb_org_owners o JOIN kyb_orgs g ON g.org_id = o.org_id
+       WHERE o.person_ref = $1 AND g.status = 'verified'`,
+      [ownerRef],
+    );
+    const ids = (orgs.rows as { org_id: string }[]).map((x) => String(x.org_id));
+    const staff = new Set<string>();
+    for (const id of ids) for (const ref of await this.staffOf(id)) staff.add(ref);
+    return { institutions: ids.length, distinctStaff: staff.size, staffBound: 2 * staff.size };
   }
 }
