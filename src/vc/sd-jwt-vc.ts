@@ -16,7 +16,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { SignJWT, jwtVerify, type JWK, type KeyLike } from 'jose';
+import { SignJWT, importJWK, jwtVerify, type JWK, type KeyLike } from 'jose';
 import type { StatusList } from './status-list.js';
 
 export const KYC_ATTESTATION_VCT = 'https://citrate.ai/credentials/kyc-attestation/v1';
@@ -68,6 +68,11 @@ export async function issueKycAttestation(input: {
   if (facts.expiresAt <= now) throw new VcIssueError('KYC record has expired');
   if (facts.adult !== 'adult') throw new VcIssueError('adult check has not passed (TOK1B X-1)');
   const cnf = { jwk: assertHolderJwk(input.holderJwk) };
+  try {
+    await importJWK(cnf.jwk, 'ES256'); // rejects a point that is not on P-256
+  } catch {
+    throw new VcIssueError('holder key is not a valid P-256 public key');
+  }
 
   const claims: [string, unknown][] = [
     ['verified', true],

@@ -161,6 +161,8 @@ describe('issueKycAttestation', () => {
     };
     await expect(issueKycAttestation({ ...base, holderJwk: k.holderPrivJwk })).rejects.toThrow(/private/);
     await expect(issueKycAttestation({ ...base, holderJwk: ed })).rejects.toThrow(/P-256/);
+    const offCurve = { ...k.holderJwk, y: Buffer.alloc(32, 1).toString('base64url') };
+    await expect(issueKycAttestation({ ...base, holderJwk: offCurve })).rejects.toThrow(/valid P-256/);
   });
 });
 
