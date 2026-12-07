@@ -134,13 +134,27 @@ export class InhouseKycProvider implements KycProvider {
   }): Promise<{ applicantId: string }> {
     const existing = await this.store.getLatestCaseForUser(input.externalUserId);
     if (existing && (existing.status === 'created' || existing.status === 'pending')) {
+      // L9-WP17: a reused in-flight case gets its escrow copy if it has none (made before escrow
+      // was on, or its first escrow write failed and the rollback could not run). Fail closed.
+      if (this.pqEscrow) {
+        await this.pqEscrow.ensure(existing.caseId, unwrapDek(existing.wrappedDek, this.masterKey));
+      }
       return { applicantId: existing.caseId };
     }
     const dek = newDek();
     const c = await this.store.createCase(input.externalUserId, wrapDek(dek, this.masterKey));
-    // L9-WP17: the post-quantum escrow copy. A failure here fails the call (fail closed), so no
-    // flow proceeds on a case whose DEK has no escrow copy while escrow is on.
-    if (this.pqEscrow) await this.pqEscrow.put(c.caseId, dek);
+    // L9-WP17: the post-quantum escrow copy. If it cannot be written, the new case is removed
+    // again (it has no evidence yet), so no case exists without an escrow copy while escrow is
+    // on; the call fails (fail closed). If even the removal fails, the reuse path above
+    // backfills the copy on the next attempt.
+    if (this.pqEscrow) {
+      try {
+        await this.pqEscrow.put(c.caseId, dek);
+      } catch (e) {
+        await this.store.deleteCase(c.caseId).catch(() => undefined);
+        throw e;
+      }
+    }
     return { applicantId: c.caseId };
   }
 

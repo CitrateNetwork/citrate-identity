@@ -107,6 +107,15 @@ export class KycPqEscrow {
   }
 
   /**
+   * Escrow `dek` for `caseId` unless a copy is already there (an in-flight case made before
+   * escrow was on, or one whose first escrow write failed). Idempotent.
+   */
+  async ensure(caseId: string, dek: Buffer, now = Date.now()): Promise<void> {
+    if (await this.store.get(caseId)) return;
+    await this.put(caseId, dek, now);
+  }
+
+  /**
    * Recovery tooling (offline, never in the server): open a case's escrow copy with the owner's
    * 32-byte X-Wing seed. Throws on a wrong seed, another case, or a changed byte.
    */

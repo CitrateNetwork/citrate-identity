@@ -74,6 +74,40 @@ describe('KYC post-quantum escrow (L9-WP17)', () => {
     await expect(provider.createApplicant({ externalUserId: 'u4', levelHint: 'basic' })).rejects.toThrow('db down');
   });
 
+  it('review: a failed escrow rolls the new case back, so no case exists without an escrow copy', async () => {
+    const { store, recovery, master } = await setup(false);
+    const failing = { put: async () => { throw new Error('db down'); }, get: async () => undefined };
+    const provider = new InhouseKycProvider({
+      mode: 'sandbox', store, masterKey: master, sessionSecret: 's', webhookSecret: 'wh',
+      captureBaseUrl: 'https://x/verify', pqEscrow: new KycPqEscrow(recovery.publicKey, failing),
+    });
+    await expect(provider.createApplicant({ externalUserId: 'u5', levelHint: 'basic' })).rejects.toThrow('db down');
+    expect(await store.getLatestCaseForUser('u5')).toBeUndefined();
+  });
+
+  it('review: an in-flight case without an escrow copy is backfilled when it is reused', async () => {
+    const { store, escrowStore, recovery, master } = await setup(false);
+    // A case made while escrow was off (or before this change): no copy.
+    const plain = new InhouseKycProvider({
+      mode: 'sandbox', store, masterKey: master, sessionSecret: 's', webhookSecret: 'wh', captureBaseUrl: 'https://x/verify',
+    });
+    const { applicantId } = await plain.createApplicant({ externalUserId: 'u6', levelHint: 'basic' });
+    expect(await escrowStore.get(applicantId)).toBeUndefined();
+    const withEscrow = new InhouseKycProvider({
+      mode: 'sandbox', store, masterKey: master, sessionSecret: 's', webhookSecret: 'wh',
+      captureBaseUrl: 'https://x/verify', pqEscrow: new KycPqEscrow(recovery.publicKey, escrowStore),
+    });
+    const again = await withEscrow.createApplicant({ externalUserId: 'u6', levelHint: 'basic' });
+    expect(again.applicantId).toBe(applicantId);
+    const e = await escrowStore.get(applicantId);
+    expect(e).toBeDefined();
+    const dek = unwrapDek((await store.getCase(applicantId))!.wrappedDek, master);
+    expect(KycPqEscrow.openWithRecoverySeed(recovery.seed, applicantId, e!.sealedB64).equals(dek)).toBe(true);
+    // Reusing it again writes nothing new (idempotent).
+    await withEscrow.createApplicant({ externalUserId: 'u6', levelHint: 'basic' });
+    expect((await escrowStore.get(applicantId))!.sealedB64).toBe(e!.sealedB64);
+  });
+
   it('fromEnv: off by default; on requires a valid recovery public key', () => {
     const s = { put: async () => {}, get: async () => undefined };
     expect(KycPqEscrow.fromEnv({}, s)).toBeUndefined();
