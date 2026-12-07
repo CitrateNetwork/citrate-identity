@@ -31,6 +31,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 import { KycCaseStore } from '../kyc-cases-pg.js';
 import { newDek, unwrapDek, wrapDek } from '../kyc-crypto.js';
+import type { KycPqEscrow } from '../kyc-pq-escrow.js';
 import type {
   KycEvent,
   KycEventKind,
@@ -56,6 +57,11 @@ export interface InhouseKycProviderConfig extends KycProviderBaseConfig {
   retentionDays?: number;
   /** Verified-claim TTL in ms (default 365d). */
   verifiedTtlMs?: number;
+  /**
+   * L9-WP17: when set (`KYC_PQ_ESCROW=1`), each new case DEK is also sealed to the owner's
+   * offline post-quantum recovery key (`kyc-pq-escrow.ts`).
+   */
+  pqEscrow?: KycPqEscrow;
 }
 
 /** Decoded capture token payload. */
@@ -102,6 +108,7 @@ export class InhouseKycProvider implements KycProvider {
   private readonly captureBaseUrl: string;
   private readonly retentionMs: number;
   private readonly verifiedTtlMs: number;
+  private readonly pqEscrow?: KycPqEscrow;
 
   constructor(config: InhouseKycProviderConfig) {
     this.store = config.store;
@@ -111,6 +118,7 @@ export class InhouseKycProvider implements KycProvider {
     this.captureBaseUrl = config.captureBaseUrl.replace(/\/+$/, '');
     this.retentionMs = (config.retentionDays ?? 365) * DAY_MS;
     this.verifiedTtlMs = config.verifiedTtlMs ?? 365 * DAY_MS;
+    this.pqEscrow = config.pqEscrow;
   }
 
   /**
@@ -130,6 +138,9 @@ export class InhouseKycProvider implements KycProvider {
     }
     const dek = newDek();
     const c = await this.store.createCase(input.externalUserId, wrapDek(dek, this.masterKey));
+    // L9-WP17: the post-quantum escrow copy. A failure here fails the call (fail closed), so no
+    // flow proceeds on a case whose DEK has no escrow copy while escrow is on.
+    if (this.pqEscrow) await this.pqEscrow.put(c.caseId, dek);
     return { applicantId: c.caseId };
   }
 
