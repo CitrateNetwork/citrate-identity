@@ -29,7 +29,32 @@ import { randomUUID } from 'node:crypto';
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<QueryResult>;
   end?(): Promise<void>;
+  /**
+   * L9-WP17: a dedicated connection, for deletes that must run in ONE transaction (a case and
+   * its escrow row). `pg.Pool` and pg-mem have it; a stand-in without it runs the statements in
+   * order on the pool.
+   */
+  connect?(): Promise<PgTxClient>;
 }
+
+/** A checked-out connection (`pg.PoolClient`). */
+export interface PgTxClient {
+  query(text: string, params?: unknown[]): Promise<QueryResult>;
+  release(err?: Error | boolean): void;
+}
+
+/**
+ * L9-WP17: the post-quantum escrow copies of case DEKs (`kyc-pq-escrow.ts`). The table is created
+ * with the other KYC tables, so case deletion always deletes from it, escrow on or off.
+ */
+export const ESCROW_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_pq_escrow' LIMIT 1`;
+export const CREATE_ESCROW_SQL = `
+CREATE TABLE IF NOT EXISTS kyc_pq_escrow (
+  case_id        text   PRIMARY KEY,
+  pq_wrapped_dek text   NOT NULL,
+  recipient_fp   text   NOT NULL,
+  created_at     bigint NOT NULL
+)`;
 
 /** `revoked`: a verified credential revoked after re-screening (TOK1B X-2); never live again. */
 export type CaseStatus = 'created' | 'pending' | 'verified' | 'rejected' | 'revoked';
@@ -228,6 +253,43 @@ export class KycCaseStore {
     if ((await this.pool.query(ADULT_EXISTS_SQL)).rows.length === 0) {
       await this.pool.query(CREATE_ADULT_SQL);
     }
+    if ((await this.pool.query(ESCROW_EXISTS_SQL)).rows.length === 0) {
+      await this.pool.query(CREATE_ESCROW_SQL);
+    }
+  }
+
+  /**
+   * Run `work` in ONE transaction on a dedicated connection (rolled back on any error). Without
+   * `connect` (a test stand-in) the statements run in order on the pool.
+   */
+  private async inTransaction<T>(work: (q: PgLike['query']) => Promise<T>): Promise<T> {
+    if (!this.pool.connect) return work((t, p) => this.pool.query(t, p));
+    const client = await this.pool.connect();
+    let broken: Error | undefined;
+    try {
+      await client.query('BEGIN');
+      const out = await work((t, p) => client.query(t, p));
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      await client.query('ROLLBACK').catch((e: Error) => {
+        broken = e;
+      });
+      throw err;
+    } finally {
+      // A connection whose ROLLBACK failed must not go back into the pool.
+      client.release(broken);
+    }
+  }
+
+  /** Delete one case and everything keyed by it, the escrow copy included, in one transaction. */
+  private async hardDelete(caseId: string): Promise<void> {
+    await this.inTransaction(async (q) => {
+      await q(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+      await q(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
+      await q(`DELETE FROM kyc_pq_escrow WHERE case_id = $1`, [caseId]);
+      await q(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
+    });
   }
 
   /** Record the engine's adult-check result for a case (latest run wins). */
@@ -544,9 +606,7 @@ export class KycCaseStore {
       await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
       return 'tombstoned';
     }
-    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
-    await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
-    await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
+    await this.hardDelete(caseId);
     return 'deleted';
   }
 
@@ -565,9 +625,7 @@ export class KycCaseStore {
     );
     const ids = (due.rows as Record<string, unknown>[]).map((r) => String(r.case_id));
     for (const id of ids) {
-      await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [id]);
-      await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [id]);
-      await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [id]);
+      await this.hardDelete(id);
     }
     return ids.length;
   }

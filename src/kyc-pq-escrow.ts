@@ -24,7 +24,7 @@ import { createHash } from 'node:crypto';
 
 import { envelope, xwing } from '@citratenetwork/pqc-envelope';
 
-import type { PgLike } from './kyc-cases-pg.js';
+import { CREATE_ESCROW_SQL, ESCROW_EXISTS_SQL, type PgLike } from './kyc-cases-pg.js';
 
 export const PQ_ESCROW_FLAG = 'KYC_PQ_ESCROW';
 export const PQ_RECOVERY_PUBKEY_ENV = 'KYC_PQ_RECOVERY_PUBKEY';
@@ -50,14 +50,6 @@ export interface PqEscrowStore {
   get(caseId: string): Promise<{ sealedB64: string; recipientFp: string } | undefined>;
 }
 
-const ESCROW_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_pq_escrow' LIMIT 1`;
-const CREATE_ESCROW_SQL = `
-CREATE TABLE IF NOT EXISTS kyc_pq_escrow (
-  case_id        text   PRIMARY KEY,
-  pq_wrapped_dek text   NOT NULL,
-  recipient_fp   text   NOT NULL,
-  created_at     bigint NOT NULL
-)`;
 
 /** Postgres store, beside `kyc_cases` (same pool). */
 export class PgPqEscrowStore implements PqEscrowStore {
