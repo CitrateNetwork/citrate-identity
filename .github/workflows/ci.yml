@@ -22,7 +22,9 @@ jobs:
   js:
     uses: CitrateNetwork/.github/.github/workflows/reusable-js-ci.yml@5d24169b7acf6533b1eaba2399a25effc6c346d6
     with:
-      node-version: '20'
+      # AUTH-HARDEN: ML-DSA-65 (dual-signed tokens) needs node:crypto with OpenSSL 3.5,
+      # i.e. Node 24.7+; the runtime image is node:24-alpine already.
+      node-version: '24'
       # repo has no `lint` script — skip lint, keep build + test
       lint-script: ''
 

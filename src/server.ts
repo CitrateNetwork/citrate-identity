@@ -10,6 +10,7 @@ import {
   WALLETCONNECT_PROJECT_ID,
 } from './config.js';
 import { mountSiweRoutes } from './siwe-routes.js';
+import { loadOrCreatePqJwks, mountDualJws } from './dual-jws.js';
 import {
   mountKycRoutes,
   mountKycStartRoute,
@@ -245,6 +246,13 @@ export async function createProvider(
   // discovery advertises https URLs and secure cookies behave.
   provider.proxy = true;
 
+  // AUTH-HARDEN: every token is dual-signed (RS256 RSA-3072 + ML-DSA-65). Mounted first so
+  // its post-processing wraps panva's own `/jwks` and `/token` answers: `/jwks` also
+  // publishes the ML-DSA-65 key, and each id_token response gains `citrate_pq_sig`.
+  // loadOrCreatePqJwks refuses to boot on a runtime without ML-DSA-65.
+  const pqJwks = loadOrCreatePqJwks();
+  mountDualJws(provider as never, pqJwks);
+
   // Branded static assets (brand marks + self-hosted fonts) are served from
   // /brand/* and /fonts/*. Mounted FIRST so a request for a font/logo never
   // touches panva's OIDC routing.
@@ -327,7 +335,7 @@ export async function createProvider(
     ...(options.oauthRelay ?? {}),
     rateLimiter: relayLimiter,
     ...(options.redis ? { redis: options.redis } : {}),
-    assertionSigner: { signingJwk: jwks.keys[0], issuer },
+    assertionSigner: { signingJwk: jwks.keys[0], pqSigningJwk: pqJwks.keys[0], issuer },
   });
   const rpcUrl = options.rpcUrl ?? process.env.CITRATE_RPC_URL;
   const publicClient =
@@ -389,6 +397,7 @@ export async function createProvider(
     expectedDomain: siweDomainFromIssuer(issuer),
     issuer,
     signingJwk: jwks.keys[0],
+    pqSigningJwk: pqJwks.keys[0],
     publicClient,
     googleEnabled,
     githubEnabled,
