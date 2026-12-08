@@ -6,7 +6,7 @@
   "description": "Citrate OIDC/OAuth2 authority (auth.citrate.ai) — Stage-3 IDP-S0/S1 foundation built on panva oidc-provider.",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=24.7.0"
   },
   "scripts": {
     "dev": "tsx src/server.ts",

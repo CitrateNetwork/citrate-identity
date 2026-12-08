@@ -7,6 +7,12 @@ status: active
 
 # Signing-Key Management (FUA-IDENTITY-06 / KEYSAFE K2)
 
+## Dual signing (AUTH-HARDEN, 2026-12-08)
+
+Every token is now dual-signed: RS256 under an RSA-3072 key (this file) and ML-DSA-65 under
+`.keys/jwks-pq.json`. `npm run rotate-key` rotates both. Format, JWKS layout and the rotation
+plan: [DUAL_SIGNED_TOKENS.md](DUAL_SIGNED_TOKENS.md).
+
 ## Current state: file-backed RS256 JWKS
 
 The authority's RS256 signing key lives in `.keys/jwks.json` (override with

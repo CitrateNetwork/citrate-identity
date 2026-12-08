@@ -30,7 +30,7 @@
  * model (`findAccount`), so security checks and claims can never diverge.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { SignJWT, importJWK, type JWK } from 'jose';
 import type Provider from 'oidc-provider';
 import type { Account } from 'oidc-provider';
@@ -44,6 +44,7 @@ import {
 } from './siwe.js';
 import type { PublicClient } from 'viem';
 import { isTrustedFirstPartyClient } from './config.js';
+import { PQ_SIG_MEMBER, pqCosignCompact } from './dual-jws.js';
 
 export interface SiweRouteOptions {
   /**
@@ -55,6 +56,11 @@ export interface SiweRouteOptions {
   issuer: string;
   /** The RS256 signing JWK (private) the authority publishes via JWKS. */
   signingJwk: JWK;
+  /**
+   * The ML-DSA-65 signing JWK (private) the authority publishes via JWKS (AUTH-HARDEN). Every
+   * direct-path id_token carries its detached ML-DSA-65 entry as `citrate_pq_sig`.
+   */
+  pqSigningJwk?: JWK;
   /** Nonce store (defaults to in-memory; Redis in multi-instance prod). */
   nonceStore?: NonceStore;
   /** Optional viem public client enabling EIP-1271 (smart-contract wallets). */
@@ -1415,7 +1421,8 @@ async function mintIdToken(
     .setSubject(String(claims.sub))
     .setIssuedAt(now)
     .setExpirationTime(now + ttl)
-    .setJti(`${claims.sub}-${now}-${Math.random().toString(36).slice(2)}`)
+    // AUTH-HARDEN: jti from a CSPRNG (was Math.random()).
+    .setJti(`${claims.sub}-${now}-${randomUUID()}`)
     .sign(key);
 }
 
@@ -1742,11 +1749,17 @@ export function mountSiweRoutes(
         claims,
       );
 
+      if (!options.pqSigningJwk) {
+        // AUTH-HARDEN: no token leaves without its ML-DSA-65 half.
+        sendJson(ctx.res, 500, { error: 'server_error', reason: 'pq_signer_unavailable' });
+        return;
+      }
       sendJson(ctx.res, 200, {
         address: accountId,
         method: result.method,
         token_type: 'Bearer',
         id_token: idToken,
+        [PQ_SIG_MEMBER]: pqCosignCompact(idToken, options.pqSigningJwk),
         wallet_address: claims.wallet_address,
       });
       return;
