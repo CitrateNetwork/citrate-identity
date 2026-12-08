@@ -17,7 +17,7 @@ import { serializeSignature } from 'viem';
 import { computeMu, RECOVERY_CTX } from '../../src/pq-recovery/crypto.js';
 import type { HybridGuardianBackend, HybridGuardianKeyPair } from '../../src/pq-recovery/signer.js';
 import type { PqAccountReader } from '../../src/pq-recovery/chain.js';
-import { MODE_HYBRID, type PqConfigV2 } from '../../src/pq-recovery/config-v2.js';
+import { localConfigHash, localRecoveryDigest, MODE_HYBRID, type PqConfigV2 } from '../../src/pq-recovery/config-v2.js';
 import type { RecoveryNotice, RecoveryNotifier } from '../../src/pq-recovery/notify.js';
 
 /** ML-DSA-65 key pair from Node (>= 24); @types/node 22 does not list the key type yet. */
@@ -82,17 +82,32 @@ export class TestHybridBackend implements HybridGuardianBackend {
   }
 }
 
-/** A configurable stand-in for the PQAccount view functions (eth_call). */
+/**
+ * A configurable stand-in for the PQAccount view functions (eth_call). configHash and
+ * recoveryDigest follow PQAccount.sol (the golden vectors pin the same formulas), so
+ * an honest RPC agrees with the service's local computation; `tamper*` make it lie.
+ */
 export class FakePqAccount implements PqAccountReader {
   guardianThresholdValue = 2;
   recoveryDelayValue = 1_209_600;
   pendingRecoveryHashValue: Hex = `0x${'00'.repeat(32)}`;
   guardianList: Hex[] = [];
   validSignature = true;
-  configNonce = 7n;
+  nonce = 7n;
+  /** The chain the account lives on (block.chainid). */
+  chainId = 40204;
+  /** RPC returns the digest of this config instead (an RPC that lies about the digest). */
+  tamperDigestFor: PqConfigV2 | undefined;
+  /** RPC returns a different configHash. */
+  tamperConfigHash = false;
   readonly calls: string[] = [];
 
   constructor(private readonly events: string[] = []) {}
+
+  async configNonce(): Promise<bigint> {
+    this.calls.push('configNonce');
+    return this.nonce;
+  }
 
   async guardianThreshold(): Promise<number> {
     this.calls.push('guardianThreshold');
@@ -112,12 +127,14 @@ export class FakePqAccount implements PqAccountReader {
   }
   async configHash(_account: Address, cfg: PqConfigV2): Promise<Hex> {
     this.calls.push('configHash');
-    return keccak256(concat([...cfg.signers, ...cfg.guardians, `0x${cfg.guardianThreshold.toString(16).padStart(2, '0')}`]));
+    const h = localConfigHash(cfg);
+    return this.tamperConfigHash ? keccak256(concat([h, '0x01'])) : h;
   }
-  async recoveryDigest(_account: Address, newConfigHash: Hex): Promise<Hex> {
+  async recoveryDigest(account: Address, newConfigHash: Hex): Promise<Hex> {
     this.calls.push('recoveryDigest');
     this.events.push('chain.recoveryDigest');
-    return keccak256(concat([newConfigHash, `0x${this.configNonce.toString(16).padStart(16, '0')}`]));
+    const h = this.tamperDigestFor ? localConfigHash(this.tamperDigestFor) : newConfigHash;
+    return localRecoveryDigest(account, this.chainId, this.nonce, h);
   }
   async isValidSignature(_account: Address, _hash: Hex, _signature: Hex): Promise<boolean> {
     this.calls.push('isValidSignature');

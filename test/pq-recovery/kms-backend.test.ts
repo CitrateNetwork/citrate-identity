@@ -14,15 +14,24 @@ import {
   sigv4Authorization,
   KmsUnavailableError,
 } from '../../src/pq-recovery/kms-backend.js';
+import { AwsCredentialError } from '../../src/pq-recovery/aws-credentials.js';
 import { mldsaKeyPair } from './doubles.js';
 
 const ARN_ML = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab';
 const ARN_EC = 'arn:aws:kms:us-east-1:111122223333:key/abcd1234-12ab-34cd-56ef-1234567890ab';
+/** Static keys: present only to prove they are refused. */
 const CREDS = {
   AWS_ACCESS_KEY_ID: 'AKIDEXAMPLE',
   AWS_SECRET_ACCESS_KEY: 'test-only-not-a-real-secret',
 };
-const ENV = { PQ_RECOVERY_KMS_REGION: 'us-east-1', ...CREDS };
+const ENV = { PQ_RECOVERY_KMS_REGION: 'us-east-1' };
+/** Temporary role credentials, as the role chain (aws-credentials.ts) returns them. */
+const ROLE = async () => ({
+  accessKeyId: 'ASIAROLEEXAMPLE',
+  secretAccessKey: 'test-only-not-a-real-secret',
+  sessionToken: 'test-session-token',
+  expiresAt: Date.now() + 3600_000,
+});
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
 function derInt(x: bigint): Buffer {
@@ -101,6 +110,12 @@ describe('loadKmsGuardianBackend: fail closed', () => {
     expect(loadKmsGuardianBackend({ ...CREDS })).toBeUndefined();
   });
 
+  it('refuses static AWS access keys at load (IAM role only)', () => {
+    expect(() => loadKmsGuardianBackend({ ...ENV, ...CREDS })).toThrow(/IAM role/);
+    expect(() => loadKmsGuardianBackend({ ...ENV, AWS_ACCESS_KEY_ID: 'AKIDEXAMPLE' })).toThrow(/IAM role/);
+    expect(() => loadKmsGuardianBackend({ ...ENV, AWS_SECRET_ACCESS_KEY: 'x' })).toThrow(/IAM role/);
+  });
+
   it('refuses a malformed region or a non-https endpoint at load', () => {
     expect(() => loadKmsGuardianBackend({ PQ_RECOVERY_KMS_REGION: 'us east' })).toThrow();
     expect(() =>
@@ -110,7 +125,10 @@ describe('loadKmsGuardianBackend: fail closed', () => {
 
   it('without credentials every call refuses before any request is sent', async () => {
     const { calls, fetchImpl } = recorder(() => ({}));
-    const b = loadKmsGuardianBackend({ PQ_RECOVERY_KMS_REGION: 'us-east-1' }, { fetch: fetchImpl })!;
+    const none = async () => {
+      throw new AwsCredentialError('no role');
+    };
+    const b = loadKmsGuardianBackend({ PQ_RECOVERY_KMS_REGION: 'us-east-1' }, { fetch: fetchImpl, credentials: none })!;
     await expect(b.createKeyPair('0x1111111111111111111111111111111111111111')).rejects.toBeInstanceOf(KmsUnavailableError);
     await expect(b.signMldsaExternalMu(`kms://${ARN_ML}`, new Uint8Array(64))).rejects.toBeInstanceOf(KmsUnavailableError);
     expect(calls).toHaveLength(0);
@@ -118,7 +136,7 @@ describe('loadKmsGuardianBackend: fail closed', () => {
 
   it('refuses a key reference that is not kms://<key ARN>', async () => {
     const { calls, fetchImpl } = recorder(() => ({}));
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     await expect(b.signMldsaExternalMu('op://vault/item/field', new Uint8Array(64))).rejects.toThrow();
     await expect(b.signSecpDigest('kms://not-an-arn', new Uint8Array(32))).rejects.toThrow();
     expect(calls).toHaveLength(0);
@@ -139,7 +157,7 @@ describe('AwsKmsGuardianBackend requests', () => {
       }
       throw new Error(`unexpected ${target}`);
     });
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     const acct = '0x1111111111111111111111111111111111111111';
     const pair = await b.createKeyPair(acct);
 
@@ -149,7 +167,7 @@ describe('AwsKmsGuardianBackend requests', () => {
       expect(c.body.KeyUsage).toBe('SIGN_VERIFY');
       expect(JSON.stringify(c.body.Tags)).toContain(acct);
       expect(c.url).toBe('https://kms.us-east-1.amazonaws.com/');
-      expect(c.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE\//);
+      expect(c.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=ASIAROLEEXAMPLE\//);
     }
     expect(pair.mldsaKeyRef).toBe(`kms://${ARN_ML}`);
     expect(pair.secpKeyRef).toBe(`kms://${ARN_EC}`);
@@ -161,7 +179,7 @@ describe('AwsKmsGuardianBackend requests', () => {
   it('signs ML-DSA with MessageType EXTERNAL_MU over the given 64-byte mu', async () => {
     const sig = new Uint8Array(3309).fill(7);
     const { calls, fetchImpl } = recorder(() => ({ Signature: Buffer.from(sig).toString('base64') }));
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     const mu = new Uint8Array(64).fill(3);
     const out = await b.signMldsaExternalMu(`kms://${ARN_ML}`, mu);
     expect(Buffer.from(out).equals(Buffer.from(sig))).toBe(true);
@@ -184,7 +202,7 @@ describe('AwsKmsGuardianBackend requests', () => {
       if (target === 'TrentService.GetPublicKey') return { PublicKey: secpSpki(priv).toString('base64') };
       return { Signature: derSig(r, highS).toString('base64') };
     });
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     const out = await b.signSecpDigest(`kms://${ARN_EC}`, hexToBytes(digest));
     expect(out.length).toBe(65);
     expect(BigInt(bytesToHex(out.subarray(32, 64)))).toBeLessThanOrEqual(N / 2n);
@@ -201,7 +219,7 @@ describe('AwsKmsGuardianBackend requests', () => {
 
   it('schedules deletion with the 30-day KMS waiting period', async () => {
     const { calls, fetchImpl } = recorder(() => ({}));
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     await b.scheduleKeyDeletion(`kms://${ARN_ML}`);
     expect(calls[0]!.target).toBe('TrentService.ScheduleKeyDeletion');
     expect(calls[0]!.body).toEqual({ KeyId: ARN_ML, PendingWindowInDays: 30 });
@@ -211,10 +229,25 @@ describe('AwsKmsGuardianBackend requests', () => {
     const { fetchImpl } = recorder(
       () => new Response(JSON.stringify({ __type: 'AccessDeniedException', message: 'nope' }), { status: 400 }),
     );
-    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl })!;
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
     const mu = new Uint8Array(64).fill(9);
     const err = await b.signMldsaExternalMu(`kms://${ARN_ML}`, mu).catch((e: Error) => e);
     expect(String((err as Error).message)).toContain('AccessDeniedException');
     expect(String((err as Error).message)).not.toContain(Buffer.from(mu).toString('base64'));
+  });
+});
+
+describe('createKeyPair cleanup', () => {
+  it('schedules deletion of BOTH keys when reading a public key fails after they were created', async () => {
+    const { calls, fetchImpl } = recorder((target, body) => {
+      if (target === 'TrentService.CreateKey') return { KeyMetadata: { Arn: body.KeySpec === 'ML_DSA_65' ? ARN_ML : ARN_EC } };
+      if (target === 'TrentService.GetPublicKey') return new Response('{"__type":"KMSInternalException"}', { status: 500 });
+      if (target === 'TrentService.ScheduleKeyDeletion') return {};
+      throw new Error(`unexpected ${target}`);
+    });
+    const b = loadKmsGuardianBackend(ENV, { fetch: fetchImpl, credentials: ROLE })!;
+    await expect(b.createKeyPair('0x1111111111111111111111111111111111111111')).rejects.toThrow();
+    const deleted = calls.filter((c) => c.target === 'TrentService.ScheduleKeyDeletion').map((c) => c.body.KeyId);
+    expect(deleted.sort()).toEqual([ARN_EC, ARN_ML].sort());
   });
 });
