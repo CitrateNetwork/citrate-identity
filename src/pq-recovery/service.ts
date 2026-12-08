@@ -9,19 +9,29 @@
  * on-chain and in the proposed config before it signs. It only ever returns the
  * signature pair; it never submits a recovery.
  *
+ * Opt-in needs the owner's KYC tier (2026-12-08): name + address + government ID +
+ * liveness, all reported complete on a live verified claim (KYC_TIER_RECOVERY). No
+ * setting can lower it. One identity can hold at most MAX_ENROLLMENTS_PER_SUB live
+ * enrollments (each costs two KMS keys) and request at most CHALLENGES_PER_HOUR
+ * opt-in challenges.
+ *
  * Co-sign preconditions, in order:
  *   0. a signing backend is configured; the requester's IP and session are not in backoff
  *   1. the session subject is the identity bound at opt-in (and the enrollment is active)
- *   2. live KYC level >= the level recorded at opt-in
- *   3. a fresh step-up: the session signed in within PASSKEY_REAUTH_WINDOW_SEC
- *      (/account/reauth, prompt=login; the repo's freshest-auth check)
- *   4. limits: 3 requests per account per 30 days, 1 open request per account
+ *   2. live KYC tier >= the tier recorded at opt-in and >= the configured minimum
+ *   3. a fresh step-up: a user-verified passkey assertion bound to (sub, 'recover',
+ *      account, chain id, locally computed new config hash) (step-up.ts)
+ *   4. limits: 3 requests per account per 30 days, 1 open request per account (an
+ *      in-flight lease of OPEN_LEASE_MS, then a 14-day hold once signed)
  *   5. the request is announced to the account's contacts (refused if none delivered)
  *   6. on-chain (eth_call): guardianThreshold() >= 2, recoveryDelay() >= 14 days,
  *      pendingRecoveryHash() == 0, the Citrate guardian is installed; the new config
- *      is HYBRID with guardianThreshold >= 2 and the 14-day delay
- *   7. digest = account.recoveryDigest(account.configHash(newCfg)) (eth_call), sign both
- *      halves, verify locally, audit, announce again.
+ *      is HYBRID with guardianThreshold >= 2, the 14-day delay and distinct classical keys
+ *   7. the digest is computed HERE: configHash(newCfg) and recoveryDigest with the
+ *      pinned chain id and the on-chain configNonce; the account's own configHash and
+ *      recoveryDigest (eth_call) must equal them or the request is refused
+ *      (chain_mismatch) and nothing is signed. Then sign both halves, verify locally,
+ *      audit, announce again.
  *
  * Nothing here logs key material, mu or signatures; the audit keeps key references
  * and signature hashes.
@@ -29,20 +39,34 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { bytesToHex, encodeAbiParameters, getAddress, hexToBytes, isAddress, isHex, keccak256, type Address, type Hex } from 'viem';
 
-import { isRecentSignIn } from '../auth/webauthn-routes.js';
-import { effectiveVerified } from '../kyc.js';
+import { effectiveVerified, hasAllKycChecks, type KycClaim } from '../kyc.js';
 import type { PqAccountReader } from './chain.js';
-import { checkRecoveryConfig, decodeConfigV2, type PqConfigV2 } from './config-v2.js';
+import { checkRecoveryConfig, decodeConfigV2, localConfigHash, localRecoveryDigest, type PqConfigV2 } from './config-v2.js';
 import { guardianKeyHash, MIN_RECOVERY_DELAY_SEC, MLDSA65_PUBLIC_KEY_BYTES } from './crypto.js';
 import type { RecoveryNotice, RecoveryNotifier } from './notify.js';
 import { GuardianSignerError, HybridGuardianSigner, type HybridGuardianBackend } from './signer.js';
-import type { Enrollment, PgPqRecoveryStore } from './store-pg.js';
+import { stepUpBinding, type StepUpAction, type StepUpVerifier } from './step-up.js';
+import type { Enrollment, KycEvidenceRecord, PgPqRecoveryStore } from './store-pg.js';
 
 export const CHALLENGE_TTL_MS = 10 * 60 * 1000;
 export const REQUEST_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const REQUESTS_PER_WINDOW = 3;
 /** A signed request stays "open" for the account timelock, so one recovery is in flight at a time. */
 export const OPEN_REQUEST_TTL_MS = MIN_RECOVERY_DELAY_SEC * 1000;
+/** An unfinished (crashed) request frees the slot after this, not after the 14-day hold. */
+export const OPEN_LEASE_MS = 15 * 60 * 1000;
+/** Live enrollments one identity may hold (each one is two KMS keys). */
+export const MAX_ENROLLMENTS_PER_SUB = 3;
+/** Opt-in challenges one identity may request per hour. */
+export const CHALLENGES_PER_HOUR = 10;
+const HOUR_MS = 60 * 60 * 1000;
+
+/** KYC tiers (owner decision 2026-12-08). Only KYC_TIER_RECOVERY may opt in. */
+export const KYC_TIER_NONE = 0;
+/** A live verified claim without proof of all four checks. */
+export const KYC_TIER_VERIFIED = 1;
+/** A live verified claim whose vendor reports name + address + government ID + liveness. */
+export const KYC_TIER_RECOVERY = 2;
 export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_MAX_MS = 60 * 60 * 1000;
 /** Failures from one IP or session that trigger a lockout alert to the account's contacts. */
@@ -66,6 +90,9 @@ export type RefusalCode =
   | 'request_open'
   | 'notification_failed'
   | 'chain_unavailable'
+  | 'chain_mismatch'
+  | 'enrollment_cap'
+  | 'step_up_unavailable'
   | 'onchain_guardian_threshold'
   | 'onchain_recovery_delay'
   | 'onchain_recovery_pending'
@@ -91,6 +118,9 @@ const HTTP: Record<RefusalCode, number> = {
   request_open: 429,
   notification_failed: 503,
   chain_unavailable: 503,
+  chain_mismatch: 502,
+  enrollment_cap: 409,
+  step_up_unavailable: 403,
   onchain_guardian_threshold: 409,
   onchain_recovery_delay: 409,
   onchain_recovery_pending: 409,
@@ -127,9 +157,13 @@ export class PqRecoveryRefusal extends Error {
 export interface RequesterSession {
   sub: string;
   sessionId: string;
-  /** Session sign-in time, seconds (oidc-provider Session.loginTs). */
-  loginTs?: number | undefined;
   ip: string;
+}
+
+/** A subject's live KYC tier and its non-PII evidence. */
+export interface KycEvidence {
+  tier: number;
+  record: KycEvidenceRecord;
 }
 
 export interface PqRecoveryDeps {
@@ -138,29 +172,44 @@ export interface PqRecoveryDeps {
   reader: PqAccountReader;
   /** KMS/HSM backend; undefined = unconfigured, every opt-in and co-sign refuses. */
   backend: HybridGuardianBackend | undefined;
-  /** Live KYC level for a subject (see {@link kycLevelFromStore}). */
-  kycLevel: (sub: string) => Promise<number>;
+  /** Live KYC tier and evidence for a subject (see {@link kycEvidenceFromStore}). */
+  kyc: (sub: string) => Promise<KycEvidence>;
+  /** Passkey step-up (step-up.ts). */
+  stepUp: StepUpVerifier;
   /** The owner's own verified contact addresses (user store). */
   ownerContacts: (sub: string) => Promise<string[]>;
   notifier: RecoveryNotifier;
+  /** The pinned chain id (PQ_RECOVERY_CHAIN_ID), never read from the RPC per request. */
   chainId: number;
-  /** KYC level required at opt-in (owner ask; default 1 = live verified). */
+  /** KYC tier required at opt-in; never below KYC_TIER_RECOVERY. */
   minKycLevel: number;
   now?: () => number;
 }
 
+const NO_EVIDENCE: KycEvidenceRecord = { name: false, address: false, government_id: false, liveness: false, vendorRefHash: null };
+
 /**
- * KYC level from the live claim store: 1 when the subject's claim is verified and
- * unexpired (kyc.ts effectiveVerified, BASIC_INDIVIDUAL), else 0. Higher levels map
- * here once ENHANCED_INDIVIDUAL claims exist.
+ * KYC tier from the live claim store (keyed by the subject id, as the vendor webhook
+ * writes it): KYC_TIER_RECOVERY when the claim is verified, unexpired and reports all
+ * four checks; KYC_TIER_VERIFIED when verified without that proof; else KYC_TIER_NONE.
+ * The evidence keeps the four booleans and a hash of the vendor reference, never PII.
  */
-export async function kycLevelFromStore(
+export async function kycEvidenceFromStore(
   store: { get(sub: string): unknown },
   sub: string,
   now: Date = new Date(),
-): Promise<number> {
-  const claim = (await store.get(sub)) as Parameters<typeof effectiveVerified>[0];
-  return effectiveVerified(claim, now) ? 1 : 0;
+): Promise<KycEvidence> {
+  const claim = (await store.get(sub)) as KycClaim | undefined;
+  if (!claim || !effectiveVerified(claim, now)) return { tier: KYC_TIER_NONE, record: NO_EVIDENCE };
+  const c = claim.checks;
+  const record: KycEvidenceRecord = {
+    name: c?.name === true,
+    address: c?.address === true,
+    government_id: c?.government_id === true,
+    liveness: c?.liveness === true,
+    vendorRefHash: keccak256(new TextEncoder().encode(claim.vendor_ref)),
+  };
+  return { tier: hasAllKycChecks(c) ? KYC_TIER_RECOVERY : KYC_TIER_VERIFIED, record };
 }
 
 export interface StatusView {
@@ -178,6 +227,10 @@ export class PqRecoveryService {
   private readonly now: () => number;
 
   constructor(private readonly deps: PqRecoveryDeps) {
+    if (!Number.isInteger(deps.minKycLevel) || deps.minKycLevel < KYC_TIER_RECOVERY) {
+      throw new Error('minKycLevel must be >= KYC_TIER_RECOVERY (name + address + government ID + liveness)');
+    }
+    if (!Number.isSafeInteger(deps.chainId) || deps.chainId <= 0) throw new Error('chainId must be pinned to a positive integer');
     this.signer = deps.backend ? new HybridGuardianSigner(deps.backend) : undefined;
     this.now = deps.now ?? (() => Date.now());
   }
@@ -191,7 +244,12 @@ export class PqRecoveryService {
   /** A single-use challenge the account signs (ERC-1271) to bind it to this identity. */
   async issueChallenge(s: RequesterSession, account: string): Promise<{ challenge: Hex; expiresAt: number }> {
     const acct = normAccount(account);
+    await this.checkBackoff(s);
     const now = this.now();
+    if ((await this.deps.store.countChallengesSince(s.sub, now - HOUR_MS)) >= CHALLENGES_PER_HOUR) {
+      await this.audit(s, 'opt_in.refused', acct, { reason: 'rate_limited' });
+      throw new PqRecoveryRefusal('rate_limited');
+    }
     const challenge = keccak256(
       encodeAbiParameters(
         [{ type: 'string' }, { type: 'string' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }],
@@ -199,7 +257,7 @@ export class PqRecoveryService {
       ),
     );
     const expiresAt = now + CHALLENGE_TTL_MS;
-    await this.deps.store.putChallenge({ challenge, sub: s.sub, account: acct, expiresAt });
+    await this.deps.store.putChallenge({ challenge, sub: s.sub, account: acct, issuedAt: now, expiresAt });
     return { challenge, expiresAt };
   }
 
@@ -224,11 +282,17 @@ export class PqRecoveryService {
       ok = false;
     }
     if (!ok) await this.fail(s, 'bad_signature', acct);
-    const level = await this.deps.kycLevel(s.sub);
-    if (level < this.deps.minKycLevel) await this.fail(s, 'kyc_insufficient', acct);
+    const kyc = await this.deps.kyc(s.sub);
+    if (kyc.tier < this.deps.minKycLevel) await this.fail(s, 'kyc_insufficient', acct);
+    const level = kyc.tier;
 
     const existing = await this.deps.store.getEnrollment(acct);
     if (existing && existing.status !== 'deletion_scheduled') throw new PqRecoveryRefusal('already_opted_in');
+    // Each enrollment costs two KMS keys: cap them per identity BEFORE any key exists.
+    if ((await this.deps.store.countLiveEnrollmentsForSub(s.sub)) >= MAX_ENROLLMENTS_PER_SUB) {
+      await this.audit(s, 'opt_in.refused', acct, { reason: 'enrollment_cap' });
+      throw new PqRecoveryRefusal('enrollment_cap');
+    }
     if (existing) await this.deps.store.deleteRetiredEnrollment(acct);
 
     let pair;
@@ -245,6 +309,7 @@ export class PqRecoveryService {
       sub: s.sub,
       chainId: this.deps.chainId,
       kycLevel: level,
+      kycEvidence: kyc.record,
       backend: backend.kind,
       mldsaKeyRef: pair.mldsaKeyRef,
       secpKeyRef: pair.secpKeyRef,
@@ -264,6 +329,7 @@ export class PqRecoveryService {
         detail: {
           chainId: this.deps.chainId,
           kycLevel: level,
+          kycEvidence: kyc.record,
           backend: backend.kind,
           mldsaKeyRef: pair.mldsaKeyRef,
           secpKeyRef: pair.secpKeyRef,
@@ -287,13 +353,21 @@ export class PqRecoveryService {
 
   // ── opt-out (guardian rotation) ──────────────────────────────────
 
-  async optOut(s: RequesterSession, req: { account: string }): Promise<{ account: string; status: Enrollment['status'] }> {
+  async optOut(
+    s: RequesterSession,
+    req: { account: string; assertion?: unknown },
+  ): Promise<{ account: string; status: Enrollment['status'] }> {
     const acct = normAccount(req.account);
     await this.checkBackoff(s);
     const e = await this.deps.store.getEnrollment(acct);
     if (!e || e.status === 'deletion_scheduled') return this.fail(s, 'not_opted_in', acct);
     if (e.sub !== s.sub) return this.fail(s, 'not_bound', acct);
-    if (!isRecentSignIn(s.loginTs, Math.floor(this.now() / 1000))) return this.fail(s, 'step_up_required', acct);
+    if (e.status === 'active') {
+      const binding = stepUpBinding('opt-out', acct as Address, this.deps.chainId);
+      if (!(await this.deps.stepUp.verify(s.sub, binding, req.assertion, this.now()))) {
+        return this.fail(s, 'step_up_required', acct, e);
+      }
+    }
     const now = this.now();
     if (e.status === 'active') {
       await this.deps.store.markPendingRemoval(acct, now);
@@ -352,11 +426,43 @@ export class PqRecoveryService {
     };
   }
 
+  // ── step-up ──────────────────────────────────────────────────────
+
+  /**
+   * WebAuthn request options for a step-up bound to this action, account and (for
+   * 'recover') the locally computed hash of the proposed config. Only the bound
+   * identity of an enrolled account gets options.
+   */
+  async stepUpOptions(
+    s: RequesterSession,
+    req: { account: string; action: string; newConfig?: string },
+  ): Promise<{ options: unknown }> {
+    const acct = normAccount(req.account);
+    if (req.action !== 'recover' && req.action !== 'opt-out') throw new PqRecoveryRefusal('invalid_request');
+    const action: StepUpAction = req.action;
+    await this.checkBackoff(s);
+    const e = await this.deps.store.getEnrollment(acct);
+    if (!e || e.status === 'deletion_scheduled') return this.fail(s, 'not_opted_in', acct);
+    if (e.sub !== s.sub) return this.fail(s, 'not_bound', acct, e);
+    let configHash: Hex | undefined;
+    if (action === 'recover') {
+      try {
+        configHash = localConfigHash(decodeConfigV2(String(req.newConfig ?? '') as Hex));
+      } catch {
+        throw new PqRecoveryRefusal('bad_config');
+      }
+    }
+    const binding = stepUpBinding(action, acct as Address, this.deps.chainId, configHash);
+    const options = await this.deps.stepUp.options(s.sub, binding, this.now());
+    if (!options) throw new PqRecoveryRefusal('step_up_unavailable');
+    return { options };
+  }
+
   // ── recovery co-sign ─────────────────────────────────────────────
 
   async coSign(
     s: RequesterSession,
-    req: { account: string; newConfig: string },
+    req: { account: string; newConfig: string; assertion?: unknown },
   ): Promise<{
     requestId: string;
     account: string;
@@ -377,14 +483,23 @@ export class PqRecoveryService {
     const e = await this.deps.store.getEnrollment(acct);
     if (!e || e.status !== 'active') return this.fail(s, 'not_opted_in', acct);
     if (e.sub !== s.sub) return this.fail(s, 'not_bound', acct, e);
-    if ((await this.deps.kycLevel(s.sub)) < e.kycLevel) return this.fail(s, 'kyc_insufficient', acct, e);
-    if (!isRecentSignIn(s.loginTs, Math.floor(this.now() / 1000))) return this.fail(s, 'step_up_required', acct, e);
+    const liveTier = (await this.deps.kyc(s.sub)).tier;
+    if (liveTier < e.kycLevel || liveTier < this.deps.minKycLevel) return this.fail(s, 'kyc_insufficient', acct, e);
 
     let cfg: PqConfigV2;
     try {
       cfg = decodeConfigV2(req.newConfig as Hex);
     } catch {
       throw new PqRecoveryRefusal('bad_config');
+    }
+    // The hash the service names, notifies and signs over: computed here from the
+    // decoded config, never taken from the RPC.
+    const newConfigHash = localConfigHash(cfg);
+
+    // 3: step-up bound to this exact request.
+    const binding = stepUpBinding('recover', acct as Address, this.deps.chainId, newConfigHash);
+    if (!(await this.deps.stepUp.verify(s.sub, binding, req.assertion, this.now()))) {
+      return this.fail(s, 'step_up_required', acct, e);
     }
 
     // 4: limits.
@@ -394,7 +509,7 @@ export class PqRecoveryService {
       throw new PqRecoveryRefusal('rate_limited');
     }
     const requestId = randomUUID();
-    if (!(await this.deps.store.tryOpenRequest(acct, requestId, now, now - OPEN_REQUEST_TTL_MS))) {
+    if (!(await this.deps.store.tryOpenRequest(acct, requestId, now, now - OPEN_LEASE_MS, now - OPEN_REQUEST_TTL_MS))) {
       await this.audit(s, 'recovery.refused', acct, { reason: 'request_open' });
       throw new PqRecoveryRefusal('request_open');
     }
@@ -402,8 +517,7 @@ export class PqRecoveryService {
     const checks = ['identity_bound', 'kyc_level', 'step_up', 'rate_limits'];
 
     try {
-      // DATA SOURCE: PQAccount.configHash(newCfg) by eth_call (pure; names the proposal in the notice).
-      const newConfigHash = await this.chain(() => this.deps.reader.configHash(acct as Address, cfg));
+      if (e.chainId !== this.deps.chainId) throw new PqRecoveryRefusal('chain_mismatch');
 
       // 5: notify BEFORE anything is signed.
       const delivered = await this.announce(e, { kind: 'requested', account: acct, at: now, requestId, newConfigHash });
@@ -426,8 +540,18 @@ export class PqRecoveryService {
       if (policy) throw new PqRecoveryRefusal(policy);
       checks.push('onchain_guardian_threshold', 'onchain_recovery_delay', 'no_pending_recovery', 'guardian_installed', 'new_config_hybrid');
 
-      // 7: the account's own digest, then both halves, verified locally before release.
-      const digest = await this.chain(() => this.deps.reader.recoveryDigest(acct as Address, newConfigHash));
+      // 7: the digest, computed here (pinned chain id, on-chain configNonce), and
+      // cross-checked against the account's own view functions before anything is signed.
+      // DATA SOURCE: PQAccount.configNonce / configHash / recoveryDigest by eth_call.
+      const nonce = await this.chain(() => this.deps.reader.configNonce(acct as Address));
+      const digest = localRecoveryDigest(acct as Address, this.deps.chainId, nonce, newConfigHash);
+      const rpcConfigHash = await this.chain(() => this.deps.reader.configHash(acct as Address, cfg));
+      const rpcDigest = await this.chain(() => this.deps.reader.recoveryDigest(acct as Address, newConfigHash));
+      if (!sameWord(rpcConfigHash, newConfigHash) || !sameWord(rpcDigest, digest)) {
+        throw new PqRecoveryRefusal('chain_mismatch');
+      }
+      checks.push('digest_cross_checked');
+      if (!(await this.deps.store.renewLease(acct, requestId, this.now()))) throw new PqRecoveryRefusal('request_open');
       let sig;
       try {
         sig = await signer.signRecovery(
@@ -444,6 +568,7 @@ export class PqRecoveryService {
         throw new PqRecoveryRefusal('signer_failed');
       }
       const signedAt = this.now();
+      await this.deps.store.holdSignedRequest(acct, requestId, signedAt);
       await this.deps.store.finishRequest(requestId, 'signed', signedAt);
       await this.audit(s, 'recovery.signed', acct, {
         requestId,
@@ -472,6 +597,7 @@ export class PqRecoveryService {
         ...sig,
       };
     } catch (err) {
+      // Nothing has left the process unless the return below ran, so any failure frees the slot.
       const code = err instanceof PqRecoveryRefusal ? err.code : 'chain_unavailable';
       await this.deps.store.releaseRequest(acct, requestId);
       await this.deps.store.finishRequest(requestId, 'refused', this.now());
@@ -547,6 +673,12 @@ export class PqRecoveryService {
     }
     throw new PqRecoveryRefusal(code);
   }
+}
+
+/** Equality of two 32-byte words given as hex (case-insensitive); false for anything malformed. */
+function sameWord(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || !isHex(a, { strict: true }) || !isHex(b, { strict: true })) return false;
+  return a.length === 66 && a.toLowerCase() === b.toLowerCase();
 }
 
 function normAccount(a: string): string {

@@ -25,6 +25,7 @@ import type Provider from 'oidc-provider';
 import {
   getKycStore,
   effectiveVerified,
+  parseKycChecks,
   type KycClaim,
   type KycStatus,
 } from './kyc.js';
@@ -410,12 +411,18 @@ export function mountKycWebhookRoute(
     const iso = (ms: number) => new Date(ms).toISOString();
     switch (event.kind) {
       case 'verified':
-        await getKycStore().set(key, {
-          status: 'verified',
-          vendor_ref: event.applicantId,
-          verified_at: iso(occurred),
-          expires_at: iso(occurred + verifiedTtlMs),
-        });
+        {
+          // Non-PII record of which checks the vendor completed (strict booleans; a
+          // malformed report is dropped, never counted).
+          const checks = parseKycChecks(event.checks);
+          await getKycStore().set(key, {
+            status: 'verified',
+            vendor_ref: event.applicantId,
+            verified_at: iso(occurred),
+            expires_at: iso(occurred + verifiedTtlMs),
+            ...(checks ? { checks } : {}),
+          });
+        }
         // AUTHSPINE S1-WP2: verified KYC OPENS ecosystem access — auto-grant the
         // baseline tier (no-op if the user already has an entitlement). Best-effort:
         // never fail the webhook on a grant hiccup — the claim is already persisted.

@@ -2,20 +2,26 @@
  * Postgres store for the opt-in PQ recovery service (ADR_PQ_ACCOUNTS 13.2).
  *
  *   pq_recovery_enrollment  one row per opted-in account: the bound identity (sub),
- *                           KYC level at opt-in, KMS key REFERENCES, the public
- *                           guardian key and its hash, contacts, status, and the
- *                           single open-request slot (atomic conditional UPDATE).
+ *                           KYC tier and non-PII evidence at opt-in, KMS key
+ *                           REFERENCES, the public guardian key and its hash,
+ *                           contacts, status, and the single open-request slot
+ *                           (atomic conditional UPDATE): a short in-flight lease
+ *                           while a request runs, a 14-day hold once it is signed.
  *   pq_recovery_request     every co-sign request (for the 3-per-30-days limit).
  *   pq_recovery_challenge   single-use opt-in challenges (ERC-1271 binding).
+ *   pq_recovery_stepup      single-use WebAuthn step-up challenges bound to
+ *                           (sub, action, account, proposed config).
  *   pq_recovery_backoff     per IP / per session failure counters (exponential backoff).
  *   pq_recovery_audit       append-only, hash-chained (as kyc-audit-pg.ts):
- *                           hash = SHA256(prev_hash || canonical(entry)).
+ *                           hash = SHA256(prev_hash || canonical(entry)); prev_hash
+ *                           is UNIQUE, so two concurrent appends cannot fork the
+ *                           chain (the loser re-reads the tail and retries).
  *
  * No private key bytes exist here (custody is the KMS). The audit detail carries key
  * references and signature HASHES, never signatures or mu. pg-mem-safe schema
  * (information_schema probe, like the other stores).
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[]; rowCount?: number | null }>;
@@ -26,6 +32,7 @@ export const PQ_RECOVERY_TABLES = [
   'pq_recovery_enrollment',
   'pq_recovery_request',
   'pq_recovery_challenge',
+  'pq_recovery_stepup',
   'pq_recovery_backoff',
   'pq_recovery_audit',
 ] as const;
@@ -36,6 +43,7 @@ const SCHEMA: Record<(typeof PQ_RECOVERY_TABLES)[number], string> = {
     sub               text   NOT NULL,
     chain_id          bigint NOT NULL,
     kyc_level         int    NOT NULL,
+    kyc_evidence      text   NOT NULL,
     backend           text   NOT NULL,
     mldsa_key_ref     text   NOT NULL,
     secp_key_ref      text   NOT NULL,
@@ -48,7 +56,8 @@ const SCHEMA: Record<(typeof PQ_RECOVERY_TABLES)[number], string> = {
     opt_out_at        bigint,
     deletion_at       bigint,
     open_request_id   text,
-    open_since        bigint
+    open_since        bigint,
+    open_kind         text
   )`,
   pq_recovery_request: `CREATE TABLE pq_recovery_request (
     request_id      text   PRIMARY KEY,
@@ -62,6 +71,14 @@ const SCHEMA: Record<(typeof PQ_RECOVERY_TABLES)[number], string> = {
     challenge  text    PRIMARY KEY,
     sub        text    NOT NULL,
     account    text    NOT NULL,
+    issued_at  bigint  NOT NULL,
+    expires_at bigint  NOT NULL,
+    used       boolean NOT NULL
+  )`,
+  pq_recovery_stepup: `CREATE TABLE pq_recovery_stepup (
+    challenge  text    PRIMARY KEY,
+    sub        text    NOT NULL,
+    binding    text    NOT NULL,
     expires_at bigint  NOT NULL,
     used       boolean NOT NULL
   )`,
@@ -76,7 +93,7 @@ const SCHEMA: Record<(typeof PQ_RECOVERY_TABLES)[number], string> = {
     actor     text   NOT NULL,
     action    text   NOT NULL,
     detail    text,
-    prev_hash text   NOT NULL,
+    prev_hash text   NOT NULL UNIQUE,
     hash      text   NOT NULL,
     at        bigint NOT NULL
   )`,
@@ -84,11 +101,21 @@ const SCHEMA: Record<(typeof PQ_RECOVERY_TABLES)[number], string> = {
 
 export type EnrollmentStatus = 'active' | 'pending_removal' | 'deletion_scheduled';
 
+/** Non-PII KYC evidence recorded at opt-in: which checks were completed, and a hash of the vendor reference. */
+export interface KycEvidenceRecord {
+  name: boolean;
+  address: boolean;
+  government_id: boolean;
+  liveness: boolean;
+  vendorRefHash: string | null;
+}
+
 export interface Enrollment {
   account: string;
   sub: string;
   chainId: number;
   kycLevel: number;
+  kycEvidence: KycEvidenceRecord;
   backend: string;
   mldsaKeyRef: string;
   secpKeyRef: string;
@@ -152,11 +179,37 @@ export class PgPqRecoveryStore {
   }
 
   // ── challenges ──
-  async putChallenge(c: { challenge: string; sub: string; account: string; expiresAt: number }): Promise<void> {
+  async putChallenge(c: { challenge: string; sub: string; account: string; issuedAt: number; expiresAt: number }): Promise<void> {
     await this.pool.query(
-      'INSERT INTO pq_recovery_challenge (challenge, sub, account, expires_at, used) VALUES ($1, $2, $3, $4, false)',
-      [c.challenge.toLowerCase(), c.sub, c.account, c.expiresAt],
+      'INSERT INTO pq_recovery_challenge (challenge, sub, account, issued_at, expires_at, used) VALUES ($1, $2, $3, $4, $5, false)',
+      [c.challenge.toLowerCase(), c.sub, c.account, c.issuedAt, c.expiresAt],
     );
+  }
+
+  /** Opt-in challenges issued to `sub` after `since` (per-identity issuance limit). */
+  async countChallengesSince(sub: string, since: number): Promise<number> {
+    const res = await this.pool.query('SELECT challenge FROM pq_recovery_challenge WHERE sub = $1 AND issued_at > $2', [sub, since]);
+    return res.rows.length;
+  }
+
+  // ── step-up challenges ──
+  async putStepUp(c: { challenge: string; sub: string; binding: string; expiresAt: number }): Promise<void> {
+    await this.pool.query('INSERT INTO pq_recovery_stepup (challenge, sub, binding, expires_at, used) VALUES ($1, $2, $3, $4, false)', [
+      c.challenge,
+      c.sub,
+      c.binding.toLowerCase(),
+      c.expiresAt,
+    ]);
+  }
+
+  /** Consumes the step-up challenge iff it is unused, unexpired and issued to (sub, binding). */
+  async takeStepUp(challenge: string, sub: string, binding: string, now: number): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE pq_recovery_stepup SET used = true
+       WHERE challenge = $1 AND sub = $2 AND binding = $3 AND used = false AND expires_at > $4`,
+      [challenge, sub, binding.toLowerCase(), now],
+    );
+    return res.rowCount === 1;
   }
 
   /** Consumes the challenge iff it is unused, unexpired and issued to (sub, account). */
@@ -179,6 +232,7 @@ export class PgPqRecoveryStore {
       sub: String(r.sub),
       chainId: Number(r.chain_id),
       kycLevel: Number(r.kyc_level),
+      kycEvidence: JSON.parse(String(r.kyc_evidence)) as KycEvidenceRecord,
       backend: String(r.backend),
       mldsaKeyRef: String(r.mldsa_key_ref),
       secpKeyRef: String(r.secp_key_ref),
@@ -195,14 +249,15 @@ export class PgPqRecoveryStore {
 
   async insertEnrollment(e: Enrollment): Promise<void> {
     await this.pool.query(
-      `INSERT INTO pq_recovery_enrollment (account, sub, chain_id, kyc_level, backend, mldsa_key_ref, secp_key_ref,
+      `INSERT INTO pq_recovery_enrollment (account, sub, chain_id, kyc_level, kyc_evidence, backend, mldsa_key_ref, secp_key_ref,
          mldsa_public_key, guardian_key_hash, secp_address, contacts, status, opted_in_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
       [
         e.account,
         e.sub,
         e.chainId,
         e.kycLevel,
+        JSON.stringify(e.kycEvidence),
         e.backend,
         e.mldsaKeyRef,
         e.secpKeyRef,
@@ -214,6 +269,15 @@ export class PgPqRecoveryStore {
         e.optedInAt,
       ],
     );
+  }
+
+  /** Enrollments of `sub` that still hold (or are about to release) KMS keys. */
+  async countLiveEnrollmentsForSub(sub: string): Promise<number> {
+    const res = await this.pool.query(
+      "SELECT account FROM pq_recovery_enrollment WHERE sub = $1 AND status <> 'deletion_scheduled'",
+      [sub],
+    );
+    return res.rows.length;
   }
 
   /** Removes a row whose keys are already scheduled for deletion (re-opt-in). */
@@ -236,19 +300,48 @@ export class PgPqRecoveryStore {
   }
 
   // ── requests and the open slot ──
-  /** Takes the account's single open-request slot; false while another request holds it (and is not stale). */
-  async tryOpenRequest(account: string, requestId: string, now: number, staleBefore: number): Promise<boolean> {
+  /**
+   * Takes the account's single open-request slot as an in-flight lease. The slot is
+   * free when empty, when an in-flight lease is older than `leaseStaleBefore` (the
+   * request crashed), or when a signed hold is older than `holdStaleBefore`.
+   */
+  async tryOpenRequest(
+    account: string,
+    requestId: string,
+    now: number,
+    leaseStaleBefore: number,
+    holdStaleBefore: number,
+  ): Promise<boolean> {
     const res = await this.pool.query(
-      `UPDATE pq_recovery_enrollment SET open_request_id = $1, open_since = $2
-       WHERE account = $3 AND (open_request_id IS NULL OR open_since < $4)`,
-      [requestId, now, account, staleBefore],
+      `UPDATE pq_recovery_enrollment SET open_request_id = $1, open_since = $2, open_kind = 'in_flight'
+       WHERE account = $3 AND (open_request_id IS NULL
+         OR (open_kind = 'in_flight' AND open_since < $4)
+         OR (open_kind = 'signed' AND open_since < $5))`,
+      [requestId, now, account, leaseStaleBefore, holdStaleBefore],
     );
     return res.rowCount === 1;
   }
 
+  /** Refreshes the in-flight lease; false when this request no longer holds the slot. */
+  async renewLease(account: string, requestId: string, now: number): Promise<boolean> {
+    const res = await this.pool.query(
+      "UPDATE pq_recovery_enrollment SET open_since = $3 WHERE account = $1 AND open_request_id = $2 AND open_kind = 'in_flight'",
+      [account, requestId, now],
+    );
+    return res.rowCount === 1;
+  }
+
+  /** Converts the lease into the signed hold (one recovery in flight per timelock). */
+  async holdSignedRequest(account: string, requestId: string, at: number): Promise<void> {
+    await this.pool.query(
+      "UPDATE pq_recovery_enrollment SET open_kind = 'signed', open_since = $3 WHERE account = $1 AND open_request_id = $2",
+      [account, requestId, at],
+    );
+  }
+
   async releaseRequest(account: string, requestId: string): Promise<void> {
     await this.pool.query(
-      'UPDATE pq_recovery_enrollment SET open_request_id = NULL, open_since = NULL WHERE account = $1 AND open_request_id = $2',
+      'UPDATE pq_recovery_enrollment SET open_request_id = NULL, open_since = NULL, open_kind = NULL WHERE account = $1 AND open_request_id = $2',
       [account, requestId],
     );
   }
@@ -303,23 +396,41 @@ export class PgPqRecoveryStore {
   }
 
   // ── audit (append-only, hash-chained) ──
+  /** The chain tail: the one row whose hash no other row names as its prev_hash. */
   private async tailHash(): Promise<string> {
-    const res = await this.pool.query('SELECT hash FROM pq_recovery_audit ORDER BY at DESC, audit_id DESC LIMIT 1');
-    const row = res.rows[0] as { hash?: unknown } | undefined;
-    return row?.hash ? String(row.hash) : GENESIS;
+    const res = await this.pool.query('SELECT prev_hash, hash FROM pq_recovery_audit');
+    const rows = res.rows as { prev_hash: unknown; hash: unknown }[];
+    if (rows.length === 0) return GENESIS;
+    const prevs = new Set(rows.map((r) => String(r.prev_hash)));
+    const tails = rows.map((r) => String(r.hash)).filter((h) => !prevs.has(h));
+    // A well-formed chain has exactly one tail; anything else is refused (UNIQUE then fails).
+    return tails.length === 1 ? tails[0]! : GENESIS;
   }
 
+  /**
+   * Appends one entry. `prev_hash` is UNIQUE, so a concurrent append that read the
+   * same tail fails its INSERT instead of forking the chain; it then re-reads the
+   * tail and retries. Gives up (throws) after a few lost races.
+   */
   async appendAudit(entry: AuditEntry, at: number): Promise<AuditRow> {
-    const prevHash = await this.tailHash();
-    const hash = auditDigest(prevHash, { ...entry, at });
-    counter = (counter + 1) % 1e6;
-    const auditId = `pqr_${at.toString(36)}_${counter.toString(36).padStart(4, '0')}`;
-    await this.pool.query(
-      `INSERT INTO pq_recovery_audit (audit_id, account, actor, action, detail, prev_hash, hash, at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [auditId, entry.account ?? null, entry.actor, entry.action, entry.detail ? JSON.stringify(entry.detail) : null, prevHash, hash, at],
-    );
-    return { auditId, prevHash, hash, at, ...entry };
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const prevHash = await this.tailHash();
+      const hash = auditDigest(prevHash, { ...entry, at });
+      counter = (counter + 1) % 1e6;
+      const auditId = `pqr_${at.toString(36)}_${counter.toString(36).padStart(4, '0')}_${randomBytes(4).toString('hex')}`;
+      try {
+        await this.pool.query(
+          `INSERT INTO pq_recovery_audit (audit_id, account, actor, action, detail, prev_hash, hash, at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [auditId, entry.account ?? null, entry.actor, entry.action, entry.detail ? JSON.stringify(entry.detail) : null, prevHash, hash, at],
+        );
+        return { auditId, prevHash, hash, at, ...entry };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('audit append failed');
   }
 
   async listAudit(account: string): Promise<AuditRow[]> {
@@ -327,15 +438,22 @@ export class PgPqRecoveryStore {
     return (res.rows as Record<string, unknown>[]).map(rowToAudit);
   }
 
+  /** Walks the chain from the genesis by prev_hash; every row must be on it exactly once. */
   async verifyAuditChain(): Promise<{ ok: boolean; brokenAt?: string; count: number }> {
-    const res = await this.pool.query('SELECT * FROM pq_recovery_audit ORDER BY at ASC, audit_id ASC');
+    const res = await this.pool.query('SELECT * FROM pq_recovery_audit');
     const rows = (res.rows as Record<string, unknown>[]).map(rowToAudit);
+    const byPrev = new Map(rows.map((r) => [r.prevHash, r]));
     let prev = GENESIS;
-    for (const r of rows) {
-      const expect = auditDigest(prev, r);
-      if (r.prevHash !== prev || r.hash !== expect) return { ok: false, brokenAt: r.auditId, count: rows.length };
+    const onChain = new Set<string>();
+    for (;;) {
+      const r = byPrev.get(prev);
+      if (!r || onChain.has(r.auditId)) break;
+      if (r.hash !== auditDigest(prev, r)) return { ok: false, brokenAt: r.auditId, count: rows.length };
+      onChain.add(r.auditId);
       prev = r.hash;
     }
+    const off = rows.find((r) => !onChain.has(r.auditId));
+    if (off) return { ok: false, brokenAt: off.auditId, count: rows.length };
     return { ok: true, count: rows.length };
   }
 }

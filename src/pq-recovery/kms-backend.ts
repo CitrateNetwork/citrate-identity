@@ -15,14 +15,18 @@
  * ENV (fail closed):
  *   PQ_RECOVERY_KMS_REGION     e.g. us-east-1. Unset: no backend, the service refuses.
  *   PQ_RECOVERY_KMS_ENDPOINT   optional https:// override (VPC endpoint).
- *   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
- *                              read at call time, never logged. Missing: every call
- *                              refuses before a request is made.
+ *   Credentials: an IAM ROLE only (aws-credentials.ts: web identity, task role or
+ *                              EC2 instance profile), temporary and cached until near
+ *                              expiry, never logged. Static AWS_ACCESS_KEY_ID /
+ *                              AWS_SECRET_ACCESS_KEY make the backend refuse to load.
+ *                              No role reachable: every call refuses before a KMS
+ *                              request is made.
  * Errors carry only the KMS error type and HTTP status, never a request body.
  */
 import { createHash, createHmac, createPublicKey } from 'node:crypto';
 import { bytesToHex, getAddress, keccak256, recoverAddress, type Address, type Hex } from 'viem';
 
+import { AwsCredentialError, RoleCredentialChain, refuseStaticKeys, type AwsCredentials } from './aws-credentials.js';
 import type { HybridGuardianBackend, HybridGuardianKeyPair } from './signer.js';
 import { MLDSA65_PUBLIC_KEY_BYTES } from './crypto.js';
 
@@ -148,6 +152,8 @@ function secpAddressFromSpki(der: Buffer): Address {
 export interface KmsBackendOptions {
   fetch?: typeof fetch;
   now?: () => Date;
+  /** Role credentials; default: {@link RoleCredentialChain} over the same env and fetch. */
+  credentials?: () => Promise<AwsCredentials>;
 }
 
 export class AwsKmsGuardianBackend implements HybridGuardianBackend {
@@ -155,15 +161,23 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
   private readonly addresses = new Map<string, Address>();
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
+  private readonly credentials: () => Promise<AwsCredentials>;
 
   constructor(
     private readonly region: string,
     private readonly endpoint: URL,
-    private readonly env: Record<string, string | undefined>,
+    env: Record<string, string | undefined>,
     opts: KmsBackendOptions = {},
   ) {
+    refuseStaticKeys(env);
     this.fetchImpl = opts.fetch ?? fetch;
     this.now = opts.now ?? (() => new Date());
+    if (opts.credentials) {
+      this.credentials = opts.credentials;
+    } else {
+      const chain = new RoleCredentialChain(env, region, { fetch: this.fetchImpl });
+      this.credentials = () => chain.get();
+    }
   }
 
   async createKeyPair(account: Address): Promise<HybridGuardianKeyPair> {
@@ -179,10 +193,17 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
       await this.scheduleKeyDeletion(`kms://${ml}`).catch(() => undefined);
       throw err;
     }
-    const mlPub = await this.call<{ PublicKey: string }>('GetPublicKey', { KeyId: ml });
-    const mldsaPublicKey = mldsaRawFromSpki(Buffer.from(mlPub.PublicKey, 'base64'));
-    const secpAddress = await this.addressOf(ec);
-    return { mldsaKeyRef: `kms://${ml}`, secpKeyRef: `kms://${ec}`, mldsaPublicKey, secpAddress };
+    try {
+      const mlPub = await this.call<{ PublicKey: string }>('GetPublicKey', { KeyId: ml });
+      const mldsaPublicKey = mldsaRawFromSpki(Buffer.from(mlPub.PublicKey, 'base64'));
+      const secpAddress = await this.addressOf(ec);
+      return { mldsaKeyRef: `kms://${ml}`, secpKeyRef: `kms://${ec}`, mldsaPublicKey, secpAddress };
+    } catch (err) {
+      // Both keys exist but the pair is unusable: never leave them behind.
+      await this.scheduleKeyDeletion(`kms://${ml}`).catch(() => undefined);
+      await this.scheduleKeyDeletion(`kms://${ec}`).catch(() => undefined);
+      throw err;
+    }
   }
 
   async signMldsaExternalMu(keyRef: string, mu: Uint8Array): Promise<Uint8Array> {
@@ -261,12 +282,14 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
   }
 
   private async call<T>(op: string, body: Record<string, unknown>): Promise<T> {
-    const accessKeyId = this.env.AWS_ACCESS_KEY_ID?.trim();
-    const secretAccessKey = this.env.AWS_SECRET_ACCESS_KEY?.trim();
-    if (!accessKeyId || !secretAccessKey) {
-      throw new KmsUnavailableError('AWS credentials for the recovery KMS are not configured; refusing (fail closed)');
+    let creds: AwsCredentials;
+    try {
+      creds = await this.credentials();
+    } catch (err) {
+      const why = err instanceof AwsCredentialError ? `: ${err.message}` : '';
+      throw new KmsUnavailableError(`no IAM role credentials for the recovery KMS; refusing (fail closed)${why}`);
     }
-    const sessionToken = this.env.AWS_SESSION_TOKEN?.trim() || undefined;
+    const { accessKeyId, secretAccessKey, sessionToken } = creds;
     const payload = JSON.stringify(body);
     const signed = sigv4Authorization({
       method: 'POST',
@@ -278,7 +301,7 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
       service: 'kms',
       accessKeyId,
       secretAccessKey,
-      ...(sessionToken ? { sessionToken } : {}),
+      sessionToken,
       amzDate: amzDate(this.now()),
     });
     const res = await this.fetchImpl(this.endpoint.toString(), {

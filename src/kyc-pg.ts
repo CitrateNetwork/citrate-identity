@@ -23,6 +23,8 @@
  */
 import type { Pool, PoolClient, QueryResult } from 'pg';
 import {
+  parseKycChecks,
+  type KycChecks,
   type KycClaim,
   type KycStatus,
   type KycStore,
@@ -79,14 +81,24 @@ interface ClaimRow {
   verified_at: unknown;
   expires_at: unknown;
   vendor_ref: unknown;
+  checks?: unknown;
 }
 
 function rowToClaim(row: ClaimRow): KycClaim {
+  let checks: KycChecks | undefined;
+  if (typeof row.checks === 'string' && row.checks.length > 0) {
+    try {
+      checks = parseKycChecks(JSON.parse(row.checks));
+    } catch {
+      checks = undefined; // unreadable = not shown (fail closed)
+    }
+  }
   return {
     status: asKycStatus(row.status),
     verified_at: epochMsToIso(row.verified_at),
     expires_at: epochMsToIso(row.expires_at),
     vendor_ref: String(row.vendor_ref),
+    ...(checks ? { checks } : {}),
   };
 }
 
@@ -115,6 +127,14 @@ CREATE TABLE IF NOT EXISTS kyc_claims (
  * injection-free (no caller input).
  */
 const TABLE_EXISTS_SQL = `SELECT 1 AS present FROM information_schema.tables WHERE table_name = 'kyc_claims' LIMIT 1`;
+
+/**
+ * The `checks` column (non-PII JSON of four booleans, kyc.ts KycChecks) arrived after
+ * the table did, so an existing deployment gets it by an additive, nullable ALTER.
+ * Probed through information_schema.columns for the same pg-mem reason as above.
+ */
+const CHECKS_COLUMN_EXISTS_SQL = `SELECT 1 AS present FROM information_schema.columns WHERE table_name = 'kyc_claims' AND column_name = 'checks' LIMIT 1`;
+const ADD_CHECKS_COLUMN_SQL = `ALTER TABLE kyc_claims ADD COLUMN checks text`;
 
 export class PgKycStore implements KycStore {
   /**
@@ -145,11 +165,13 @@ export class PgKycStore implements KycStore {
     if (!exists) {
       await this.pool.query(CREATE_TABLE_SQL);
     }
+    const col = await this.pool.query(CHECKS_COLUMN_EXISTS_SQL);
+    if (col.rows.length === 0) await this.pool.query(ADD_CHECKS_COLUMN_SQL);
   }
 
   async get(address: string): Promise<KycClaim | undefined> {
     const res = await this.pool.query(
-      'SELECT status, verified_at, expires_at, vendor_ref FROM kyc_claims WHERE address = $1',
+      'SELECT status, verified_at, expires_at, vendor_ref, checks FROM kyc_claims WHERE address = $1',
       [key(address)],
     );
     const row = res.rows[0] as ClaimRow | undefined;
@@ -159,14 +181,15 @@ export class PgKycStore implements KycStore {
 
   async set(address: string, claim: KycClaim): Promise<void> {
     await this.pool.query(
-      `INSERT INTO kyc_claims (address, status, verified_at, expires_at, vendor_ref, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO kyc_claims (address, status, verified_at, expires_at, vendor_ref, updated_at, checks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (address) DO UPDATE SET
          status      = EXCLUDED.status,
          verified_at = EXCLUDED.verified_at,
          expires_at  = EXCLUDED.expires_at,
          vendor_ref  = EXCLUDED.vendor_ref,
-         updated_at  = EXCLUDED.updated_at`,
+         updated_at  = EXCLUDED.updated_at,
+         checks      = EXCLUDED.checks`,
       [
         key(address),
         claim.status,
@@ -174,6 +197,7 @@ export class PgKycStore implements KycStore {
         isoToEpochMs(claim.expires_at),
         claim.vendor_ref,
         Date.now(),
+        claim.checks ? JSON.stringify(parseKycChecks(claim.checks) ?? null) : null,
       ],
     );
   }
@@ -196,6 +220,7 @@ export class PgKycStore implements KycStore {
        ON CONFLICT (address) DO UPDATE SET
          status      = 'revoked',
          expires_at  = NULL,
+         checks      = NULL,
          vendor_ref  = COALESCE(kyc_claims.vendor_ref, 'revoked'),
          updated_at  = EXCLUDED.updated_at`,
       [key(address), Date.now()],

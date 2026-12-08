@@ -42,6 +42,41 @@ export interface KycClaim {
    * it) used only to reconcile with the vendor. NOT PII.
    */
   vendor_ref: string;
+  /**
+   * Which checks the vendor (or the in-house engine) reports it completed for this
+   * verification, as four booleans. NOT PII: it records THAT a name, address,
+   * government ID and liveness check happened, never their contents. Absent when
+   * the vendor did not report them (treated as "not shown", fail closed).
+   */
+  checks?: KycChecks;
+}
+
+/** Non-PII record of which verification checks were completed (owner decision 2026-12-08). */
+export interface KycChecks {
+  name: boolean;
+  address: boolean;
+  government_id: boolean;
+  liveness: boolean;
+}
+
+const KYC_CHECK_KEYS = ['name', 'address', 'government_id', 'liveness'] as const;
+
+/**
+ * Strictly parse a {@link KycChecks}: an object whose four fields are booleans
+ * (`true` only when literally `true`). Anything else (missing object, a missing
+ * field, a non-boolean) is undefined, so a malformed report never counts as a check.
+ * Extra fields are dropped, so nothing else (and no PII) is carried along.
+ */
+export function parseKycChecks(raw: unknown): KycChecks | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  for (const k of KYC_CHECK_KEYS) if (typeof r[k] !== 'boolean') return undefined;
+  return { name: r.name === true, address: r.address === true, government_id: r.government_id === true, liveness: r.liveness === true };
+}
+
+/** True when all four checks are reported complete. */
+export function hasAllKycChecks(c: KycChecks | undefined): boolean {
+  return !!c && c.name && c.address && c.government_id && c.liveness;
 }
 
 /**
