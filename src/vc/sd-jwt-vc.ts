@@ -143,9 +143,15 @@ export async function issueKycAttestation(input: {
 export async function verifyIssuedSdJwt(
   sdJwt: string,
   issuerKey: KeyLike,
+  /** The time (epoch ms) `exp`/`nbf` are checked at; defaults to the wall clock. */
+  nowMs?: number,
 ): Promise<{ payload: Record<string, unknown>; claims: Record<string, unknown> }> {
   const [jwt, ...rest] = sdJwt.split('~');
-  const { payload } = await jwtVerify(jwt, issuerKey, { typ: 'dc+sd-jwt', algorithms: ['ES256'] });
+  const { payload } = await jwtVerify(jwt, issuerKey, {
+    typ: 'dc+sd-jwt',
+    algorithms: ['ES256'],
+    ...(nowMs === undefined ? {} : { currentDate: new Date(nowMs) }),
+  });
   if (payload._sd_alg !== 'sha-256') throw new VcIssueError('unsupported _sd_alg');
   const sd = new Set((payload._sd as string[] | undefined) ?? []);
   const claims: Record<string, unknown> = {};

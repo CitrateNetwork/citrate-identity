@@ -289,7 +289,7 @@ describe('test clock (2026-12-08: fixtures dated 2026-11-30 expired against the 
     const src = readFileSync(fileURLToPath(import.meta.url), 'utf8');
     const calls = src.split('\n').filter((l) => /\b(jwtVerify|verifyIssuedSdJwt)\(/.test(l) && !/^\s*(\/\/|\*|const src|const calls|.*\.test\(l\))/.test(l));
     expect(calls.length).toBeGreaterThan(5);
-    for (const l of calls) expect(l, l).toMatch(/currentDate: new Date\(NOW\)|, NOW\)/);
+    for (const l of calls) expect(l, l).toMatch(/currentDate: new Date\(NOW\)|, NOW( \+ \d+ \* DAY)?\)/);
   });
 
   it('verifyIssuedSdJwt checks exp against the time it is given', async () => {
