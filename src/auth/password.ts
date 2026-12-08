@@ -1,17 +1,17 @@
 /**
  * Argon2id password hashing for email + password sign-up (WP-6 of EW-S1).
  *
- * Per `ADR-2026-06-05-ew-auth-methods` §"Library choices": OWASP 2024
- * Argon2id defaults wired through `@node-rs/argon2`.
+ * AUTH-HARDEN (owner decision 2026-12-08 round 3 item 6): every password- or PIN-derived key
+ * in the federation uses Argon2id with at least 64 MiB and t=3, so this moved up from the
+ * OWASP 2024 minimum (19 MiB, t=2):
  *
- *   memory cost: 19 MiB (19456 KiB)
- *   time cost:   2 iterations
+ *   memory cost: 64 MiB (65536 KiB)
+ *   time cost:   3 iterations
  *   parallelism: 1
  *   hash length: 32 bytes (default)
  *
- * These are the OWASP-recommended values for Argon2id (cheat sheet 2024).
- * Adjust by experiment if the host CPU is much faster / slower — keep
- * the resulting hash time around 100ms.
+ * Hashes made under the old parameters still verify; a successful sign-in re-hashes the
+ * password under these ({@link needsRehash}).
  */
 
 import { Algorithm, hash, verify } from '@node-rs/argon2';
@@ -24,11 +24,11 @@ export class PasswordError extends Error {
   }
 }
 
-/** OWASP 2024 Argon2id defaults. */
-const ARGON2_OPTIONS = {
+/** The federation floor (AUTH-HARDEN): Argon2id, 64 MiB, t=3. */
+export const ARGON2_OPTIONS = {
   algorithm: Algorithm.Argon2id,
-  memoryCost: 19456, // 19 MiB
-  timeCost: 2,
+  memoryCost: 65536, // 64 MiB
+  timeCost: 3,
   parallelism: 1,
 } as const;
 
@@ -41,6 +41,15 @@ const MAX_PASSWORD_LENGTH = 1024;
  * top of the UI validation).
  */
 export async function hashPassword(plaintext: string): Promise<string> {
+  assertPasswordBounds(plaintext);
+  return hash(plaintext, ARGON2_OPTIONS);
+}
+
+/**
+ * The cheap length checks {@link hashPassword} applies, on their own: callers validate a
+ * request BEFORE any rate-limit or backoff check without paying for an Argon2id hash.
+ */
+export function assertPasswordBounds(plaintext: string): void {
   if (typeof plaintext !== 'string') {
     throw new PasswordError('password must be a string');
   }
@@ -50,7 +59,6 @@ export async function hashPassword(plaintext: string): Promise<string> {
   if (plaintext.length > MAX_PASSWORD_LENGTH) {
     throw new PasswordError(`password must be at most ${MAX_PASSWORD_LENGTH} characters`);
   }
-  return hash(plaintext, ARGON2_OPTIONS);
 }
 
 /**
@@ -68,4 +76,14 @@ export async function verifyPassword(plaintext: string, storedHash: string): Pro
   } catch {
     return false;
   }
+}
+
+/**
+ * True when a stored digest is weaker than {@link ARGON2_OPTIONS} (not Argon2id, or less
+ * memory, fewer iterations): the caller re-hashes the password after a successful check.
+ */
+export function needsRehash(storedHash: string): boolean {
+  const m = /^\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$/.exec(storedHash);
+  if (!m) return true;
+  return Number(m[1]) < ARGON2_OPTIONS.memoryCost || Number(m[2]) < ARGON2_OPTIONS.timeCost;
 }
