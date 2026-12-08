@@ -194,6 +194,12 @@ describe('verifyDualJws requires both signatures', () => {
     expect(() => verifyDualJws(g, jwks)).toThrow(/both signatures/);
   });
 
+  it('refuses a truncated RSA signature with a DualJwsError, never a raw crypto error', () => {
+    const g = joinDual(token, pqSig);
+    g.signatures[0].signature = g.signatures[0].signature.slice(0, 40);
+    expect(() => verifyDualJws(g, jwks)).toThrow(DualJwsError);
+  });
+
   it('refuses the signatures in the wrong order', () => {
     const g = joinDual(token, pqSig);
     expect(() => verifyDualJws({ ...g, signatures: [g.signatures[1], g.signatures[0]] }, jwks)).toThrow(

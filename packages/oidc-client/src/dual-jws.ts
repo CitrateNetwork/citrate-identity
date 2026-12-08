@@ -232,7 +232,12 @@ export function verifyDualJws(
   if (pqSig.length !== MLDSA65_SIGNATURE_LEN) fail('the ML-DSA signature has the wrong length');
 
   // Evaluate both before deciding, so the time taken does not say which half failed.
-  const rsaOk = nodeVerify('RSA-SHA256', rsaInput, kRsa, rsaSig);
+  let rsaOk = false;
+  try {
+    rsaOk = nodeVerify('RSA-SHA256', rsaInput, kRsa, rsaSig);
+  } catch {
+    rsaOk = false;
+  }
   let pqOk = false;
   try {
     pqOk = nodeVerify(null, pqInput, kPq, pqSig);
