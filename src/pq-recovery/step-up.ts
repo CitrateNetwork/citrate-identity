@@ -27,6 +27,9 @@ const ZERO32 = `0x${'00'.repeat(32)}` as Hex;
 
 /** What the step-up is for; `newConfigHash` is the locally computed hash for 'recover', zero otherwise. */
 export function stepUpBinding(action: StepUpAction, account: Address, chainId: number, newConfigHash: Hex = ZERO32): Hex {
+  // A recover step-up is always bound to one proposed config; never a blanket one.
+  if (action === 'recover' && BigInt(newConfigHash) === 0n) throw new Error('a recover step-up must name the proposed config hash');
+  if (action === 'opt-out' && BigInt(newConfigHash) !== 0n) throw new Error('an opt-out step-up names no config');
   return keccak256(
     encodeAbiParameters(
       [{ type: 'string' }, { type: 'string' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }],

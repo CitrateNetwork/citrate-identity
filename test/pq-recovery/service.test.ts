@@ -23,7 +23,7 @@ import {
 import { PgPqRecoveryStore, PQ_RECOVERY_TABLES } from '../../src/pq-recovery/store-pg.js';
 import { encodeConfigV2, localConfigHash, localRecoveryDigest, type PqConfigV2 } from '../../src/pq-recovery/config-v2.js';
 import { computeMu, RECOVERY_CTX } from '../../src/pq-recovery/crypto.js';
-import { PasskeyStepUp, type StepUpAction } from '../../src/pq-recovery/step-up.js';
+import { PasskeyStepUp, stepUpBinding, type StepUpAction } from '../../src/pq-recovery/step-up.js';
 import { InMemoryWebAuthnCredentialStore } from '../../src/auth/stores.js';
 import { buildRegistrationOptions, verifyRegistration, type RelyingPartyConfig } from '../../src/auth/webauthn.js';
 import { InMemoryKycStore, type KycClaim } from '../../src/kyc.js';
@@ -665,6 +665,15 @@ describe('passkey step-up bound to the request', () => {
     await c.svc.optIn(u3, { account: acct, challenge, signature: '0x12' });
     const e = await refusal(c.svc.stepUpOptions(u3, { account: acct, action: 'opt-out' }));
     expect(e.code).toBe('step_up_unavailable');
+  });
+});
+
+describe('stepUpBinding cannot be made unbound', () => {
+  it('a recover binding needs a config hash; an opt-out binding takes none', () => {
+    expect(() => stepUpBinding('recover', ACCOUNT, 40204)).toThrow();
+    expect(() => stepUpBinding('opt-out', ACCOUNT, 40204, h('cfg'))).toThrow();
+    expect(stepUpBinding('recover', ACCOUNT, 40204, h('a'))).not.toBe(stepUpBinding('recover', ACCOUNT, 40204, h('b')));
+    expect(stepUpBinding('recover', ACCOUNT, 40204, h('a'))).not.toBe(stepUpBinding('recover', ACCOUNT, 1, h('a')));
   });
 });
 
