@@ -38,6 +38,8 @@ import { verifyAaStackOnChain, formatAaStackProblems } from './aa/verify-stack.j
 import { mountStaticAssets } from './static-assets.js';
 import { mountPasswordRoutes } from './auth/password-routes.js';
 import { createRateLimiter, type RateLimiter } from './auth/rate-limit.js';
+import { createBackoff, createBackoffStore, type Backoff } from './auth/backoff.js';
+import { mountDeviceGuard } from './auth/device-guard.js';
 import { mountLinkedInRelay } from './oauth-relay/linkedin.js';
 import { mountOAuthRelay, type OAuthRelayOptions } from './oauth-relay/routes.js';
 import { initAccountEpochStore, mountSessionEpochGuard } from './auth/account-epoch.js';
@@ -160,6 +162,11 @@ export interface CreateProviderOptions {
    * Redis-backed limiter when `redis` is provided, else per-process.
    */
   rateLimiter?: RateLimiter;
+  /**
+   * AUTH-HARDEN: failed-guess backoff override (tests). Defaults to a Redis-backed store when
+   * `redis` is provided, else per-process.
+   */
+  backoff?: Backoff;
   /**
    * L6-WP04 OAuth token relay seams (tests): outbound fetch, the environment the
    * provider credentials and OAUTH_RELAY are read from, the logger, and budgets.
@@ -397,8 +404,13 @@ export async function createProvider(
   // branded /interaction/:uid page calls. Read/write the user + credential
   // stores wired by initAuthStoresFromEnv (Postgres in prod, in-memory in
   // dev — same posture as the KYC store).
+  // AUTH-HARDEN: bound user-code guessing on the device flow (per IP).
+  mountDeviceGuard(provider, options.rateLimiter ?? createRateLimiter(options.redis));
+
   mountPasswordRoutes(provider, {
     rateLimiter: options.rateLimiter ?? createRateLimiter(options.redis),
+    // AUTH-HARDEN: exponential backoff + lockout alerts, shared across instances via Redis.
+    backoff: options.backoff ?? createBackoff(createBackoffStore(options.redis)),
   });
 
   // IDP-S3: identity ↔ wallet registry. The link proof rides the SAME
