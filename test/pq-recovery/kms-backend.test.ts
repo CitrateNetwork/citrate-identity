@@ -5,7 +5,7 @@
  * leaves the process.
  */
 import { describe, it, expect } from 'vitest';
-import { createPublicKey, generateKeyPairSync, createPrivateKey } from 'node:crypto';
+import { createPublicKey, createPrivateKey } from 'node:crypto';
 import { bytesToHex, hexToBytes, keccak256, recoverAddress, type Hex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount, sign as viemSign } from 'viem/accounts';
 
@@ -14,6 +14,7 @@ import {
   sigv4Authorization,
   KmsUnavailableError,
 } from '../../src/pq-recovery/kms-backend.js';
+import { mldsaKeyPair } from './doubles.js';
 
 const ARN_ML = 'arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab';
 const ARN_EC = 'arn:aws:kms:us-east-1:111122223333:key/abcd1234-12ab-34cd-56ef-1234567890ab';
@@ -126,7 +127,7 @@ describe('loadKmsGuardianBackend: fail closed', () => {
 
 describe('AwsKmsGuardianBackend requests', () => {
   it('createKeyPair makes one ML_DSA_65 and one ECC_SECG_P256K1 SIGN_VERIFY key tagged with the account', async () => {
-    const ml = generateKeyPairSync('ml-dsa-65');
+    const ml = mldsaKeyPair();
     const mlSpki = ml.publicKey.export({ format: 'der', type: 'spki' }) as Buffer;
     const priv = generatePrivateKey();
     const { calls, fetchImpl } = recorder((target, body) => {

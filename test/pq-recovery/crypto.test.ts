@@ -14,6 +14,7 @@ import { bytesToHex, hexToBytes, keccak256, concat, toBytes } from 'viem';
 
 import {
   computeMu,
+  mldsaSupported,
   verifyMldsa65,
   eip191Digest,
   guardianKeyHash,
@@ -57,6 +58,10 @@ describe('pq-recovery mu (FIPS 204 external mu)', () => {
     const other = new Uint8Array(digest);
     other[0] = other[0]! ^ 1;
     expect(verifyMldsa65(pk, other, sig, RECOVERY_CTX)).toBe(false);
+  });
+
+  it('this runtime verifies ML-DSA-65 with a context (the service refuses to start without it)', () => {
+    expect(mldsaSupported()).toBe(true);
   });
 
   it('rejects malformed inputs instead of computing over them', () => {

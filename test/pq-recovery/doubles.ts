@@ -20,6 +20,11 @@ import type { PqAccountReader } from '../../src/pq-recovery/chain.js';
 import { MODE_HYBRID, type PqConfigV2 } from '../../src/pq-recovery/config-v2.js';
 import type { RecoveryNotice, RecoveryNotifier } from '../../src/pq-recovery/notify.js';
 
+/** ML-DSA-65 key pair from Node (>= 24); @types/node 22 does not list the key type yet. */
+export function mldsaKeyPair(): { publicKey: KeyObject; privateKey: KeyObject } {
+  return (generateKeyPairSync as unknown as (t: string) => { publicKey: KeyObject; privateKey: KeyObject })('ml-dsa-65');
+}
+
 export class TestHybridBackend implements HybridGuardianBackend {
   readonly kind = 'test-double';
   private n = 0;
@@ -35,7 +40,7 @@ export class TestHybridBackend implements HybridGuardianBackend {
 
   async createKeyPair(account: Address): Promise<HybridGuardianKeyPair> {
     this.n += 1;
-    const { publicKey, privateKey } = generateKeyPairSync('ml-dsa-65');
+    const { publicKey, privateKey } = mldsaKeyPair();
     const pub = (publicKey.export({ format: 'jwk' }) as { pub: string }).pub;
     const pk = new Uint8Array(Buffer.from(pub, 'base64url'));
     const mldsaKeyRef = `test://mldsa/${account.toLowerCase()}/${this.n}`;

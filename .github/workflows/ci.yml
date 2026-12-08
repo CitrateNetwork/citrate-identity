@@ -22,7 +22,9 @@ jobs:
   js:
     uses: CitrateNetwork/.github/.github/workflows/reusable-js-ci.yml@5d24169b7acf6533b1eaba2399a25effc6c346d6
     with:
-      node-version: '20'
+      # 24 = the Dockerfile runtime (node:24-alpine). The PQ recovery service
+      # (src/pq-recovery) verifies ML-DSA-65 with node:crypto, which Node 20 lacks.
+      node-version: '24'
       # repo has no `lint` script — skip lint, keep build + test
       lint-script: ''
 
