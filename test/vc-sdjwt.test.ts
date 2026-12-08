@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
@@ -53,7 +55,7 @@ describe('issueKycAttestation', () => {
     expect(sdJwt.endsWith('~')).toBe(true);
     const [jwt] = sdJwt.split('~');
     expect(decodeProtectedHeader(jwt)).toMatchObject({ alg: 'ES256', typ: 'dc+sd-jwt', kid: 'citrate-vc-test' });
-    const { payload } = await jwtVerify(jwt, k.issuer.publicKey, { typ: 'dc+sd-jwt' });
+    const { payload } = await jwtVerify(jwt, k.issuer.publicKey, { typ: 'dc+sd-jwt', currentDate: new Date(NOW) });
     expect(payload).toMatchObject({
       iss: ISS,
       vct: KYC_ATTESTATION_VCT,
@@ -107,12 +109,12 @@ describe('issueKycAttestation', () => {
       now: NOW,
       purpose: 'kyc',
     });
-    const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
+    const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey, NOW);
     expect(v.claims).toMatchObject({ verified: true, adult: true, unique_person: true });
     // A tampered disclosure is rejected.
     const parts = sdJwt.split('~');
     const forged = Buffer.from(JSON.stringify(['c2FsdHNhbHRzYWx0c2FsdA', 'adult', false])).toString('base64url');
-    await expect(verifyIssuedSdJwt([parts[0], forged, ''].join('~'), k.issuer.publicKey)).rejects.toThrow(/disclosure/);
+    await expect(verifyIssuedSdJwt([parts[0], forged, ''].join('~'), k.issuer.publicKey, NOW)).rejects.toThrow(/disclosure/);
   });
 
   it('exp never outlives the KYC record', async () => {
@@ -126,7 +128,7 @@ describe('issueKycAttestation', () => {
       now: NOW,
       purpose: 'kyc',
     });
-    const { payload } = await jwtVerify(sdJwt.split('~')[0], k.issuer.publicKey);
+    const { payload } = await jwtVerify(sdJwt.split('~')[0], k.issuer.publicKey, { currentDate: new Date(NOW) });
     expect(payload.exp).toBe(Math.floor(short / 1000));
   });
 
@@ -155,7 +157,7 @@ describe('issueKycAttestation', () => {
       now: NOW,
       purpose: 'kyc',
     });
-    const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
+    const v = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey, NOW);
     expect(v.claims).not.toHaveProperty('unique_person');
   });
 
@@ -171,7 +173,7 @@ describe('issueKycAttestation', () => {
     // A manual approval leaves no case-person link: never an SBT-path credential.
     await expect(issueKycAttestation({ ...base, facts: facts({ personBound: false }), purpose: 'sbt' })).rejects.toThrow(/deduplicated person/);
     const ok = await issueKycAttestation({ ...base, facts: facts({ personBound: true }), purpose: 'sbt' });
-    expect((await verifyIssuedSdJwt(ok.sdJwt, k.issuer.publicKey)).claims.unique_person).toBe(true);
+    expect((await verifyIssuedSdJwt(ok.sdJwt, k.issuer.publicKey, NOW)).claims.unique_person).toBe(true);
   });
 
   it('RED (TOK-REV-3 1): _sd has a fixed length, so it does not reveal which claims exist', async () => {
@@ -200,7 +202,7 @@ describe('issueKycAttestation', () => {
       now: NOW,
       purpose: 'kyc',
     });
-    const { claims } = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey);
+    const { claims } = await verifyIssuedSdJwt(sdJwt, k.issuer.publicKey, NOW);
     expect(claims.verified_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(claims.expires_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
   });
@@ -216,7 +218,7 @@ describe('issueKycAttestation', () => {
       purpose: 'kyc',
     });
     const [jwt, first] = sdJwt.split('~');
-    await expect(verifyIssuedSdJwt(`${jwt}~${first}~${first}~`, k.issuer.publicKey)).rejects.toThrow(/repeated/);
+    await expect(verifyIssuedSdJwt(`${jwt}~${first}~${first}~`, k.issuer.publicKey, NOW)).rejects.toThrow(/repeated/);
   });
 
   it('refuses a holder key that is not a P-256 public key', async () => {
@@ -273,11 +275,34 @@ describe('StatusList (IETF token status list, 1 bit)', () => {
     list.revoke(1);
     list.revoke(9);
     const token = await list.toToken({ sub: `${ISS}/s/1`, kid: 'k', privateKey, now: NOW, ttlSeconds: 3600 });
-    const { payload, protectedHeader } = await jwtVerify(token, publicKey, { typ: 'statuslist+jwt' });
+    const { payload, protectedHeader } = await jwtVerify(token, publicKey, { typ: 'statuslist+jwt', currentDate: new Date(NOW) });
     expect(protectedHeader.alg).toBe('ES256');
     expect(payload).toMatchObject({ sub: `${ISS}/s/1`, ttl: 3600, status_list: { bits: 1 } });
     const bytes = inflateSync(Buffer.from((payload.status_list as { lst: string }).lst, 'base64url'));
     expect(bytes[0]).toBe(0b00000010); // index 1
     expect(bytes[1]).toBe(0b00000010); // index 9
+  });
+});
+
+describe('test clock (2026-12-08: fixtures dated 2026-11-30 expired against the wall clock)', () => {
+  it('every token check in this file verifies at the fixture time, not the wall clock', () => {
+    const src = readFileSync(fileURLToPath(import.meta.url), 'utf8');
+    const calls = src.split('\n').filter((l) => /\b(jwtVerify|verifyIssuedSdJwt)\(/.test(l) && !/^\s*(\/\/|\*|const src|const calls|.*\.test\(l\))/.test(l));
+    expect(calls.length).toBeGreaterThan(5);
+    for (const l of calls) expect(l, l).toMatch(/currentDate: new Date\(NOW\)|, NOW\)/);
+  });
+
+  it('verifyIssuedSdJwt checks exp against the time it is given', async () => {
+    const k = await keys();
+    const { sdJwt } = await issueKycAttestation({
+      facts: facts(),
+      holderJwk: k.holderJwk,
+      issuer: { iss: ISS, kid: 'k', privateKey: k.issuer.privateKey },
+      status: { list: new StatusList(16), uri: `${ISS}/s/1` },
+      now: NOW,
+      purpose: 'kyc',
+    });
+    await expect(verifyIssuedSdJwt(sdJwt, k.issuer.publicKey, NOW)).resolves.toBeTruthy();
+    await expect(verifyIssuedSdJwt(sdJwt, k.issuer.publicKey, NOW + 31 * DAY)).rejects.toThrow(/exp/);
   });
 });
