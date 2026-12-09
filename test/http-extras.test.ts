@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createProvider } from '../src/server.js';
+import { starkAttestorMonitor } from '../src/attestor/stark-health.js';
 import { EXPLORER_ORIGIN as EXPLORER_ORIGIN_OPT, DASHBOARD_ORIGIN as DASHBOARD_ORIGIN_OPT } from '../src/config.js';
 
 // Test env is not production, so the dev defaults are always defined here.
@@ -88,6 +89,22 @@ describe('/health (liveness/readiness)', () => {
     expect(body.redis).toBe(true);
     // A failing dependency degrades to false — the endpoint still 200s.
     expect(body.db).toBe(false);
+  });
+});
+
+describe('/health: STARK attestor component', () => {
+  it('omits starkAttestor when unconfigured, then shows a halted or blocked attestor (still 200)', async () => {
+    const before = (await (await fetch(`${baseUrl}/health`)).json()) as Record<string, unknown>;
+    expect('starkAttestor' in before).toBe(false);
+    await starkAttestorMonitor.blocked('eth_call_from_contract_refused');
+    const res = await fetch(`${baseUrl}/health`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.status).toBe('ok');
+    expect(body.starkAttestor).toMatchObject({ state: 'blocked', reason: 'eth_call_from_contract_refused' });
+    await starkAttestorMonitor.halted('frozen');
+    expect(((await (await fetch(`${baseUrl}/healthz`)).json()) as Record<string, unknown>).starkAttestor).toMatchObject({ state: 'halted', reason: 'frozen' });
+    await starkAttestorMonitor.disabled('not_configured', false);
   });
 });
 

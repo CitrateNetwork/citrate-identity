@@ -43,6 +43,7 @@ import type {
   SubmitOutcome,
   TreeEvent,
   TreeState,
+  UnknownCode,
 } from './registry-port.js';
 
 export const ATTESTOR_REGISTRY_ABI = parseAbi([
@@ -153,7 +154,7 @@ export function userOpAttestorRegistry(
       await pub.simulateContract({ ...callOf(call), ...(blockNumber !== undefined ? { blockNumber } : {}) } as never);
       return 'ok';
     } catch (e) {
-      return revertName(e) ?? { failed: shortCause(e) };
+      return revertName(e) ?? { failed: causeText(e) };
     }
   }
 
@@ -198,7 +199,10 @@ export function userOpAttestorRegistry(
       const id = await pub.getChainId();
       if (id !== cfg.chainId) throw new AttestorConfigError(`RPC chain id ${id} is not the configured chain id ${cfg.chainId}`);
       const pre = await simulate(call);
-      if (typeof pre === 'object') return { kind: 'unknown', cause: `simulation failed: ${pre.failed}` };
+      if (typeof pre === 'object') {
+        const code = unknownCode(pre.failed);
+        return { kind: 'unknown', cause: `simulation failed: ${pre.failed}`, ...(code ? { code } : {}) };
+      }
       if (pre !== 'ok') return { kind: 'reverted', error: pre };
 
       const inner = encodeFunctionData({ abi: ATTESTOR_REGISTRY_ABI, functionName: call.fn, args: [call.scope, call.commitments, call.newRoot] });
@@ -237,6 +241,31 @@ export function userOpAttestorRegistry(
   };
 }
 
+/** The node's refusal of an eth_call from an account with code (revm `RejectCallerWithCode`, G-19). */
+export function unknownCode(cause: string): UnknownCode | undefined {
+  return /RejectCallerWithCode|senders? with deployed code/i.test(cause) ? 'eth_call_from_contract_refused' : undefined;
+}
+
+/**
+ * Boot probe: one read-only eth_call FROM the attestor account (a contract) to the registry, the
+ * same shape every root-post simulation has. `refused` = the node applies EIP-3607 to eth_call
+ * (G-19): no root can be posted until the node is fixed. Never sends anything.
+ */
+export async function probeCallFromAttestor(
+  pub: PublicClient,
+  registry: Address,
+  attestor: Address,
+): Promise<{ ok: true } | { ok: false; code?: UnknownCode; cause: string }> {
+  try {
+    await pub.readContract({ address: getAddress(registry), abi: ATTESTOR_REGISTRY_ABI, functionName: 'isActive', args: [getAddress(attestor)], account: getAddress(attestor) } as never);
+    return { ok: true };
+  } catch (e) {
+    const cause = causeText(e);
+    const code = unknownCode(cause);
+    return { ok: false, cause, ...(code ? { code } : {}) };
+  }
+}
+
 /** The AttestorRegistry custom error name inside a viem error, if any. */
 export function revertName(e: unknown): RegistryRevert | undefined {
   if (!(e instanceof BaseError)) return undefined;
@@ -247,6 +276,12 @@ export function revertName(e: unknown): RegistryRevert | undefined {
     return 'Unknown';
   }
   return undefined;
+}
+
+/** shortMessage plus the node's own detail (where revm names `RejectCallerWithCode`). */
+function causeText(e: unknown): string {
+  const s = shortCause(e);
+  return e instanceof BaseError && e.details && !s.includes(e.details) ? `${s} (${e.details.slice(0, 300)})` : s;
 }
 
 function shortCause(e: unknown): string {

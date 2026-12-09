@@ -2,13 +2,15 @@
  * HTTP surface + wiring of STARK-mode membership (owner round 8 item 5; `stark-membership.ts`):
  *
  *   POST /membership/stark/commitment  body {"commitment": "0x<96 hex>", "replace"?: true}
- *        -> { status, commitment, attestor, scope, leafIndex?, root?, siblings?, pathIndex? }
- *   GET  /membership/stark/commitment  -> the caller's commitment and its path (404 when none)
+ *        -> { status, commitment, attestor, scope, kycStatus, kycExpiresAt?, leafIndex?, root?, siblings?, pathIndex? }
+ *   GET  /membership/stark/commitment  -> the caller's commitment and its path (404 when none).
+ *        kycStatus != 'verified' (e.g. 'kyc_expired'): the leaf stays, the path is withheld and the
+ *        app should ask the member to re-verify (owner decision 2026-12-09).
  *
  *   Bearer access token of a first-party wallet client (AA_PERMIT_CLIENT_IDS), as /sbt/membership.
  *   Errors: 400 invalid_commitment | invalid_request; 403 kyc_not_verified | kyc_expired |
  *   not_adult | no_person | person_revoked; 409 commitment_in_use | commitment_already_registered |
- *   person_has_other_account; 429 too_many_requests | rotate_too_soon; 503
+ *   person_has_other_account; 413 body_too_large (over 4 KiB); 429 too_many_requests | rotate_too_soon; 503
  *   stark_attestor_unconfigured | attestor_halted; 502 chain_or_store_unavailable.
  *
  * Mounted unconditionally; every call answers 503 unless CITRATE_MEMBERSHIP_ATTESTOR=stark, every
@@ -23,6 +25,8 @@
  *   STARK_ATTESTOR_FLUSH_SEC                longest wait of a pending addition, 30..86400 (default 600)
  *   STARK_ATTESTOR_TICK_SEC                 worker interval, 10..3600 (default 60)
  *   STARK_COMMITMENT_ROTATE_MIN_DAYS        shortest interval between renewals, 0..365 (default 30)
+ *   ATTESTOR_ALERT_EMAIL                    operator alert mail (falls back to AUTH_ALERT_EMAIL);
+ *                                           states on /health as `starkAttestor` (`stark-health.ts`)
  *   shared with the fallback mint (same attestor account, keys and sponsor):
  *   CITRATE_SBT_ADDRESS, CITRATE_ENTRY_POINT, SBT_ATTESTOR_ACCOUNT, SBT_ATTESTOR_FACTORY_DATA,
  *   SBT_ATTESTOR_SIGNER_INDEX, SBT_MINT_PAYMASTER, SBT_ATTESTOR_MLDSA_SEED_FILE,
@@ -34,7 +38,7 @@ import type { ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
 import { getAddress, isHex, type Address, type Hex } from 'viem';
 
-import { AA_PERMIT_CLIENT_IDS, readJsonBody, resolveCaller } from '../aa/aa-routes.js';
+import { AA_PERMIT_CLIENT_IDS, BodyTooLargeError, readJsonBody, resolveCaller } from '../aa/aa-routes.js';
 import { createRateLimiter, type RateLimiter } from '../auth/rate-limit.js';
 import { getKycAuditLog } from '../kyc-audit-pg.js';
 import { KycCaseStore } from '../kyc-cases-pg.js';
@@ -46,10 +50,11 @@ import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
 import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, jsonRpc, rpcUserOpTransport, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
-import { AttestorClient, AttestorHalted } from './attestor-client.js';
+import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
 import { PgAttestorOutbox } from './outbox-pg.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
-import { userOpAttestorRegistry } from './registry-userop.js';
+import { probeCallFromAttestor, userOpAttestorRegistry } from './registry-userop.js';
+import { starkAttestorMonitor, type StarkAttestorMonitor } from './stark-health.js';
 import { PgStarkCommitmentStore } from './stark-commitment-store.js';
 import { StarkMembershipService, StarkRefused } from './stark-membership.js';
 
@@ -58,6 +63,8 @@ type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
 export const STARK_COMMITMENT_PATH = '/membership/stark/commitment';
 export const REGISTER_REQUESTS_PER_USER_PER_HOUR = 6;
+/** The body is {"commitment": 98 chars, "replace": bool}, about 120 bytes; anything past 4 KiB is refused unread. */
+export const STARK_BODY_MAX_BYTES = 4096;
 export const STATUS_REQUESTS_PER_USER_PER_HOUR = 120;
 /** A decided revocation still unpublished after this long is reported (INV-W1 alert). */
 export const REVOCATION_ALERT_MS = 60 * 60 * 1000;
@@ -66,8 +73,9 @@ export type CallerResolver = (provider: Provider, ctx: Ctx) => Promise<{ account
 
 export function mountStarkMembershipRoutes(
   provider: Provider,
-  opts: { service?: StarkMembershipService; resolve?: CallerResolver; limiter?: RateLimiter },
+  opts: { service?: StarkMembershipService; resolve?: CallerResolver; limiter?: RateLimiter; monitor?: StarkAttestorMonitor },
 ): void {
+  const monitor = opts.monitor ?? starkAttestorMonitor;
   const resolve = opts.resolve ?? resolveCaller;
   const limiter = opts.limiter ?? createRateLimiter();
   provider.use(async (ctx: Ctx, next: Next) => {
@@ -88,16 +96,19 @@ export function mountStarkMembershipRoutes(
       if (!(await limiter.hit(`stark-register:${caller.accountId}`, REGISTER_REQUESTS_PER_USER_PER_HOUR, 60 * 60 * 1000))) {
         return respond(ctx.res, 429, { error: 'too_many_requests' });
       }
-      const body = await readJsonBody(ctx);
+      const body = await readJsonBody(ctx, { maxBytes: STARK_BODY_MAX_BYTES });
       if (!body || typeof body.commitment !== 'string' || (body.replace !== undefined && typeof body.replace !== 'boolean')) {
         return respond(ctx.res, 400, { error: 'invalid_request', reason: 'body {"commitment": "0x<96 hex>", "replace"?: boolean}' });
       }
       return respond(ctx.res, 200, await svc.register(caller.accountId, body.commitment, body.replace === true));
     } catch (e) {
       if (e instanceof StarkRefused) return respond(ctx.res, e.status, { error: e.code });
+      if (e instanceof BodyTooLargeError) {
+        ctx.res.setHeader('connection', 'close');
+        return respond(ctx.res, 413, { error: 'body_too_large', maxBytes: e.maxBytes });
+      }
       if (e instanceof AttestorHalted) {
-        // eslint-disable-next-line no-console
-        console.error(`[stark-attestor] halted: ${e.reason}`);
+        await monitor.halted(e.reason); // alerts once on the transition; the runbook says restart
         return respond(ctx.res, 503, { error: 'attestor_halted' });
       }
       // eslint-disable-next-line no-console
@@ -156,14 +167,46 @@ export function parseStarkAttestorEnv(env: NodeJS.ProcessEnv): StarkAttestorEnv 
   };
 }
 
+/**
+ * One worker pass, with its health: posts what is due, then records the outcome on `monitor`
+ * (which alerts on state changes). Never throws.
+ */
+export async function runStarkTick(
+  svc: Pick<StarkMembershipService, 'tick'>,
+  outbox: Pick<AttestorOutbox, 'pending'>,
+  monitor: StarkAttestorMonitor,
+): Promise<void> {
+  try {
+    const r = await svc.tick();
+    const p = await outbox.pending(SCOPE_KYC_INDIVIDUAL);
+    const counts = { pendingAdds: p.adds.length, pendingRevokes: p.revokes.length };
+    if (r?.gaveUp && r.lastUnknown?.code) {
+      // A cause a retry cannot fix (G-19: the node refuses eth_call from the attestor account).
+      await monitor.blocked(r.lastUnknown.code, counts);
+    } else if (r?.gaveUp) {
+      await monitor.degraded(`root_post_failed: ${(r.lastUnknown?.cause ?? 'unknown').slice(0, 160)}`, counts);
+    } else if (r?.paused) {
+      await monitor.degraded('registry_paused', counts);
+    } else {
+      await monitor.ok({ ...counts, posted: (r?.landed.length ?? 0) > 0 });
+    }
+  } catch (e) {
+    if (e instanceof AttestorHalted) await monitor.halted(e.reason);
+    else await monitor.degraded(`worker_error: ${e instanceof Error ? e.name : 'unknown'}`);
+  }
+}
+
 export async function mountStarkMembershipFromEnv(
   provider: Provider,
   env: NodeJS.ProcessEnv,
-  deps: { redis?: RedisLike } = {},
+  deps: { redis?: RedisLike; monitor?: StarkAttestorMonitor } = {},
 ): Promise<StarkMembershipService | undefined> {
+  const monitor = deps.monitor ?? starkAttestorMonitor;
+  let enabled = false;
   const service = await (async () => {
     const m = parseStarkAttestorEnv(env);
     if (!m) return undefined;
+    enabled = true;
     const pq = parsePqAccountEnv(env);
     const db = env.DATABASE_URL?.trim();
     if (!pq || !db) throw new Error('needs the PQAccount env (CITRATE_PQ_ACCOUNT_*) and DATABASE_URL');
@@ -215,6 +258,20 @@ export async function mountStarkMembershipFromEnv(
     const attestor = AttestorClient.create({ attestor: m.attestor, registry: port, outbox, options: { maxBatch: m.batch } });
     // The registry's whole log must reproduce before this service adds to it.
     await attestor.sync(SCOPE_KYC_INDIVIDUAL);
+    // Every root post is simulated as an eth_call FROM the attestor account. A node that refuses
+    // that (EIP-3607 on eth_call, G-19) blocks all posts: say so now, loudly, and keep queueing.
+    // No bypass: posting unsimulated would spend sponsored gas on reverts.
+    const probe = await probeCallFromAttestor(client, registry, m.attestor);
+    if (!probe.ok) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[stark-attestor] BLOCKED: the RPC refused an eth_call from the attestor account (${probe.code ?? 'eth_call_failed'}: ${probe.cause.slice(0, 200)}). ` +
+          'Registrations are accepted and queued; no root can be posted until the node accepts eth_call from contract accounts (G-19).',
+      );
+      await monitor.blocked(probe.code ?? 'eth_call_from_attestor_failed');
+    } else {
+      await monitor.ok();
+    }
     const svc = new StarkMembershipService({
       config: { batch: m.batch, flushMs: m.flushSec * 1000, rotateMinMs: m.rotateMinDays * 86_400_000 },
       client: attestor,
@@ -236,7 +293,7 @@ export async function mountStarkMembershipFromEnv(
       if (running) return; // never two overlapping worker passes in one process
       running = true;
       void (async () => {
-        await svc.tick();
+        await runStarkTick(svc, outbox, monitor);
         const late = await outbox.overdue('revoke', REVOCATION_ALERT_MS);
         // eslint-disable-next-line no-console
         if (late.length > 0) console.error(`[stark-attestor] ALERT ${late.length} revocation(s) unpublished for over 1 h`);
@@ -251,12 +308,15 @@ export async function mountStarkMembershipFromEnv(
     }, m.tickSec * 1000);
     timer.unref();
     return svc;
-  })().catch((err: unknown) => {
+  })().catch(async (err: unknown) => {
+    const why = err instanceof Error ? err.message : 'setup failed';
     // eslint-disable-next-line no-console
-    console.error(`[stark-attestor] disabled: ${err instanceof Error ? err.message : 'setup failed'}`);
+    console.error(`[stark-attestor] disabled: ${why}`);
+    await monitor.disabled(err instanceof AttestorHalted ? `halted_at_boot: ${err.reason}` : 'boot_refused', enabled);
     return undefined;
   });
-  mountStarkMembershipRoutes(provider, { ...(service ? { service } : {}), limiter: createRateLimiter(deps.redis) });
+  if (!enabled) await monitor.disabled('not_configured', false);
+  mountStarkMembershipRoutes(provider, { ...(service ? { service } : {}), limiter: createRateLimiter(deps.redis), monitor });
   return service;
 }
 

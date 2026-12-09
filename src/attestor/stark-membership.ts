@@ -10,6 +10,10 @@
  *
  * Rules:
  *  - KYC gate (`../sbt/eligibility.ts`): verified, unexpired, adult, a live deduplicated person.
+ *    Owner decision 2026-12-09: KYC EXPIRY blocks new commits and renewals only. An expired
+ *    member keeps their leaf (and any SBT); registration, renewal and the path service (the
+ *    mint assist) refuse until they re-verify, and GET reports `kycStatus: 'kyc_expired'` so the
+ *    app can say so. A dedup or fraud revoke (person no longer live) still removes the leaf.
  *  - One commitment per person; one person per commitment. A renewal (`replace`) revokes the old
  *    leaf and adds the new one in the next flush, at most once per `rotateMinMs`; a token proven
  *    from the old leaf then lapses at its next non-revocation re-proof.
@@ -51,9 +55,19 @@ export class StarkRefused extends Error {
   }
 }
 
+/** The caller's KYC standing right now: `verified`, or the gate's refusal code. */
+export type KycStatus = 'verified' | KycPersonRefusal;
+
 export interface StarkMembershipView {
   /** queued: waiting for the next root post; committed: in the current root; revoked. */
   status: 'queued' | 'committed' | 'revoked';
+  /**
+   * The caller's KYC standing now. Anything but `verified` means: re-verify before a new
+   * commitment, a renewal or a mint; the path fields are then withheld (the leaf stays).
+   */
+  kycStatus: KycStatus;
+  /** When the current verification expires (ms since epoch), when known. */
+  kycExpiresAt?: number;
   commitment: Hex;
   /** The attestor the member names in MemberSBTv2.mint (its PQAccount). */
   attestor: Address;
@@ -84,6 +98,7 @@ export interface StarkMembershipDeps extends KycPersonDeps {
 }
 
 const KYC = SCOPE_KYC_INDIVIDUAL;
+type KycView = { kycStatus: KycStatus; kycExpiresAt?: number };
 const REFUSAL_STATUS: Record<KycPersonRefusal, number> = {
   kyc_not_verified: 403,
   kyc_expired: 403,
@@ -123,7 +138,8 @@ export class StarkMembershipService {
       row = await store.getByPerson(person.personId);
     }
 
-    if (row && row.commitment === commitment && row.status === 'active') return this.view(row);
+    const kyc: KycView = { kycStatus: 'verified', ...(person.expiresAt !== undefined ? { kycExpiresAt: person.expiresAt } : {}) };
+    if (row && row.commitment === commitment && row.status === 'active') return this.view(row, kyc);
 
     // One person per commitment: never another person's, never one the tree already holds.
     const holder = await store.holderOf(commitment);
@@ -134,7 +150,7 @@ export class StarkMembershipService {
       if (!(await store.insert(person.personId, sub, commitment, now))) {
         // Lost a race (same person twice, or the commitment taken meanwhile): report what holds.
         const again = await store.getByPerson(person.personId);
-        if (again && again.sub === sub && again.commitment === commitment) return this.view(again);
+        if (again && again.sub === sub && again.commitment === commitment) return this.view(again, kyc);
         throw new StarkRefused(again ? 'commitment_already_registered' : 'commitment_in_use', 409);
       }
       row = (await store.getByPerson(person.personId))!;
@@ -150,13 +166,18 @@ export class StarkMembershipService {
       await this.audit('membership.stark.commitment.replaced', row);
     }
     await this.sync(row);
-    return this.view((await store.getByPerson(person.personId)) ?? row);
+    return this.view((await store.getByPerson(person.personId)) ?? row, kyc);
   }
 
   /** The caller's commitment and where it stands on chain, or null when none was registered. */
   async status(sub: string): Promise<StarkMembershipView | null> {
     const row = await this.deps.store.getBySub(sub);
-    return row ? this.view(row) : null;
+    if (!row) return null;
+    const k = await checkKycPerson(this.deps, sub, this.now());
+    const kyc: KycView = k.ok
+      ? { kycStatus: 'verified', ...(k.expiresAt !== undefined ? { kycExpiresAt: k.expiresAt } : {}) }
+      : { kycStatus: k.code };
+    return this.view(row, kyc);
   }
 
   /**
@@ -194,10 +215,12 @@ export class StarkMembershipService {
     await store.markSynced(r, this.now());
   }
 
-  private async view(r: StarkCommitmentRow): Promise<StarkMembershipView> {
-    const base = { commitment: r.commitment, attestor: this.deps.client.attestor, scope: KYC };
+  private async view(r: StarkCommitmentRow, kyc: KycView): Promise<StarkMembershipView> {
+    const base = { commitment: r.commitment, attestor: this.deps.client.attestor, scope: KYC, ...kyc };
     if (r.status === 'revoked') return { status: 'revoked', ...base };
     const s = await this.deps.client.status(KYC, r.commitment);
+    // No mint assist without a current verification: the leaf stays, the path is withheld.
+    if (s.state === 'live' && kyc.kycStatus !== 'verified') return { status: 'committed', ...base, leafIndex: s.index };
     if (s.state === 'live') {
       return { status: 'committed', ...base, leafIndex: s.index, root: s.root, siblings: s.path.siblings, pathIndex: s.path.index };
     }

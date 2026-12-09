@@ -464,17 +464,43 @@ function parseUserIdQuery(ctx: Ctx): Hex | null {
   return q as Hex;
 }
 
-export async function readJsonBody(ctx: Ctx): Promise<Record<string, unknown> | null> {
+/** A request body over the caller's limit (`readJsonBody` with `maxBytes`). */
+export class BodyTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`request body exceeds ${maxBytes} bytes`);
+    this.name = 'BodyTooLargeError';
+  }
+}
+
+export async function readJsonBody(ctx: Ctx, opts: { maxBytes?: number } = {}): Promise<Record<string, unknown> | null> {
   // panva exposes the koa context with a request.body usually set by
   // a body parser if mounted; otherwise we read raw.
   const existing = (ctx.request as { body?: unknown } | undefined)?.body;
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
     return existing as Record<string, unknown>;
   }
+  const max = opts.maxBytes;
+  const req = ctx.req as NodeJS.ReadableStream & { headers?: Record<string, string | string[] | undefined> };
+  if (max !== undefined) {
+    // Refuse a declared oversize body before reading any of it.
+    const declared = Number(req.headers?.['content-length']);
+    if (Number.isFinite(declared) && declared > max) throw new BodyTooLargeError(max);
+  }
   const chunks: Buffer[] = [];
+  let size = 0;
   await new Promise<void>((resolve, reject) => {
-    const req = ctx.req as NodeJS.ReadableStream;
-    req.on('data', (c: Buffer) => chunks.push(c));
+    const onData = (c: Buffer) => {
+      size += c.length;
+      if (max !== undefined && size > max) {
+        // Stop buffering; the rest of a chunked body is discarded, never held.
+        req.removeListener('data', onData);
+        req.resume();
+        reject(new BodyTooLargeError(max));
+        return;
+      }
+      chunks.push(c);
+    };
+    req.on('data', onData);
     req.on('end', () => resolve());
     req.on('error', reject);
   });

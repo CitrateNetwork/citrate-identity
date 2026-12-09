@@ -250,3 +250,53 @@ describe('revocation and crash repair', () => {
     await expect(w.svc.register('ben', B, false)).rejects.toThrow(AttestorHalted);
   });
 });
+
+describe('KYC expiry (owner decision 2026-12-09): blocks new commits and renewals only', () => {
+  it('an expired member keeps the leaf; commit, replace and the path are refused until re-verification', async () => {
+    const w = await world({ batch: 1, rotateMinMs: 0 });
+    const ann = await w.member('ann');
+    await w.svc.register('ann', A, false);
+    await w.svc.tick();
+    const fresh = await w.svc.status('ann');
+    expect(fresh).toMatchObject({ status: 'committed', kycStatus: 'verified', kycExpiresAt: ann.kyc.expiresAt, root: ROOT_A });
+
+    // The verification expires.
+    w.members.set('ann', { ...ann, kyc: { ...ann.kyc, expiresAt: w.now() - 1 } });
+    const v = await w.svc.status('ann');
+    expect(v).toMatchObject({ status: 'committed', kycStatus: 'kyc_expired', leafIndex: 0, commitment: A });
+    expect(v).not.toHaveProperty('root');
+    expect(v).not.toHaveProperty('siblings');
+    await refused(w.svc.register('ann', A, false), 'kyc_expired', 403);
+    await refused(w.svc.register('ann', B, true), 'kyc_expired', 403);
+
+    // The leaf stays: ticks never revoke for expiry, nothing is sent.
+    expect(await w.svc.tick()).toBeNull();
+    expect(w.model.sent).toHaveLength(1);
+    expect(w.model.tree(ATT, KYC).state).toMatchObject({ root: ROOT_A, revoked: 0n });
+    expect(await w.outbox.pending(KYC)).toEqual({ adds: [], revokes: [] });
+
+    // Re-verification restores the path and renewals.
+    w.members.set('ann', { ...ann, kyc: { ...ann.kyc, expiresAt: w.now() + 365 * DAY } });
+    expect(await w.svc.status('ann')).toMatchObject({ status: 'committed', kycStatus: 'verified', root: ROOT_A, pathIndex: 0 });
+    expect(await w.svc.register('ann', B, true)).toMatchObject({ status: 'queued', commitment: B, kycStatus: 'verified' });
+  });
+
+  it('an expired member whose dedup person is then revoked (fraud / duplicate) still loses the leaf', async () => {
+    const w = await world({ batch: 2 });
+    const ann = await w.member('ann');
+    await w.member('ben');
+    await w.svc.register('ann', A, false);
+    await w.svc.register('ben', B, false);
+    await w.svc.tick();
+    expect(w.model.tree(ATT, KYC).state.root).toBe(ROOT_AB);
+    w.members.set('ann', { ...ann, kyc: { ...ann.kyc, expiresAt: w.now() - 1 } });
+    expect(await w.svc.tick()).toBeNull(); // expiry alone: nothing
+    await w.index.markRevoked(ann.personId, w.now());
+    const r = await w.svc.tick();
+    expect(r?.landed).toEqual([expect.objectContaining({ fn: 'revoke', size: 1 })]);
+    const gone = await w.svc.status('ann');
+    expect(gone?.status).toBe('revoked');
+    expect(gone?.kycStatus).not.toBe('verified');
+    expect(await w.svc.status('ben')).toMatchObject({ status: 'committed', kycStatus: 'verified' });
+  });
+});
