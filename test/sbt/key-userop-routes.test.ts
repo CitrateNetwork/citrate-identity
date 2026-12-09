@@ -2,7 +2,7 @@
  * The attestor key files, the UserOp encoding and the HTTP + env surface of the attestor-path
  * SBT mint. Test keys only.
  */
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { getAddress, keccak256, toHex, type Hex } from 'viem';
@@ -35,6 +35,24 @@ describe('attestor key files (soak custody: files, never env values)', () => {
     expect((s.ecdsaSignature.length - 2) / 2).toBe(65);
     // The same seed file gives the same key (deterministic from the seed).
     expect(toHex(loadFileAttestorBackend(f.seedFile, f.secpFile).mldsaPublicKey)).toBe(toHex(k.mldsaPublicKey));
+  });
+
+  it('a raw (binary) seed file is the seed itself, never the zero seed', () => {
+    const a = attestorKeyFiles();
+    const b = attestorKeyFiles();
+    const zero = join(a.dir, 'zero.seed');
+    writeFileSync(zero, Buffer.alloc(32));
+    chmodSync(zero, 0o600);
+    const ka = loadFileAttestorBackend(a.seedFile, a.secpFile);
+    const kb = loadFileAttestorBackend(b.seedFile, b.secpFile);
+    const kz = loadFileAttestorBackend(zero, a.secpFile);
+    expect(toHex(ka.mldsaPublicKey)).not.toBe(toHex(kb.mldsaPublicKey));
+    expect(toHex(ka.mldsaPublicKey)).not.toBe(toHex(kz.mldsaPublicKey));
+    // The same seed as 64 hex characters gives the same key as the raw file.
+    const hexFile = join(a.dir, 'hex.seed');
+    writeFileSync(hexFile, readFileSync(a.seedFile).toString('hex'));
+    chmodSync(hexFile, 0o600);
+    expect(toHex(loadFileAttestorBackend(hexFile, a.secpFile).mldsaPublicKey)).toBe(toHex(ka.mldsaPublicKey));
   });
 
   it('refuses group/world-readable files, wrong sizes and missing files', () => {
@@ -132,6 +150,7 @@ describe('env + HTTP surface', () => {
     SBT_MINT_BUNDLER_URL: 'https://bundler.citrate.ai/rpc',
     SBT_MINT_SPONSOR_URL: 'https://bundler.citrate.ai/paymaster',
     SBT_MINT_MAX_PER_HOUR: '100',
+    SBT_MINT_PAYMASTER: '0x9a70000000000000000000000000000000000001',
     ...over,
   });
 
@@ -145,6 +164,7 @@ describe('env + HTTP surface', () => {
     expect(() => parseSbtMintEnv(base({ SBT_MINT_MAX_PER_HOUR: '' }))).toThrow(/required/);
     expect(() => parseSbtMintEnv(base({ SBT_MINT_MAX_PER_HOUR: '501' }))).toThrow();
     expect(() => parseSbtMintEnv(base({ SBT_ATTESTOR_ACCOUNT: '0x12' }))).toThrow();
+    expect(() => parseSbtMintEnv(base({ SBT_MINT_PAYMASTER: '' }))).toThrow();
     expect(checkRpcUrl('http://127.0.0.1:4337', 'x')).toBe('http://127.0.0.1:4337/');
   });
 

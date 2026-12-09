@@ -13,6 +13,7 @@ import {
   hexToBytes,
   keccak256,
   recoverAddress,
+  toHex,
   type Address,
   type Hex,
 } from 'viem';
@@ -21,7 +22,7 @@ import type { KycCase } from '../../src/kyc-cases-pg.js';
 import { SIGNATURE_PARAMS } from '../../src/pq-account/account.js';
 import { InMemoryPqAccountBindingStore } from '../../src/pq-account/service.js';
 import { eip191Digest, verifyMldsa65 } from '../../src/pq-recovery/crypto.js';
-import { AttestorMintService, MintRefused, type AttestorMintConfig } from '../../src/sbt/attestor-mint.js';
+import { AttestorMintService, MAX_SUBMISSIONS_PER_PERSON, MintRefused, type AttestorMintConfig } from '../../src/sbt/attestor-mint.js';
 import { PgMintStore } from '../../src/sbt/mint-store-pg.js';
 import { attestorNullifier, personTagRef, sbtPersonTag } from '../../src/sbt/person-tag.js';
 import {
@@ -116,6 +117,7 @@ async function world(over: Partial<AttestorMintConfig> = {}): Promise<World> {
       sbt: SBT,
       attestor: ATTESTOR,
       attestorFactoryData: FACTORY_DATA,
+      paymaster: PAYMASTER,
       signerIndex: 0,
       maxMintsPerHour: 100,
       ...over,
@@ -296,7 +298,7 @@ describe('the sponsored UserOp the attestor account sends', () => {
     expect(w.transport.sent).toHaveLength(1);
   });
 
-  it('a pending submission is not resent before its window; a reverted one is re-evaluated on chain', async () => {
+  it('a pending submission is not resent before its window; a reverted one backs off, then is re-evaluated on chain', async () => {
     const w = await world();
     await member(w, 'alice', MEMBER_A, TAG_A);
     const first = await w.svc.request('alice');
@@ -307,12 +309,72 @@ describe('the sponsored UserOp the attestor account sends', () => {
     w.chain.nonces.set(`${ATTESTOR}:${mintNonceKey(TAG_A)}`, 1n);
     w.clock.t += 60_000;
     await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'pending', reason: 'reverted' });
+    expect(w.transport.sent).toHaveLength(1); // no immediate resend after a revert
+    const r = await w.store.get('p_alice');
+    w.clock.t = (r?.nextAttemptAt as number) + 1;
+    await w.svc.processDue();
     expect(w.transport.sent).toHaveLength(2);
     expect(BigInt(w.transport.sent[1]?.nonce as string) & 0xffffn).toBe(1n);
+  });
+
+  it('a mint that keeps reverting is refused after the per-person send cap', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    for (let i = 0; i < 12; i++) {
+      const r = await w.store.get('p_alice');
+      if (r?.userOpHash) w.transport.receipts.set(r.userOpHash.toLowerCase(), { success: false, txHash: keccak256(toHex(i)) });
+      // An executed (reverted) op consumes its nonce, so the next send is a new op.
+      w.chain.nonces.set(`${ATTESTOR}:${mintNonceKey(TAG_A)}`, BigInt(i + 1));
+      w.clock.t = Math.max(w.clock.t + 60_000, (r?.nextAttemptAt ?? 0) + 1);
+      await w.svc.processDue();
+    }
+    expect(w.transport.sent).toHaveLength(MAX_SUBMISSIONS_PER_PERSON);
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'refused', reason: 'too_many_attempts' });
+  });
+
+  it('the worker re-checks KYC before every send: a revocation after the request stops the mint', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    w.transport.failSend = new Error('down');
+    await w.svc.request('alice');
+    w.transport.failSend = undefined;
+    w.persons.set('case-alice', { personId: 'p_alice', status: 'revoked' });
+    const r = await w.store.get('p_alice');
+    w.clock.t = (r?.nextAttemptAt as number) + 1;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'refused', reason: 'person_revoked' });
+    expect(w.transport.sent).toHaveLength(0);
+    // Eligible again (e.g. a reinstated record): a new request reopens it.
+    w.persons.set('case-alice', { personId: 'p_alice', status: 'live' });
+    expect((await w.svc.request('alice')).status).toBe('submitted');
+  });
+
+  it('refuses a sponsor that names another paymaster or unbounded paymaster gas', async () => {
+    const w = await world({ paymaster: getAddress('0x9a70000000000000000000000000000000000002') });
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    expect((await w.svc.request('alice')).status).toBe('pending');
+    expect(w.transport.sent).toHaveLength(0);
   });
 });
 
 describe('limits, failures and the chain gate', () => {
+  it('the hourly budget counts sends, not persons', async () => {
+    const w = await world({ maxMintsPerHour: 2 });
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await member(w, 'bob', MEMBER_B, TAG_B);
+    const a = await w.svc.request('alice');
+    // alice's op is lost: after the resubmit window it is sent again at a new fee (a new op, a
+    // second send; an identical rebroadcast would be the same op and count once).
+    w.chain.fees = async () => ({ maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
+    w.clock.t += 11 * 60_000;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(2);
+    expect(await w.svc.request('bob')).toMatchObject({ status: 'pending', reason: 'rate_limited' });
+    void a;
+  });
+
   it('holds mints over the hourly attestor budget, then sends them in the next hour', async () => {
     const w = await world({ maxMintsPerHour: 1 });
     await member(w, 'alice', MEMBER_A, TAG_A);

@@ -331,6 +331,7 @@ describe.skipIf(!HAVE_ANVIL)('attestor-path MemberSBT mint against the real cont
         sbt: addr.sbt,
         attestor,
         attestorFactoryData: createAccountData(cfg, salt),
+        paymaster: addr.pm,
         signerIndex: 0,
         maxMintsPerHour: 10,
       },
@@ -371,7 +372,7 @@ describe.skipIf(!HAVE_ANVIL)('attestor-path MemberSBT mint against the real cont
     const accounts2 = new InMemoryPqAccountBindingStore();
     await accounts2.putIfAbsent({ sub: 'zofia', account: other, configHash: keccak256('0x01'), chainId: CHAIN_ID, factory: addr.factory, userSalt: keccak256('0x02'), config: '0x', createdAt: 1 });
     const svc2 = new AttestorMintService({
-      config: { chainId: CHAIN_ID, entryPoint: addr.ep, sbt: addr.sbt, attestor, attestorFactoryData: createAccountData(cfg, salt), signerIndex: 0, maxMintsPerHour: 10 },
+      config: { chainId: CHAIN_ID, entryPoint: addr.ep, sbt: addr.sbt, attestor, attestorFactoryData: createAccountData(cfg, salt), paymaster: addr.pm, signerIndex: 0, maxMintsPerHour: 10 },
       cases: { getLatestCaseForUser: async () => kyc, getAdultCheck: async () => 'adult' },
       dedup: { caseBinding: async () => ({ personId: 'p1', status: 'live' }), sbtPersonTag: async () => tag },
       accounts: accounts2,
