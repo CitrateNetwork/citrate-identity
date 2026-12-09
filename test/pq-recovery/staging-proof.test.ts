@@ -97,7 +97,8 @@ describe('CloudTrail check', () => {
     expect(cmds[1]).toContain('AttributeKey=EventSource,AttributeValue=sts.amazonaws.com');
     for (const c of cmds) {
       expect(c).toContain('--start-time 2026-12-09T19:55:00Z');
-      expect(c).not.toMatch(/delete|put|update|create/i);
+      // Only lookup-events: no mutating AWS subcommand (delete-*, put-*, update-*, create-*, stop-*).
+      expect(c).not.toMatch(/\s(delete|put|update|create|stop)-[a-z]/);
     }
   });
 });
