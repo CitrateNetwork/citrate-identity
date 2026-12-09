@@ -30,7 +30,7 @@ import { getAddress, isAddressEqual, keccak256, type Address, type Hex } from 'v
 import type { KycCase } from '../kyc-cases-pg.js';
 import type { PqAccountBindingStore } from '../pq-account/service.js';
 import { signAttestorUserOp, type AttestorKeyBackend } from './attestor-key.js';
-import { MODE_ATTESTOR, type SbtChain, type UserOpTransport } from './chain.js';
+import { MODE_ATTESTOR, type SbtChain, type SponsorFields, type UserOpTransport } from './chain.js';
 import type { MintRow, MintStore } from './mint-store-pg.js';
 import { attestorNullifier, personTagRef } from './person-tag.js';
 import {
@@ -72,6 +72,8 @@ export interface AttestorMintConfig {
   attestor: Address;
   /** `createAccount(cfg, userSalt)` calldata of the attestor account (sponsor origin proof). */
   attestorFactoryData: Hex;
+  /** The block-0 Tok1bVerifyingPaymaster; the sponsor may name no other. */
+  paymaster: Address;
   signerIndex: number;
   /** UserOps per hour this service submits; at most the registry's mint cap per epoch. */
   maxMintsPerHour: number;
@@ -111,6 +113,21 @@ export interface MintView {
 }
 
 const HOUR = 3_600_000;
+const ELIGIBILITY_REASONS: ReadonlySet<string> = new Set<MintRefusal>([
+  'kyc_not_verified',
+  'kyc_expired',
+  'not_adult',
+  'no_person',
+  'person_revoked',
+  'no_person_tag',
+  'no_pq_account',
+  'pq_account_other_chain',
+]);
+/** Sends per person before a mint that keeps reverting is refused for review. */
+export const MAX_SUBMISSIONS_PER_PERSON = 5;
+/** Upper bounds on the sponsor's paymaster gas fields (the attestor signs over them). */
+export const MAX_PM_VERIFICATION_GAS = 500_000n;
+export const MAX_PM_POSTOP_GAS = 100_000n;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 6 * HOUR;
 
@@ -142,9 +159,12 @@ export class AttestorMintService {
     return r ? view(r) : null;
   }
 
-  /** Checks eligibility, records the request (idempotent) and runs one processing step. */
-  async request(sub: string): Promise<MintView> {
-    const { cases, dedup, accounts, store, config } = this.deps;
+  /**
+   * The existing KYC tier checks for `sub`, read fresh each time (the worker re-runs them before
+   * every send, so a revocation or an expiry after the request stops the mint).
+   */
+  private async eligibility(sub: string): Promise<{ personId: string; account: Address }> {
+    const { cases, dedup, accounts, config } = this.deps;
     const now = this.now();
     const c = await cases.getLatestCaseForUser(sub);
     if (!c || c.status !== 'verified') throw new MintRefused('kyc_not_verified', 403);
@@ -157,14 +177,27 @@ export class AttestorMintService {
     const b = await accounts.get(sub);
     if (!b) throw new MintRefused('no_pq_account', 409);
     if (b.chainId !== config.chainId) throw new MintRefused('pq_account_other_chain', 409);
+    return { personId: person.personId, account: getAddress(b.account) };
+  }
 
-    const row = await store.insertIfAbsent({ personId: person.personId, sub, account: getAddress(b.account) }, now);
+  /** Checks eligibility, records the request (idempotent) and runs one processing step. */
+  async request(sub: string): Promise<MintView> {
+    const { dedup, store } = this.deps;
+    const now = this.now();
+    const person = await this.eligibility(sub);
+    const b = { account: person.account };
+    let row = await store.insertIfAbsent({ personId: person.personId, sub, account: b.account }, now);
     if (!row || row.sub !== sub || !isAddressEqual(row.account, b.account)) {
       // One person, one sub, one account: the person (or this account) is already minting elsewhere.
       throw new MintRefused('person_has_other_account', 409);
     }
     if (row.createdAt === now && row.attempts === 0 && row.status === 'pending') {
       await this.audit('sbt.attestor-mint.requested', row, await dedup.sbtPersonTag(person.personId));
+    } else if (row.status === 'refused' && ELIGIBILITY_REASONS.has(row.reason ?? '')) {
+      // Refused earlier for a KYC reason that no longer holds (eligibility passed just now).
+      await store.update(row.personId, { status: 'pending', nextAttemptAt: now, reason: undefined }, now);
+      row = (await store.get(row.personId)) as MintRow;
+      await this.audit('sbt.attestor-mint.reopened', row, await dedup.sbtPersonTag(person.personId));
     }
     return view(await this.process(person.personId));
   }
@@ -214,7 +247,12 @@ export class AttestorMintService {
       if (!rc && now - (row.submittedAt ?? 0) < (config.resubmitAfterMs ?? 10 * 60_000)) {
         return this.finish(row, { nextAttemptAt: now + BACKOFF_BASE_MS }, tag);
       }
-      // Reverted, or lost: the chain below decides.
+      if (rc && !rc.success) {
+        // Reverted on chain: back off before any resend (the chain is re-read then).
+        const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(row.attempts, 20));
+        return this.finish(row, { status: 'pending', txHash: rc.txHash, nextAttemptAt: now + wait, reason: 'reverted' }, tag);
+      }
+      // Lost: the chain below decides.
     }
 
     // The chain is authoritative: an existing token ends the request either way.
@@ -229,11 +267,24 @@ export class AttestorMintService {
     if ((await chain.membershipMode()) !== MODE_ATTESTOR) return this.wait(row, 'sbt_not_in_attestor_mode', tag);
     if (!(await chain.isSealed())) return this.wait(row, 'sbt_not_sealed', tag);
     if (!(await chain.attestorHasScope(config.attestor))) return this.wait(row, 'attestor_not_active', tag);
+    try {
+      const e = await this.eligibility(row.sub);
+      if (e.personId !== row.personId || !isAddressEqual(e.account, member)) {
+        return this.finish(row, { status: 'refused', reason: 'person_has_other_account' }, tag);
+      }
+    } catch (err) {
+      if (err instanceof MintRefused) return this.finish(row, { status: 'refused', reason: err.code }, tag);
+      throw err;
+    }
+    if ((await this.deps.store.countSubmissionsFor(row.personId)) >= MAX_SUBMISSIONS_PER_PERSON) {
+      return this.finish(row, { status: 'refused', reason: 'too_many_attempts' }, tag);
+    }
     if ((await this.deps.store.countSubmittedSince(now - HOUR)) >= config.maxMintsPerHour) {
       return this.finish(row, { nextAttemptAt: now + 5 * 60_000, reason: 'rate_limited' }, tag);
     }
 
     const opHash = await this.submit(member, tag);
+    await this.deps.store.recordSubmission(opHash, row.personId, now);
     const submitted = await this.finish(
       row,
       { status: 'submitted', userOpHash: opHash, submittedAt: now, attempts: row.attempts + 1, nextAttemptAt: now + BACKOFF_BASE_MS, reason: undefined },
@@ -259,13 +310,13 @@ export class AttestorMintService {
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
       signature: dummyHybridSignature(config.signerIndex, pk),
     };
-    Object.assign(op, await transport.sponsorStub(toRpc(op), ctx));
+    Object.assign(op, this.pinnedSponsor(await transport.sponsorStub(toRpc(op), ctx)));
     const est = await transport.estimate(toRpc(op));
     const m = BigInt(100 + (config.gasMarginPct ?? 20));
     op.callGasLimit = (est.callGasLimit * m) / 100n;
     op.verificationGasLimit = (est.verificationGasLimit * m) / 100n;
     op.preVerificationGas = (est.preVerificationGas * m) / 100n;
-    Object.assign(op, await transport.sponsorSign(toRpc(op), ctx));
+    Object.assign(op, this.pinnedSponsor(await transport.sponsorSign(toRpc(op), ctx)));
 
     const h = userOpHash(op, config.entryPoint, config.chainId);
     const sig = await signAttestorUserOp(key, h);
@@ -273,6 +324,15 @@ export class AttestorMintService {
     const sent = await transport.send(toRpc(op));
     if (sent.toLowerCase() !== h.toLowerCase()) throw new Error('the bundler reported another UserOp hash');
     return h;
+  }
+
+  /** The sponsor may only name the block-0 paymaster, within bounded gas (the attestor signs it). */
+  private pinnedSponsor(f: SponsorFields): SponsorFields {
+    if (!isAddressEqual(f.paymaster, this.deps.config.paymaster)) throw new Error('the sponsor named another paymaster');
+    if (f.paymasterVerificationGasLimit > MAX_PM_VERIFICATION_GAS || f.paymasterPostOpGasLimit > MAX_PM_POSTOP_GAS) {
+      throw new Error('the sponsor asked for paymaster gas above the bound');
+    }
+    return f;
   }
 
   private wait(row: MintRow, reason: string, tag: Hex): Promise<MintRow> {

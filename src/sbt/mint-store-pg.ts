@@ -37,8 +37,12 @@ export interface MintStore {
   /** Takes the lease when the row is due (pending/submitted, lease free, next attempt reached). */
   lease(personId: string, now: number, leaseMs: number): Promise<MintRow | null>;
   update(personId: string, patch: Partial<Omit<MintRow, 'personId' | 'sub' | 'account' | 'createdAt'>>, now: number): Promise<void>;
-  /** UserOps submitted since `since` (all persons): the local hourly mint budget. */
+  /** Records one sent UserOp (the hourly budget counts sends, not persons). */
+  recordSubmission(userOpHash: Hex, personId: string, at: number): Promise<void>;
+  /** UserOps sent since `since` (all persons): the local hourly mint budget. */
   countSubmittedSince(since: number): Promise<number>;
+  /** UserOps ever sent for one person. */
+  countSubmissionsFor(personId: string): Promise<number>;
   /** Persons due for processing. */
   due(now: number, limit: number): Promise<string[]>;
 }
@@ -58,6 +62,12 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS sbt_attestor_mints (
   reason          text,
   created_at      bigint NOT NULL,
   updated_at      bigint NOT NULL
+)`;
+
+const SUBMISSIONS = `CREATE TABLE IF NOT EXISTS sbt_attestor_submissions (
+  user_op_hash text PRIMARY KEY,
+  person_id    text NOT NULL,
+  submitted_at bigint NOT NULL
 )`;
 
 const COLS =
@@ -100,6 +110,14 @@ export class PgMintStore implements MintStore {
 
   async ensureSchema(): Promise<void> {
     await this.pool.query(SCHEMA);
+    await this.pool.query(SUBMISSIONS);
+  }
+
+  async recordSubmission(userOpHash: Hex, personId: string, at: number): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO sbt_attestor_submissions (user_op_hash, person_id, submitted_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+      [userOpHash.toLowerCase(), personId, at],
+    );
   }
 
   private async one(sql: string, params: unknown[]): Promise<MintRow | null> {
@@ -149,7 +167,12 @@ export class PgMintStore implements MintStore {
   }
 
   async countSubmittedSince(since: number): Promise<number> {
-    const r = await this.pool.query('SELECT COUNT(*) AS n FROM sbt_attestor_mints WHERE submitted_at IS NOT NULL AND submitted_at >= $1', [since]);
+    const r = await this.pool.query('SELECT COUNT(*) AS n FROM sbt_attestor_submissions WHERE submitted_at >= $1', [since]);
+    return Number((r.rows[0] as { n?: unknown } | undefined)?.n ?? 0);
+  }
+
+  async countSubmissionsFor(personId: string): Promise<number> {
+    const r = await this.pool.query('SELECT COUNT(*) AS n FROM sbt_attestor_submissions WHERE person_id = $1', [personId]);
     return Number((r.rows[0] as { n?: unknown } | undefined)?.n ?? 0);
   }
 

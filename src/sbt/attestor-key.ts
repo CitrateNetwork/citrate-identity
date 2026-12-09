@@ -97,7 +97,8 @@ function readKeyFile(path: string, what: string): Buffer {
   }
   const raw = readFileSync(path);
   const text = raw.toString('utf8').trim();
-  const bytes = /^(0x)?[0-9a-fA-F]{64}$/.test(text) ? Buffer.from(text.replace(/^0x/, ''), 'hex') : raw;
+  // Always a fresh buffer: `raw` is wiped below and must never alias the returned key.
+  const bytes = /^(0x)?[0-9a-fA-F]{64}$/.test(text) ? Buffer.from(text.replace(/^0x/, ''), 'hex') : Buffer.from(raw);
   raw.fill(0);
   if (bytes.length !== 32) {
     bytes.fill(0);

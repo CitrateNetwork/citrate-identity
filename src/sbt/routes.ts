@@ -19,6 +19,7 @@
  *   SBT_ATTESTOR_ACCOUNT                  role:InitialAttestor PQAccount (block-0 book)
  *   SBT_ATTESTOR_FACTORY_DATA             its createAccount(cfg, userSalt) calldata (book)
  *   SBT_ATTESTOR_SIGNER_INDEX             the service's signer slot (default 0)
+ *   SBT_MINT_PAYMASTER                    Tok1bVerifyingPaymaster (block-0 book); the only one accepted
  *   SBT_ATTESTOR_MLDSA_SEED_FILE, SBT_ATTESTOR_SECP_KEY_FILE   key files (0400/0600)
  *   SBT_MINT_BUNDLER_URL, SBT_MINT_SPONSOR_URL                 https (http on loopback only)
  *   SBT_MINT_MAX_PER_HOUR                 required, 1..500 (registry attestor_mint_cap_per_epoch)
@@ -92,6 +93,7 @@ export interface SbtMintEnv {
   entryPoint: Address;
   attestor: Address;
   attestorFactoryData: Hex;
+  paymaster: Address;
   signerIndex: number;
   seedFile: string;
   secpKeyFile: string;
@@ -136,6 +138,7 @@ export function parseSbtMintEnv(env: NodeJS.ProcessEnv): SbtMintEnv | null {
     entryPoint: addr(env, 'CITRATE_ENTRY_POINT'),
     attestor: addr(env, 'SBT_ATTESTOR_ACCOUNT'),
     attestorFactoryData: factoryData,
+    paymaster: addr(env, 'SBT_MINT_PAYMASTER'),
     signerIndex: int(env, 'SBT_ATTESTOR_SIGNER_INDEX', 0, 0, 15),
     seedFile: req(env, 'SBT_ATTESTOR_MLDSA_SEED_FILE'),
     secpKeyFile: req(env, 'SBT_ATTESTOR_SECP_KEY_FILE'),
@@ -201,6 +204,7 @@ export async function mountSbtMintFromEnv(
       sbt: m.sbt,
       attestor: m.attestor,
       attestorFactoryData: m.attestorFactoryData,
+      paymaster: m.paymaster,
       signerIndex: m.signerIndex,
       maxMintsPerHour: m.maxMintsPerHour,
     };
@@ -223,11 +227,19 @@ export async function mountSbtMintFromEnv(
       key,
       audit,
     });
+    let running = false;
     const timer = setInterval(() => {
-      void svc.processDue().catch(() => {
-        // eslint-disable-next-line no-console
-        console.error('[sbt-mint] worker step failed');
-      });
+      if (running) return; // never two overlapping worker passes in one process
+      running = true;
+      void svc
+        .processDue()
+        .catch(() => {
+          // eslint-disable-next-line no-console
+          console.error('[sbt-mint] worker step failed');
+        })
+        .finally(() => {
+          running = false;
+        });
     }, m.workerIntervalSec * 1000);
     timer.unref();
     return svc;
