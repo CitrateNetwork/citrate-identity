@@ -21,6 +21,7 @@ import { resolveEntitlementClaim, ENTITLEMENT_CLAIM } from './entitlements.js';
 import { predictedWalletForAccount } from './aa/wallet-claims.js';
 import { getWalletRegistry } from './identity-registry.js';
 import { createRedisAdapterFactory } from './redis-adapter.js';
+import { DUAL_JWS_DISCOVERY } from './dual-jws.js';
 import type { RedisLike } from './redis.js';
 
 /**
@@ -493,9 +494,28 @@ function persistJwks(jwks: PersistedJwks, path: string): void {
   assertJwksFileMode(path);
 }
 
-/** Generate a fresh RS256 signing JWK with a unique `kid`. */
+/**
+ * The RSA modulus size for the authority's RS256 key (owner decision 2026-12-08: RSA-3072, up
+ * from jose's 2048 default). Citrate verifiers refuse anything smaller.
+ */
+export const RSA_SIGNING_BITS = 3072;
+
+/** Bit length of a JWK's base64url RSA modulus `n` (0 when absent). */
+export function rsaModulusBits(jwk: JWK): number {
+  if (typeof jwk.n !== 'string') return 0;
+  const bytes = Buffer.from(jwk.n, 'base64url');
+  let i = 0;
+  while (i < bytes.length && bytes[i] === 0) i++;
+  if (i === bytes.length) return 0;
+  return (bytes.length - i - 1) * 8 + (32 - Math.clz32(bytes[i]!));
+}
+
+/** Generate a fresh RS256 (RSA-3072) signing JWK with a unique `kid`. */
 async function generateSigningJwk(): Promise<JWK> {
-  const { privateKey } = await generateKeyPair('RS256', { extractable: true });
+  const { privateKey } = await generateKeyPair('RS256', {
+    extractable: true,
+    modulusLength: RSA_SIGNING_BITS,
+  });
   const jwk = await exportJWK(privateKey);
   jwk.use = 'sig';
   jwk.alg = 'RS256';
@@ -525,6 +545,16 @@ export async function loadOrCreateJwks(
     const raw = readFileSync(path, 'utf8');
     const parsed = JSON.parse(raw) as PersistedJwks;
     if (Array.isArray(parsed.keys) && parsed.keys.length > 0) {
+      // AUTH-HARDEN: an active signer under RSA-3072 (every key generated before
+      // 2026-12-08 is 2048) is rotated out on load. The old key stays published as the
+      // retiring verify-only key, so tokens it already signed keep their overlap window.
+      if (rsaModulusBits(parsed.keys[0]!) < RSA_SIGNING_BITS) {
+        const next: PersistedJwks = {
+          keys: [await generateSigningJwk(), parsed.keys[0]!],
+        };
+        persistJwks(next, path);
+        return next;
+      }
       return parsed;
     }
   }
@@ -1050,6 +1080,9 @@ export async function buildConfiguration(
 
   return {
     jwks,
+    // AUTH-HARDEN: advertise the dual RS256 + ML-DSA-65 signature (non-standard metadata;
+    // Citrate RPs read it, others ignore it). The PQ key rides `/jwks` (src/dual-jws.ts).
+    discovery: { ...DUAL_JWS_DISCOVERY },
     // HA / restart-safe: persist all authority state in Redis when configured.
     // Omitting `adapter` (dev, no REDIS_URL) keeps panva's in-memory adapter.
     ...(redis ? { adapter: createRedisAdapterFactory(redis) } : {}),

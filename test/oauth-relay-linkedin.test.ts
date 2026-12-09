@@ -25,6 +25,7 @@ import {
   signSocialAssertion,
 } from '../src/oauth-relay/linkedin.js';
 import type { RedisLike } from '../src/redis.js';
+import { joinDual, verifyDualJws, type PublicJwk } from '../packages/oidc-client/src/dual-jws.js';
 import {
   captureLogger,
   getManual,
@@ -200,9 +201,17 @@ describe('GET /oauth/linkedin/callback', () => {
     const loc = r.headers.get('location')!;
     const u = new URL(loc);
     expect(`${u.origin}${u.pathname}`).toBe(CORE_LOOPBACK_CALLBACK);
-    expect([...u.searchParams.keys()].sort()).toEqual(['assertion', 'state']);
+    expect([...u.searchParams.keys()].sort()).toEqual(['assertion', 'assertion_pq', 'state']);
     expect(u.searchParams.get('state')).toBe(state);
     const { payload } = await verifyAssertion(u.searchParams.get('assertion')!);
+    // AUTH-HARDEN: the ML-DSA-65 half rides as `assertion_pq`; Core requires both.
+    const jwks = (await (await fetch(`${auth.base}/jwks`)).json()) as { keys: PublicJwk[] };
+    const dual = verifyDualJws(
+      joinDual(u.searchParams.get('assertion')!, u.searchParams.get('assertion_pq')!),
+      jwks,
+      { typ: SOCIAL_ASSERTION_TYP },
+    );
+    expect(dual.claims.handle).toBe('Ada Lovelace');
     expect(payload.handle).toBe('Ada Lovelace');
     expect(payload.sub).toBe('li-sub-123');
     expect(loc).not.toContain(LI_TOKEN);
@@ -361,7 +370,7 @@ describe('signSocialAssertion', () => {
   it('refuses a signing key without a kid', async () => {
     await expect(
       signSocialAssertion(
-        { signingJwk: { kty: 'RSA', n: 'x', e: 'AQAB' }, issuer: 'https://auth.example' },
+        { signingJwk: { kty: 'RSA', n: 'x', e: 'AQAB' }, pqSigningJwk: {} as never, issuer: 'https://auth.example' },
         { sub: 's', handle: 'h', network: 'linkedin', state: 'st' },
       ),
     ).rejects.toThrow(/kid/);

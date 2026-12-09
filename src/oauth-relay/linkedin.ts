@@ -42,6 +42,7 @@ import type { ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
 import { clientIp, type RateLimiter } from '../auth/rate-limit.js';
 import { CORE_LOOPBACK_CALLBACK } from '../oauth-bounce.js';
+import { pqCosignCompact } from '../dual-jws.js';
 import type { RedisLike } from '../redis.js';
 import {
   callUpstream,
@@ -72,6 +73,11 @@ export const SOCIAL_ASSERTION_TTL_S = 300;
 export interface SocialAssertionSigner {
   /** A private RS256 JWK with a `kid` (the authority's active signer). */
   signingJwk: JWK;
+  /**
+   * The authority's active ML-DSA-65 signing JWK (AUTH-HARDEN). The loopback receives the
+   * detached ML-DSA-65 entry as `assertion_pq`; Core requires both signatures.
+   */
+  pqSigningJwk: JWK;
   issuer: string;
 }
 
@@ -357,12 +363,16 @@ export function mountLinkedInRelay(
       }
       if (!opts.assertionSigner) return back({ error: 'server_error' }, 'no_signer');
       let assertion: string;
+      let assertionPq: string;
       try {
         assertion = await signSocialAssertion(opts.assertionSigner, { sub, handle, network: 'linkedin', state });
+        // AUTH-HARDEN: the ML-DSA-65 half over the same payload; no assertion leaves
+        // without it.
+        assertionPq = pqCosignCompact(assertion, opts.assertionSigner.pqSigningJwk);
       } catch {
         return back({ error: 'server_error' }, 'sign_failed');
       }
-      back({ assertion }, 'linked', ui.status);
+      back({ assertion, assertion_pq: assertionPq }, 'linked', ui.status);
     } catch {
       note(op, 'internal_error', 500);
       if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
