@@ -27,6 +27,12 @@ import type { PgLike } from './kyc-cases-pg.js';
 
 const KEY_LEN = 32;
 const DOMAIN = 'citrate-identity/dedup/v1';
+/**
+ * Domain of the MemberSBTv2 attestor-path person tag (src/sbt/person-tag.ts,
+ * docs/SBT_PERSON_TAG.md). Same key as the index, its own domain: a dedup tag is never a
+ * person tag.
+ */
+export const SBT_PERSON_TAG_DOMAIN = 'citrate-identity/sbt-person-tag/v1';
 
 export class DedupKeyError extends Error {
   constructor(message: string) {
@@ -111,6 +117,47 @@ function mac(key: Buffer, kind: string, value: string): string {
 
 function assertKey(key: Buffer): void {
   if (key.length !== KEY_LEN) throw new DedupKeyError(`dedup key must be ${KEY_LEN} bytes; got ${key.length}`);
+}
+
+export class PersonTagError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PersonTagError';
+  }
+}
+
+/** The normalised person-tag input `name 0x1f YYMMDD`, or null when unusable. */
+export function personTagValue(name: string | undefined, dob: string | undefined): string | null {
+  const n = normaliseName(name);
+  const d = normaliseDob(dob);
+  return n && d ? `${n}\x1f${d}` : null;
+}
+
+/**
+ * The SBT person tag of a normalised value: HMAC-SHA256(key, SBT_PERSON_TAG_DOMAIN 0x1f
+ * "name_dob" 0x1f value), 32 bytes as 0x hex (a Solidity bytes32).
+ */
+export function personTagOfValue(key: Buffer, value: string): `0x${string}` {
+  assertKey(key);
+  const mac = createHmac('sha256', key).update(`${SBT_PERSON_TAG_DOMAIN}\x1fname_dob\x1f${value}`, 'utf8').digest();
+  // MemberSBTv2 refuses a zero tag; HMAC-SHA256 gives one with probability 2^-256.
+  if (mac.every((b) => b === 0)) throw new PersonTagError('person tag is zero');
+  return `0x${mac.toString('hex')}`;
+}
+
+/**
+ * The person tag of the admitted documents: the smallest tag over every document whose name
+ * and date of birth are usable (deterministic when two documents spell a name differently).
+ */
+function sbtPersonTagOf(documents: DedupAttributes[], key: Buffer): `0x${string}` | undefined {
+  let best: `0x${string}` | undefined;
+  for (const d of documents) {
+    const v = personTagValue(d.name, d.dob);
+    if (v === null) continue;
+    const t = personTagOfValue(key, v);
+    if (best === undefined || t < best) best = t;
+  }
+  return best;
 }
 
 /** Unique tags (deduplicated) over every presented document. */
@@ -222,6 +269,13 @@ const SCHEMA = [
     issuer_tag text NOT NULL,
     PRIMARY KEY (person_id, issuer_tag)
   )`,
+  // The MemberSBTv2 attestor-path person tag (keyed PRF output, public once minted). One per
+  // person, fixed at the person's first admission so later documents never re-tag them.
+  `CREATE TABLE IF NOT EXISTS kyc_dedup_sbt_tags (
+    person_id  text PRIMARY KEY,
+    person_tag text NOT NULL UNIQUE,
+    created_at bigint NOT NULL
+  )`,
 ];
 
 export class DedupIndex {
@@ -299,6 +353,28 @@ export class DedupIndex {
     return { taken: [], inserted };
   }
 
+  /**
+   * Fix the person's SBT person tag, once. `kept` when the person already has one (it never
+   * changes), `taken` when another person holds this tag.
+   */
+  async bindSbtTag(personId: string, personTag: string, now: number): Promise<'bound' | 'kept' | 'taken'> {
+    if (await this.sbtTagOf(personId)) return 'kept';
+    await this.pool.query(
+      'INSERT INTO kyc_dedup_sbt_tags (person_id, person_tag, created_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+      [personId, personTag, now],
+    );
+    const r = await this.pool.query('SELECT person_id FROM kyc_dedup_sbt_tags WHERE person_tag = $1', [personTag]);
+    const owner = (r.rows[0] as { person_id?: string } | undefined)?.person_id;
+    if (owner === personId) return 'bound';
+    return (await this.sbtTagOf(personId)) ? 'kept' : 'taken';
+  }
+
+  async sbtTagOf(personId: string): Promise<`0x${string}` | null> {
+    const r = await this.pool.query('SELECT person_tag FROM kyc_dedup_sbt_tags WHERE person_id = $1', [personId]);
+    const t = (r.rows[0] as { person_tag?: string } | undefined)?.person_tag;
+    return t ? (t as `0x${string}`) : null;
+  }
+
   /** Remove tags this person holds (undo of a refused bind). */
   async unbindTags(personId: string, tags: string[]): Promise<void> {
     for (const tag of tags) {
@@ -355,6 +431,7 @@ export class DedupIndex {
     await this.pool.query('DELETE FROM kyc_dedup_tags WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_issuers WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE person_id = $1', [personId]);
+    await this.pool.query('DELETE FROM kyc_dedup_sbt_tags WHERE person_id = $1', [personId]);
     await this.pool.query('DELETE FROM kyc_dedup_persons WHERE person_id = $1', [personId]);
   }
 }
@@ -386,6 +463,8 @@ export interface DedupVerdict {
   newCommitment?: string;
   /** Renewal only: the commitment the continuity proof was checked against (for the CAS). */
   priorCommitment?: string;
+  /** Internal: the MemberSBTv2 person tag of these documents (bound on a new person only). */
+  sbtPersonTag?: `0x${string}`;
 }
 
 export class DedupGate {
@@ -405,6 +484,11 @@ export class DedupGate {
     return p ? { personId, status: p.status } : null;
   }
 
+  /** The person's MemberSBTv2 person tag, fixed at first admission; null if none. */
+  async sbtPersonTag(personId: string): Promise<`0x${string}` | null> {
+    return this.deps.index.sbtTagOf(personId);
+  }
+
   /** Decide whether a credential may be issued for these documents. Read-only. */
   async check(input: {
     documents: DedupAttributes[];
@@ -414,7 +498,7 @@ export class DedupGate {
     const key = await this.deps.keySource.getKey();
     const tags = dedupTags(input.documents, key);
     const issuers = issuerTags(input.documents, key);
-    const base = { tags, issuers, newCommitment: input.newCommitment };
+    const base = { tags, issuers, newCommitment: input.newCommitment, sbtPersonTag: sbtPersonTagOf(input.documents, key) };
     if (!tags.some((t) => t.kind === 'name_dob')) {
       return { ...base, outcome: 'refused', reason: 'insufficient-attributes' };
     }
@@ -484,6 +568,8 @@ export class DedupGate {
         return { ...v, outcome: 'refused', reason: 'conflicting-records' };
       }
       await index.bindIssuers(personId, v.issuers);
+      // A person admitted before person tags existed gets one now; an existing tag never changes.
+      if (v.sbtPersonTag) await index.bindSbtTag(personId, v.sbtPersonTag, now);
       return v;
     }
     const personId = await index.createPerson(v.newCommitment, now);
@@ -498,6 +584,12 @@ export class DedupGate {
       return { ...v, outcome: 'refused', reason: 'duplicate-person', personId: owner };
     }
     await index.bindIssuers(personId, v.issuers);
+    if (v.sbtPersonTag && (await index.bindSbtTag(personId, v.sbtPersonTag, now)) === 'taken') {
+      // Another person holds this name and date of birth's tag: the name_dob index tag would
+      // have refused it, so this is a conflicting record, never a second token.
+      await index.erasePerson(personId);
+      return { ...v, outcome: 'refused', reason: 'conflicting-records' };
+    }
     return { ...v, personId };
   }
 }

@@ -1,0 +1,41 @@
+{
+  "spec": "docs/SBT_PERSON_TAG.md",
+  "note": "TEST VECTORS ONLY. Synthetic names and dates; the key is 0x00..1f, never a real key. personTag and dedupNameDobTag computed independently with Python hmac/hashlib; attestorNullifier with Foundry cast keccak over abi.encode(ATTESTOR_NULLIFIER_TAG, personTag, i) and checked against MemberSBTv2.attestorNullifier on anvil (citrate-chain#566 @00aaad9b).",
+  "key": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "domain": "citrate-identity/sbt-person-tag/v1",
+  "attestorNullifierTag": "keccak256(\"citrate-sbt/v1/attestor-nullifier\")",
+  "vectors": [
+    {
+      "name": "Zofia Testowa-Kowal",
+      "dob": "1991-04-17",
+      "value": "kowal testowa zofia\u001f910417",
+      "personTag": "0x6ae4c42e87c53c772973b1776d8df6868ec5433c0289f8be81762a96a6928f4c",
+      "dedupNameDobTag": "0x0cef9e1ecdb5fadfc9b01329639b5072357b3bc1d7ea730cf85f21e872ff6437",
+      "attestorNullifier": "0x4c51a9d30b71fb175249bcbb2095285941067fdd68fdb7d22338d6cc538d23c403ac428b0ced298341daf8b03e2b260f"
+    },
+    {
+      "name": "KOWAL  ZOFIA testowa",
+      "dob": "910417",
+      "value": "kowal testowa zofia\u001f910417",
+      "personTag": "0x6ae4c42e87c53c772973b1776d8df6868ec5433c0289f8be81762a96a6928f4c",
+      "dedupNameDobTag": "0x0cef9e1ecdb5fadfc9b01329639b5072357b3bc1d7ea730cf85f21e872ff6437",
+      "attestorNullifier": "0x4c51a9d30b71fb175249bcbb2095285941067fdd68fdb7d22338d6cc538d23c403ac428b0ced298341daf8b03e2b260f"
+    },
+    {
+      "name": "Élodie Exemple",
+      "dob": "2000-02-29",
+      "value": "elodie exemple\u001f000229",
+      "personTag": "0x88892192c4b6fd5d5fe9a36e5cf214381e8037b65bfa86c586951a788b1a1690",
+      "dedupNameDobTag": "0x961af535ac6e6f367b56321b236ccdfb2633c5a7bcd1997a96214c5899439f50",
+      "attestorNullifier": "0x41c4699011b69f8271e3048835df25c44b568ce258990e9e2cb2e80642b0fa6b73b6d1f7012dd6f47e9dd8164776122c"
+    },
+    {
+      "name": "Тест Пример",
+      "dob": "1985-12-02",
+      "value": "пример тест\u001f851202",
+      "personTag": "0xdd4fac436a5a0323a638bc6445249918aad9f486c50eee705a49ca3b80294dae",
+      "dedupNameDobTag": "0xf496126bd04786c4d6744a27f386de7475a025e7c778ff6680d094608bc235af",
+      "attestorNullifier": "0x0a39ac2e65aa55910430b1461d0e32941fccb5ff40ccac94605bd62162ece2745923a1e132a3bda362aa5c6d6b606278"
+    }
+  ]
+}
