@@ -183,6 +183,9 @@ describe('PgKycStore against pg-mem (TD-2)', () => {
         'expires_at',
         'vendor_ref',
         'updated_at',
+        // Four booleans saying WHICH checks were done (kyc.ts KycChecks, parsed
+        // strictly; extra fields dropped): not PII. test/kyc-checks.test.ts.
+        'checks',
       ]),
     );
     // Belt-and-suspenders: none of the obvious PII column names exist.

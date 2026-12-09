@@ -31,6 +31,7 @@ import { mountHttpExtras } from './http-extras.js';
 import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes } from './aa/aa-routes.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
+import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
 import { mountBundlerKeyRoutes } from './aa/bundler-key-routes.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import { setWalletClaimsConfig } from './aa/wallet-claims.js';
@@ -574,6 +575,12 @@ export async function createProvider(
   // AUTHSPINE S1-WP3: the Account Hub (/account) — the universal authenticated
   // surface every RP links to (identity, wallet, KYC status + CTA, access tier).
   mountAccountRoute(provider, { handoffStore, sessionControls });
+
+  // ADR_PQ_ACCOUNTS 13.2: the opt-in Citrate PQ recovery guardian (/pq-recovery/*).
+  // Always mounted; every opt-in and co-sign answers 503 unless DATABASE_URL, an RPC
+  // and the recovery KMS (PQ_RECOVERY_KMS_REGION) are configured. Never default-on.
+  // Co-sign and opt-out need a passkey step-up against the same relying party.
+  await mountPqRecoveryFromEnv(provider, process.env, { rp: webauthnRp });
 
   // AUTHSPINE S1-WP4: admin entitlement grant API (service-guarded; fail-closed
   // when ENTITLEMENTS_ADMIN_SECRET is unset). Grants/raises higher tiers + roles.

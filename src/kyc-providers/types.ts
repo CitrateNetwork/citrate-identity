@@ -23,6 +23,8 @@
  *     both is the only way to share the signature.
  */
 
+import type { KycChecks } from '../kyc.js';
+
 /**
  * Vendor-neutral verification result. Adapters narrow their lifecycle
  * vocabulary into these four states.
@@ -42,6 +44,12 @@ export interface KycEvent {
   kind: KycEventKind;
   /** Provider clock for the event, Unix milliseconds. */
   occurredAt: number;
+  /**
+   * Which checks the verification completed (name, address, government ID,
+   * liveness), as non-PII booleans, when the provider reports them. Absent =
+   * not reported (fail closed for anything that requires them).
+   */
+  checks?: KycChecks;
   /** Vendor-shaped payload, preserved for audit trails. */
   raw: unknown;
 }
