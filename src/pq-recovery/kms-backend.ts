@@ -13,7 +13,10 @@
  * signer is checked against botocore's SigV4 in test/pq-recovery/kms-backend.test.ts.
  *
  * ENV (fail closed):
- *   PQ_RECOVERY_KMS_REGION     e.g. us-east-1. Unset: no backend, the service refuses.
+ *   PQ_RECOVERY_KMS_REGION     e.g. us-east-1. Unset: AWS_REGION is used when the standard
+ *                              web-identity env (AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE)
+ *                              is set; otherwise no backend and the service refuses. Both
+ *                              set and different: refuses to load.
  *   PQ_RECOVERY_KMS_ENDPOINT   optional https:// override (VPC endpoint).
  *   Credentials: an IAM ROLE only (aws-credentials.ts: web identity, task role or
  *                              EC2 instance profile), temporary and cached until near
@@ -22,6 +25,12 @@
  *                              No role reachable: every call refuses before a KMS
  *                              request is made.
  * Errors carry only the KMS error type and HTTP status, never a request body.
+ *
+ * Owner policy pq-recovery-kms (AWS_KMS_RECOVERY_SETUP.md): CreateKey is allowed only with
+ * the request tag purpose=citrate-pq-recovery, KeyUsage SIGN_VERIFY, origin AWS_KMS, not
+ * multi-Region; GetPublicKey / DescribeKey / ListResourceTags / Sign / ScheduleKeyDeletion
+ * only on keys carrying that tag; Sign only ML_DSA_SHAKE_256 + EXTERNAL_MU or
+ * ECDSA_SHA_256 + DIGEST; ScheduleKeyDeletion only with a window of 7 days or more.
  */
 import { createHash, createHmac, createPublicKey } from 'node:crypto';
 import { bytesToHex, getAddress, keccak256, recoverAddress, type Address, type Hex } from 'viem';
@@ -49,6 +58,9 @@ const REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
 const ARN_RE = /^arn:aws[a-z-]*:kms:([a-z0-9-]+):\d{12}:key\/(mrk-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 /** KMS minimum is 7, maximum 30; ADR 13.2 uses the 30-day wait. */
 export const KMS_DELETION_WINDOW_DAYS = 30;
+export const KMS_MIN_DELETION_WINDOW_DAYS = 7;
+/** The tag the owner policy requires on CreateKey and on every key the role may use. */
+export const KMS_PURPOSE_TAG = { TagKey: 'purpose', TagValue: 'citrate-pq-recovery' } as const;
 
 // ── SigV4 ────────────────────────────────────────────────────────────
 
@@ -181,10 +193,7 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
   }
 
   async createKeyPair(account: Address): Promise<HybridGuardianKeyPair> {
-    const tags = [
-      { TagKey: 'citrate:pq-account', TagValue: account.toLowerCase() },
-      { TagKey: 'citrate:purpose', TagValue: 'pq-recovery-guardian' },
-    ];
+    const tags = [{ ...KMS_PURPOSE_TAG }, { TagKey: 'citrate:pq-account', TagValue: account.toLowerCase() }];
     const ml = await this.createKey('ML_DSA_65', `Citrate PQ recovery guardian ML-DSA-65 for ${account.toLowerCase()}`, tags);
     let ec: string;
     try {
@@ -247,8 +256,12 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
     throw new KmsError('KMS secp256k1 signature does not recover to the key address');
   }
 
-  async scheduleKeyDeletion(keyRef: string): Promise<void> {
-    await this.call('ScheduleKeyDeletion', { KeyId: this.arnOf(keyRef), PendingWindowInDays: KMS_DELETION_WINDOW_DAYS });
+  /** KMS waiting period: 30 days by default (ADR 13.2); 7 to 30 accepted (the staging proof uses 7). */
+  async scheduleKeyDeletion(keyRef: string, windowDays: number = KMS_DELETION_WINDOW_DAYS): Promise<void> {
+    if (!Number.isInteger(windowDays) || windowDays < KMS_MIN_DELETION_WINDOW_DAYS || windowDays > KMS_DELETION_WINDOW_DAYS) {
+      throw new KmsError('the KMS deletion window must be a whole number of days from 7 to 30');
+    }
+    await this.call('ScheduleKeyDeletion', { KeyId: this.arnOf(keyRef), PendingWindowInDays: windowDays });
   }
 
   private arnOf(keyRef: string): string {
@@ -273,6 +286,8 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
     const out = await this.call<{ KeyMetadata?: { Arn?: string } }>('CreateKey', {
       KeySpec: spec,
       KeyUsage: 'SIGN_VERIFY',
+      Origin: 'AWS_KMS',
+      MultiRegion: false,
       Description: description,
       Tags: tags,
     });
@@ -326,15 +341,22 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
 }
 
 /**
- * The configured KMS backend, or undefined when PQ_RECOVERY_KMS_REGION is unset
- * (the service then refuses every opt-in and co-sign). Throws on a malformed
+ * The configured KMS backend, or undefined when no region is configured: neither
+ * PQ_RECOVERY_KMS_REGION nor AWS_REGION with the web-identity role env (the service then
+ * refuses every opt-in and co-sign). Throws on a malformed
  * region or endpoint so a typo fails at boot, not at the first recovery.
  */
 export function loadKmsGuardianBackend(
   env: Record<string, string | undefined>,
   opts: KmsBackendOptions = {},
 ): AwsKmsGuardianBackend | undefined {
-  const region = env.PQ_RECOVERY_KMS_REGION?.trim();
+  const explicit = env.PQ_RECOVERY_KMS_REGION?.trim();
+  const sdkRegion = env.AWS_REGION?.trim();
+  const webIdentity = Boolean(env.AWS_ROLE_ARN?.trim() && env.AWS_WEB_IDENTITY_TOKEN_FILE?.trim());
+  if (explicit && sdkRegion && explicit !== sdkRegion) {
+    throw new KmsError('PQ_RECOVERY_KMS_REGION and AWS_REGION name different regions');
+  }
+  const region = explicit || (webIdentity ? sdkRegion : undefined);
   if (!region) return undefined;
   if (!REGION_RE.test(region)) throw new KmsError('PQ_RECOVERY_KMS_REGION is not an AWS region name');
   const raw = env.PQ_RECOVERY_KMS_ENDPOINT?.trim() || `https://kms.${region}.amazonaws.com/`;

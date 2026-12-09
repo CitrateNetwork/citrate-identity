@@ -28,11 +28,13 @@ import { getKycStore } from '../kyc.js';
 import { createCitratePublicClient } from '../siwe.js';
 import { createViemPqAccountReader } from './chain.js';
 import { mldsaSupported } from './crypto.js';
+import type { JWK } from 'jose';
 import { loadKmsGuardianBackend } from './kms-backend.js';
 import { emailRecoveryNotifier } from './notify.js';
 import { KYC_TIER_RECOVERY, kycEvidenceFromStore, PqRecoveryRefusal, PqRecoveryService, type RequesterSession } from './service.js';
 import { PasskeyStepUp } from './step-up.js';
 import { PgPqRecoveryStore } from './store-pg.js';
+import { loadWorkloadTokenWriterFromEnv, WorkloadTokenError, type WorkloadTokenWriter } from './workload-token.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -140,21 +142,44 @@ export function mountPqRecoveryRoutes(provider: Provider, opts: { service?: PqRe
  *   PQ_RECOVERY_CHAIN_ID         the pinned chain id (required); eth_chainId must equal it at boot
  *   PQ_RECOVERY_KMS_REGION       the signing backend (kms-backend.ts), credentials from the
  *                                AWS role chain only (no static keys); unset = status only,
- *                                opt-in and co-sign refuse
+ *                                opt-in and co-sign refuse. AWS_REGION stands in for it when
+ *                                AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE are set.
+ *   PQ_RECOVERY_WORKLOAD_TOKEN   `self` = this authority signs its own AWS web-identity token
+ *                                (workload-token.ts) into AWS_WEB_IDENTITY_TOKEN_FILE (tmpfs,
+ *                                0600, refreshed every 30 min) with the active /jwks key
  *   PQ_RECOVERY_MIN_KYC_LEVEL    KYC tier required at opt-in (default and floor
  *                                KYC_TIER_RECOVERY = 2: name + address + government ID + liveness)
  */
 export async function mountPqRecoveryFromEnv(
   provider: Provider,
   env: NodeJS.ProcessEnv,
-  opts: { rp: RelyingPartyConfig },
+  opts: { rp: RelyingPartyConfig; workloadToken?: { issuer: string; signingJwk: JWK } },
 ): Promise<void> {
+  // The AWS web-identity token is kept fresh independently of the service: the KMS staging
+  // proof (kms-staging-proof.ts) runs on it BEFORE any opt-in route is switched on. Without
+  // a token every KMS call refuses (fail closed), so a writer failure only logs.
+  await startWorkloadToken(env, opts.workloadToken).catch((err: unknown) => {
+    // eslint-disable-next-line no-console
+    console.error(`[pq-recovery] workload token off: ${err instanceof WorkloadTokenError ? err.message : 'setup failed'}`);
+  });
   const service = await buildService(env, opts.rp).catch((err: unknown) => {
     // eslint-disable-next-line no-console
     console.error(`[pq-recovery] disabled: ${err instanceof Error ? err.message : 'setup failed'}`);
     return undefined;
   });
   mountPqRecoveryRoutes(provider, service ? { service } : {});
+}
+
+/** Starts the self-issued AWS web-identity token writer when PQ_RECOVERY_WORKLOAD_TOKEN=self. */
+export async function startWorkloadToken(
+  env: NodeJS.ProcessEnv,
+  signer: { issuer: string; signingJwk: JWK } | undefined,
+): Promise<WorkloadTokenWriter | undefined> {
+  if (!env.PQ_RECOVERY_WORKLOAD_TOKEN?.trim()) return undefined;
+  if (!signer) throw new WorkloadTokenError('PQ_RECOVERY_WORKLOAD_TOKEN=self but no signing key was handed over');
+  const writer = loadWorkloadTokenWriterFromEnv(env, signer);
+  await writer?.start();
+  return writer;
 }
 
 /** Parses the recovery env; throws on anything unsafe (exported for tests). */

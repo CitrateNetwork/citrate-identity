@@ -589,7 +589,12 @@ export async function createProvider(
   // Always mounted; every opt-in and co-sign answers 503 unless DATABASE_URL, an RPC
   // and the recovery KMS (PQ_RECOVERY_KMS_REGION) are configured. Never default-on.
   // Co-sign and opt-out need a passkey step-up against the same relying party.
-  await mountPqRecoveryFromEnv(provider, process.env, { rp: webauthnRp });
+  // Its AWS web-identity token (PQ_RECOVERY_WORKLOAD_TOKEN=self) is signed with the ACTIVE
+  // /jwks key, the one AWS STS fetches from <issuer>/jwks to verify it.
+  await mountPqRecoveryFromEnv(provider, process.env, {
+    rp: webauthnRp,
+    workloadToken: { issuer, signingJwk: jwks.keys[0]! },
+  });
 
   // AUTHSPINE S1-WP4: admin entitlement grant API (service-guarded; fail-closed
   // when ENTITLEMENTS_ADMIN_SECRET is unset). Grants/raises higher tiers + roles.

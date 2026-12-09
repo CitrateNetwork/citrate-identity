@@ -187,6 +187,23 @@ services:
       # come from the same env vars the postgres/redis services consume below.
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      # Opt-in PQ recovery guardian (ADR_PQ_ACCOUNTS 13.2, src/pq-recovery/routes.ts). The
+      # opt-in routes stay 503 until PQ_RECOVERY_CHAIN_ID is set (plus DATABASE_URL and
+      # CITRATE_RPC_URL above). Leave it unset until the KMS staging proof has passed.
+      PQ_RECOVERY_CHAIN_ID: ${PQ_RECOVERY_CHAIN_ID:-}
+      # AWS KMS through the role CitratePqRecoveryService, standard web-identity env. With
+      # PQ_RECOVERY_WORKLOAD_TOKEN=self this authority signs its own 1 h workload JWT
+      # (sub svc:pq-recovery, aud sts.amazonaws.com, the active /jwks key) into
+      # AWS_WEB_IDENTITY_TOKEN_FILE, which must sit on the tmpfs below; refreshed every
+      # 30 min, never logged. No static AWS keys: they make the backend refuse to load.
+      PQ_RECOVERY_WORKLOAD_TOKEN: ${PQ_RECOVERY_WORKLOAD_TOKEN:-}
+      AWS_REGION: ${AWS_REGION:-}
+      AWS_ROLE_ARN: ${AWS_ROLE_ARN:-}
+      AWS_WEB_IDENTITY_TOKEN_FILE: ${AWS_WEB_IDENTITY_TOKEN_FILE:-}
+    tmpfs:
+      # Memory-only home of the AWS web-identity token: owned by the node user (uid 1000),
+      # 0700, so the token never reaches a disk and no other user can swap the file.
+      - /run/citrate-aws:mode=0700,uid=1000,gid=1000,size=64k
     volumes:
       # Persist the generated RS256 JWKS across restarts/redeploys so issued tokens
       # keep verifying. Mount a host path or named volume; the container writes
