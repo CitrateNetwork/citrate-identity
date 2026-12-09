@@ -35,6 +35,7 @@ import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
+import { startWorkloadTokenRefresher, workloadTokenConfigFromEnv, WorkloadTokenError } from './pq-recovery/workload-token.js';
 import { mountBundlerKeyRoutes } from './aa/bundler-key-routes.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import { setWalletClaimsConfig } from './aa/wallet-claims.js';
@@ -589,6 +590,18 @@ export async function createProvider(
   // Always mounted; every opt-in and co-sign answers 503 unless DATABASE_URL, an RPC
   // and the recovery KMS (PQ_RECOVERY_KMS_REGION) are configured. Never default-on.
   // Co-sign and opt-out need a passkey step-up against the same relying party.
+  // AWS_KMS_RECOVERY_SETUP item 1: the recovery KMS role is assumed with a web-identity token
+  // this authority signs itself (sub svc:pq-recovery, aud sts.amazonaws.com, 1 h, the active
+  // JWKS key), written to a 0600 tmpfs file and refreshed every 30 min. Only with
+  // PQ_RECOVERY_WORKLOAD_TOKEN=self-signed. A first write that fails leaves the recovery KMS
+  // without credentials (its calls refuse, 503); the authority itself keeps serving.
+  try {
+    const workload = workloadTokenConfigFromEnv(process.env);
+    if (workload) await startWorkloadTokenRefresher({ path: workload.path, issuer, signingJwk: () => jwks.keys[0]! });
+  } catch (err: unknown) {
+    const why = err instanceof WorkloadTokenError ? err.message : 'unexpected error';
+    console.error(`[pq-recovery] workload token not written (${why}); the recovery KMS stays unavailable`);
+  }
   await mountPqRecoveryFromEnv(provider, process.env, { rp: webauthnRp });
 
   // AUTHSPINE S1-WP4: admin entitlement grant API (service-guarded; fail-closed

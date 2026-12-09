@@ -182,6 +182,9 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
 
   async createKeyPair(account: Address): Promise<HybridGuardianKeyPair> {
     const tags = [
+      // The owner's IAM policy (pq-recovery-kms) allows CreateKey, and every later use of the
+      // key, only with this exact tag (AWS_KMS_RECOVERY_SETUP step 4).
+      { TagKey: 'purpose', TagValue: 'citrate-pq-recovery' },
       { TagKey: 'citrate:pq-account', TagValue: account.toLowerCase() },
       { TagKey: 'citrate:purpose', TagValue: 'pq-recovery-guardian' },
     ];
@@ -273,6 +276,9 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
     const out = await this.call<{ KeyMetadata?: { Arn?: string } }>('CreateKey', {
       KeySpec: spec,
       KeyUsage: 'SIGN_VERIFY',
+      // The IAM policy requires single-region keys from KMS's own key material.
+      Origin: 'AWS_KMS',
+      MultiRegion: false,
       Description: description,
       Tags: tags,
     });

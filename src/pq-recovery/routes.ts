@@ -141,6 +141,9 @@ export function mountPqRecoveryRoutes(provider: Provider, opts: { service?: PqRe
  *   PQ_RECOVERY_KMS_REGION       the signing backend (kms-backend.ts), credentials from the
  *                                AWS role chain only (no static keys); unset = status only,
  *                                opt-in and co-sign refuse
+ *   PQ_RECOVERY_WORKLOAD_TOKEN   `self-signed`: this authority signs the STS web-identity token
+ *                                (workload-token.ts) into AWS_WEB_IDENTITY_TOKEN_FILE (tmpfs,
+ *                                0600, every 30 min) for AWS_ROLE_ARN
  *   PQ_RECOVERY_MIN_KYC_LEVEL    KYC tier required at opt-in (default and floor
  *                                KYC_TIER_RECOVERY = 2: name + address + government ID + liveness)
  */

@@ -133,11 +133,13 @@ describe('startWorkloadTokenRefresher', () => {
     const { privateKey } = await generateKeyPair('RS256', { extractable: true, modulusLength: 3072 });
     jwk = { ...(await exportJWK(privateKey)), kid: 'citrate-rotated', alg: 'RS256' };
     await vi.advanceTimersByTimeAsync(WORKLOAD_REFRESH_MS);
+    await r.whenIdle();
     const second = readFileSync(path, 'utf8');
     expect(second).not.toBe(first);
     expect(decodeProtectedHeader(second).kid).toBe('citrate-rotated');
     r.stop();
     await vi.advanceTimersByTimeAsync(WORKLOAD_REFRESH_MS * 2);
+    await r.whenIdle();
     expect(readFileSync(path, 'utf8')).toBe(second);
   });
 
@@ -154,11 +156,13 @@ describe('startWorkloadTokenRefresher', () => {
     const first = readFileSync(path, 'utf8');
     fail = true;
     await vi.advanceTimersByTimeAsync(WORKLOAD_REFRESH_MS);
+    await r.whenIdle();
     expect(readFileSync(path, 'utf8')).toBe(first);
     expect(errors).toHaveLength(1);
     expect(errors[0]).not.toContain(first.split('.')[1]!);
     fail = false;
     await vi.advanceTimersByTimeAsync(WORKLOAD_REFRESH_MS);
+    await r.whenIdle();
     expect(readFileSync(path, 'utf8')).not.toBe(first);
     r.stop();
   });
@@ -186,6 +190,7 @@ describe('startWorkloadTokenRefresher', () => {
     const token = readFileSync(path, 'utf8');
     fail = true;
     await vi.advanceTimersByTimeAsync(WORKLOAD_REFRESH_MS);
+    await r.whenIdle();
     r.stop();
     vi.restoreAllMocks();
     const all = seen.join('\n');
