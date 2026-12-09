@@ -30,6 +30,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 import { KycCaseStore } from '../kyc-cases-pg.js';
+import { parseKycChecks } from '../kyc.js';
 import { newDek, unwrapDek, wrapDek } from '../kyc-crypto.js';
 import type {
   KycEvent,
@@ -88,6 +89,8 @@ interface DecisionEvent {
   kind: KycEventKind;
   occurredAt?: number;
   screeningResult?: string;
+  /** Non-PII booleans: which checks the engine completed (name, address, government ID, liveness). */
+  checks?: unknown;
 }
 
 function b64url(buf: Buffer): string {
@@ -211,11 +214,14 @@ export class InhouseKycProvider implements KycProvider {
       }
     }
 
+    // Passed through only when well-formed and only on a verification.
+    const checks = d.kind === 'verified' ? parseKycChecks(d.checks) : undefined;
     return {
       externalUserId: d.externalUserId ?? c?.externalUserId,
       applicantId: d.caseId,
       kind: d.kind,
       occurredAt,
+      ...(checks ? { checks } : {}),
       raw: d,
     };
   }

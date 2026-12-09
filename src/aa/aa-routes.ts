@@ -120,8 +120,32 @@ export function parseKernelInitData(initData: Hex): RootValidator | null {
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
+/**
+ * Which wallet stack new users get (CITRATE_AA_STACK):
+ * - `kernel` (r1007): Kernel/CitrateWallet deploy permits, as before;
+ * - `pq` (TOK1B, CUTOVER G-3): new wallets are hybrid PQAccounts (/aa/pq-account,
+ *   src/pq-account/). The Kernel routes stay for READING existing accounts only; every
+ *   route that would create or register a classical Kernel wallet answers 410.
+ */
+export type AaStack = 'kernel' | 'pq';
+
+/** Parses CITRATE_AA_STACK (default kernel); an unknown value throws (boot refuses). */
+export function parseAaStack(raw: string | undefined): AaStack {
+  const v = (raw ?? 'kernel').trim();
+  if (v === 'kernel' || v === 'pq') return v;
+  throw new Error(`CITRATE_AA_STACK must be kernel or pq (got "${v}")`);
+}
+
+/** The 410 body for a classical wallet-creation route on the PQ stack. */
+export const CLASSICAL_WALLET_REFUSAL = {
+  error: 'classical_wallet_creation_refused',
+  reason: 'new wallets on this network are hybrid PQAccounts: use POST /aa/pq-account',
+} as const;
+
 interface AaRouteOptions {
   config: AaConfig;
+  /** Default kernel. On `pq`, Kernel wallet creation/registration answers 410. */
+  stack?: AaStack;
   /** Authority's chain JSON-RPC URL. Used for /aa/validators reads. */
   rpcUrl: string;
   /**
@@ -175,6 +199,16 @@ export function mountAaRoutes(provider: Provider, options: AaRouteOptions): void
           reason: (err as Error).message,
         });
       }
+      return;
+    }
+
+    // CUTOVER G-3: no new classical (Kernel) wallets on the PQ stack.
+    if (
+      options.stack === 'pq' &&
+      ctx.method === 'POST' &&
+      (ctx.path === '/aa/enroll-validator' || ctx.path === '/aa/register-wallet')
+    ) {
+      respondJson(ctx, 410, CLASSICAL_WALLET_REFUSAL);
       return;
     }
 
@@ -481,7 +515,7 @@ function respondJson(ctx: Ctx, status: number, body: unknown): void {
  * PBA-L3a-004: the bearer token's subject, its AA userId and the client it was
  * minted for (permits are restricted to {@link AA_PERMIT_CLIENT_IDS}).
  */
-async function resolveCaller(
+export async function resolveCaller(
   provider: Provider,
   ctx: Ctx,
 ): Promise<{ accountId: string; userId: Hex; clientId: string } | null> {
