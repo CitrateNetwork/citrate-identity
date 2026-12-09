@@ -36,6 +36,7 @@ import {
 } from './kyc-providers/inhouse.js';
 import { renderCaptureUI } from './verify-ui.js';
 import { buildVerificationEngine } from './kyc-inference-client.js';
+import { getDedupGate } from './kyc-dedup-key-file.js';
 import { getSanctionsScreener } from './kyc-sanctions.js';
 
 /** POST a signed engine decision to the local /kyc/webhook — the entitlement path. */
@@ -234,28 +235,34 @@ export function mountVerifyRoutes(provider: Provider): void {
       // failure the case stays pending → manual review (fail-closed). When KYC_INFERENCE_URL
       // is unset (dev/test) the engine never runs here — the capture stays pending.
       if (process.env.KYC_INFERENCE_URL) {
-        const engine = buildVerificationEngine({
-          provider: ih,
-          screener: getSanctionsScreener(), // live CSL snapshot (OFAC SDN + BIS + State), daily-refreshed
-          webhookSecret: process.env.KYC_INHOUSE_WEBHOOK_SECRET ?? '',
-          env: process.env,
-        });
-        void engine
-          .runCase(claims.caseId)
+        // TOK1B I1-2 one-person gate (lead decision 2026-12-09T12:39:58Z: the dedup key is a
+        // 0400 file). Off when KYC_DEDUP_KEY_REF is unset; when it is set but unusable the case
+        // is NOT run (it stays pending -> manual review), never verified without the gate.
+        const caseId = claims.caseId;
+        void getDedupGate()
+          .then((dedup) =>
+            buildVerificationEngine({
+              provider: ih,
+              screener: getSanctionsScreener(), // live CSL snapshot (OFAC SDN + BIS + State), daily-refreshed
+              webhookSecret: process.env.KYC_INHOUSE_WEBHOOK_SECRET ?? '',
+              env: process.env,
+              ...(dedup ? { dedup } : {}),
+            }).runCase(caseId),
+          )
           .then((r) => {
             if (!r) {
               // eslint-disable-next-line no-console
-              console.warn(`[kyc] engine returned null (no case/DEK) for ${claims.caseId}`);
+              console.warn(`[kyc] engine returned null (no case/DEK) for ${caseId}`);
               return undefined;
             }
             // eslint-disable-next-line no-console
-            console.log(`[kyc] engine decision for ${claims.caseId}: ${r.decision}` + (r.reasons.length ? ` — ${r.reasons.join('; ')}` : ''));
+            console.log(`[kyc] engine decision for ${caseId}: ${r.decision}` + (r.reasons.length ? ` — ${r.reasons.join('; ')}` : ''));
             return deliverDecision(r.signedWebhook);
           })
           .catch((e) => {
             // Do NOT swallow: a silent engine error looks identical to needs-review.
             // eslint-disable-next-line no-console
-            console.error(`[kyc] engine run FAILED for ${claims.caseId} (case stays pending → review):`, (e as Error).message);
+            console.error(`[kyc] engine run FAILED for ${caseId} (case stays pending → review):`, (e as Error).message);
           });
       }
       return sendJson(ctx.res, 200, { ok: true, status: 'pending' });
