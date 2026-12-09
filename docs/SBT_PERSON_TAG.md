@@ -91,8 +91,11 @@ counterfactual). No classical EOA signs or pays:
 Eligibility is the existing KYC logic: latest case `verified`, unexpired, adult; bound to a live
 deduplicated person with a tag; a hybrid PQAccount bound on this chain. Idempotency: one row
 per person, sub and account; the chain is read before every submission; the nonce lane.
-Rate limits: per member at the route, `SBT_MINT_MAX_PER_HOUR` per attestor (at most the
-registry's cap), the sponsor's own limits. The audit log (hash-chained KYC audit) carries only
+Rate limits: per member at the route, `SBT_MINT_MAX_PER_HOUR` sends per attestor (at most the
+registry's cap), the sponsor's own limits; a reverted mint backs off and a person gets at most
+`MAX_SUBMISSIONS_PER_PERSON` sends before the row is refused for review. The worker re-runs the
+KYC checks before every send. The sponsor may name only `SBT_MINT_PAYMASTER` (the block-0
+Tok1bVerifyingPaymaster), with bounded paymaster gas. The audit log (hash-chained KYC audit) carries only
 `keccak256(personTag)`, `keccak256(account)`, the UserOp and transaction hashes and the token id.
 
 ## 5. Attestor keys (soak)
