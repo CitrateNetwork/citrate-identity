@@ -54,6 +54,18 @@ describe('dedup gate: the SBT person tag', () => {
     expect(again.reason).toBe('duplicate-person');
   });
 
+  it('two documents that spell the name differently give one deterministic tag (the smaller)', async () => {
+    const { gate } = await setup();
+    const X = { name: 'Zofia Testowa-Kowal', dob: '1991-04-17' };
+    const Y = { name: 'Zofia Kowal', dob: '1991-04-17' };
+    const tx = sbtPersonTag(KEY, X.name, X.dob) as string;
+    const ty = sbtPersonTag(KEY, Y.name, Y.dob) as string;
+    expect(tx).not.toBe(ty);
+    const min = tx < ty ? tx : ty;
+    expect((await gate.check({ documents: [X, Y] })).sbtPersonTag).toBe(min);
+    expect((await gate.check({ documents: [Y, X] })).sbtPersonTag).toBe(min);
+  });
+
   it('erasure removes the tag with the person', async () => {
     const { index, gate } = await setup();
     const a = await gate.commit(await gate.check({ documents: [A] }), 1, 'case-1');
