@@ -155,7 +155,11 @@ export interface DedupKeySource {
   getKey(): Promise<Buffer>;
 }
 
-const REF_RE = /^(op:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+|kms:\/\/\S+)$/;
+/**
+ * op://vault/item/field, kms://..., or file:///absolute/path (a 0400 key file on the identity
+ * host, lead decision 2026-12-09T12:39:58Z; resolved by src/kyc-dedup-key-file.ts).
+ */
+const REF_RE = /^(op:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+|kms:\/\/\S+|file:\/\/\/[^\s]+)$/;
 
 /**
  * Build the key source from `KYC_DEDUP_KEY_REF`. Fails closed: no reference, a malformed
@@ -170,7 +174,7 @@ export function resolveDedupKeySource(
   }
   const ref = env.KYC_DEDUP_KEY_REF?.trim();
   if (!ref) throw new DedupKeyError('KYC_DEDUP_KEY_REF is unset (op://<vault>/<item>/<field> or kms://...)');
-  if (!REF_RE.test(ref)) throw new DedupKeyError('KYC_DEDUP_KEY_REF is not an op:// or kms:// reference');
+  if (!REF_RE.test(ref)) throw new DedupKeyError('KYC_DEDUP_KEY_REF is not an op://, kms:// or file:/// reference');
   const resolver = opts.resolver;
   if (!resolver) throw new DedupKeyError('no secret resolver backend is wired for KYC_DEDUP_KEY_REF; refusing (fail closed)');
   return {

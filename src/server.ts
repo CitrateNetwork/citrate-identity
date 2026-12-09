@@ -20,6 +20,7 @@ import {
 } from './kyc-routes.js';
 import { initKycProviderFromEnv } from './kyc-providers/index.js';
 import { mountVerifyRoutes } from './verify-routes.js';
+import { getDedupGate } from './kyc-dedup-key-file.js';
 import { mountAdminKycRoutes } from './admin-kyc-routes.js';
 import { mountLogoutRoutes } from './logout-routes.js';
 import { mountAccountRoute } from './account-routes.js';
@@ -565,6 +566,12 @@ export async function createProvider(
   // when KYC_PROVIDER=inhouse; otherwise a passthrough. Serves the capture UI and
   // accepts client-encrypted artifacts into the S1 encrypted case store.
   mountVerifyRoutes(provider);
+  // TOK1B one-person gate: check the 0400 dedup key file at boot (KYC_DEDUP_KEY_REF); a bad file
+  // is reported now, and every case then stays pending for review until it is fixed.
+  void getDedupGate().catch((e: unknown) => {
+    // eslint-disable-next-line no-console
+    console.error(`[kyc] one-person gate refused to start: ${e instanceof Error ? e.message : 'unusable key'}`);
+  });
 
   // VERI-S4: admin/compliance dashboard routes (/admin/kyc/*), gated by the
   // KYC_ADMIN_SUBS session-subject allowlist. Case review, dual-control subpoena
