@@ -31,7 +31,14 @@ import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
 
-import { hashPassword, verifyPassword, PasswordError } from './password.js';
+import {
+  assertPasswordBounds,
+  hashPassword,
+  needsRehash,
+  verifyPassword,
+  PasswordError,
+} from './password.js';
+import { createBackoff, InMemoryBackoffStore, type Backoff, type BackoffKey } from './backoff.js';
 import { getUserStore } from './stores.js';
 import { predictedWalletForAccount } from '../aa/wallet-claims.js';
 import { getEmailVerificationStore, CODE_TTL_MS } from './email-verification-pg.js';
@@ -152,10 +159,15 @@ export interface PasswordRouteOptions {
    * instances); defaults to a per-process limiter.
    */
   rateLimiter?: RateLimiter;
+  /**
+   * AUTH-HARDEN: exponential backoff on failed guesses, with lockout alerts (backoff.ts).
+   * Redis-backed in production; defaults to a per-process store.
+   */
+  backoff?: Backoff;
 }
 
-function tooManyRequests(res: ServerResponse): void {
-  res.setHeader('retry-after', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
+function tooManyRequests(res: ServerResponse, retryAfterMs: number = LOGIN_WINDOW_MS): void {
+  res.setHeader('retry-after', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
   respondJson(res, 429, {
     error: 'too_many_requests',
     reason: 'too many attempts — wait a few minutes and try again',
@@ -168,6 +180,12 @@ function tooManyRequests(res: ServerResponse): void {
  */
 export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOptions = {}): void {
   const limiter = options.rateLimiter ?? new InMemoryRateLimiter();
+  const backoff = options.backoff ?? createBackoff(new InMemoryBackoffStore());
+  const keysFor = (surface: string, account: string, ip: string): BackoffKey[] => [
+    { kind: 'ip', key: `${surface}:ip:${ip}` },
+    { kind: 'acctIp', key: `${surface}:acct-ip:${account}|${ip}` },
+    { kind: 'acct', key: `${surface}:acct:${account}` },
+  ];
   /**
    * Charge the budgets in order and STOP at the first refusal, so a request
    * refused by a narrower key (per IP, per account+IP) never consumes the
@@ -251,12 +269,24 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
         tooManyRequests(ctx.res);
         return;
       }
+      const verifyKeys = keysFor('pw-verify', account, ip);
+      const verifyWait = await backoff.lockedFor(verifyKeys);
+      if (verifyWait > 0) {
+        tooManyRequests(ctx.res, verifyWait);
+        return;
+      }
       const { ok, passwordHash } = await getEmailVerificationStore().consume(
         email,
         code,
         binding,
       );
       if (!ok) {
+        const owner = await store.findByEmail(email);
+        await backoff.fail(verifyKeys, {
+          surface: 'email-code',
+          ip,
+          ...(owner?.emailVerified ? { accountEmail: email } : {}),
+        });
         respondJson(ctx.res, 401, {
           error: 'invalid_grant',
           reason: 'invalid or expired code',
@@ -284,6 +314,7 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
         await getAccountEpochStore().bump(user.id);
       }
       await store.markEmailVerified(user.id);
+      await backoff.succeed(verifyKeys);
       await store.setLastSigningMethod(user.id, 'email-pw');
       const redirectTo = await finishLogin(provider, ctx.req, ctx.res, user.id);
       const walletAddress = predictedWalletForAccount(user.id);
@@ -306,10 +337,11 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
       return;
     }
 
-    // Hash once up front (both paths that proceed need it).
-    let passwordHash: string;
+    // AUTH-HARDEN: validate cheaply here and hash only AFTER the budgets pass, at most once
+    // per request (Argon2id at 64 MiB / t=3 is a deliberate cost; a refused request must not
+    // pay it, or the limits would amplify a flood instead of bounding it).
     try {
-      passwordHash = await hashPassword(password);
+      assertPasswordBounds(password);
     } catch (err) {
       if (err instanceof PasswordError) {
         respondJson(ctx.res, 400, { error: 'invalid_request', reason: err.message });
@@ -317,6 +349,8 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
       }
       throw err;
     }
+    let hashed: Promise<string> | undefined;
+    const passwordHashOnce = (): Promise<string> => (hashed ??= hashPassword(password));
 
     // ── /auth/password/register — never creates/sessions; always verify-first ─
     if (ctx.path === '/auth/password/register') {
@@ -327,7 +361,7 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
       // No duplicate 409 (that was an account-enumeration oracle). Whether the
       // email is new or already exists, we issue a code and return the same
       // generic shape; only entering the code creates/updates anything.
-      respondForIssue(ctx.res, await issueAndSend(email, passwordHash, binding));
+      respondForIssue(ctx.res, await issueAndSend(email, await passwordHashOnce(), binding));
       return;
     }
 
@@ -344,17 +378,32 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
       tooManyRequests(ctx.res);
       return;
     }
+    // AUTH-HARDEN: exponential backoff, checked before the account lookup so the answer does
+    // not depend on whether the email exists.
+    const loginKeys = keysFor('pw-login', account, ip);
+    const loginWait = await backoff.lockedFor(loginKeys);
+    if (loginWait > 0) {
+      tooManyRequests(ctx.res, loginWait);
+      return;
+    }
     const user = await store.findByEmail(email);
     if (user && user.emailVerified && user.passwordHash) {
       // The only path that signs in without a fresh code: a VERIFIED account
       // proving its password. Email ownership was proven at signup.
       const okPw = await verifyPassword(password, user.passwordHash);
       if (!okPw) {
+        await backoff.fail(loginKeys, { surface: 'password-login', ip, accountEmail: email });
         respondJson(ctx.res, 401, {
           error: 'invalid_grant',
           reason: 'invalid email or password',
         });
         return;
+      }
+      await backoff.succeed(loginKeys);
+      // AUTH-HARDEN: a digest made under the old Argon2id parameters (19 MiB, t=2) is
+      // replaced by a 64 MiB / t=3 digest of the same password.
+      if (needsRehash(user.passwordHash)) {
+        await store.rotatePasswordHash(user.id, await passwordHashOnce());
       }
       await store.setLastSigningMethod(user.id, 'email-pw');
       const redirectTo = await finishLogin(provider, ctx.req, ctx.res, user.id);
@@ -370,6 +419,6 @@ export function mountPasswordRoutes(provider: Provider, options: PasswordRouteOp
     // Unverified account, an account with no password, OR an unknown email:
     // all converge on the verify-first flow with an identical response, so the
     // login endpoint is not an existence oracle.
-    respondForIssue(ctx.res, await issueAndSend(email, passwordHash, binding));
+    respondForIssue(ctx.res, await issueAndSend(email, await passwordHashOnce(), binding));
   });
 }

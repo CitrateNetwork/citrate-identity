@@ -10,6 +10,7 @@ import {
   WALLETCONNECT_PROJECT_ID,
 } from './config.js';
 import { mountSiweRoutes } from './siwe-routes.js';
+import { loadOrCreatePqJwks, mountDualJws } from './dual-jws.js';
 import {
   mountKycRoutes,
   mountKycStartRoute,
@@ -40,6 +41,8 @@ import { verifyAaStackOnChain, formatAaStackProblems } from './aa/verify-stack.j
 import { mountStaticAssets } from './static-assets.js';
 import { mountPasswordRoutes } from './auth/password-routes.js';
 import { createRateLimiter, type RateLimiter } from './auth/rate-limit.js';
+import { createBackoff, createBackoffStore, type Backoff } from './auth/backoff.js';
+import { mountDeviceGuard } from './auth/device-guard.js';
 import { mountLinkedInRelay } from './oauth-relay/linkedin.js';
 import { mountOAuthRelay, type OAuthRelayOptions } from './oauth-relay/routes.js';
 import { initAccountEpochStore, mountSessionEpochGuard } from './auth/account-epoch.js';
@@ -163,6 +166,11 @@ export interface CreateProviderOptions {
    */
   rateLimiter?: RateLimiter;
   /**
+   * AUTH-HARDEN: failed-guess backoff override (tests). Defaults to a Redis-backed store when
+   * `redis` is provided, else per-process.
+   */
+  backoff?: Backoff;
+  /**
    * L6-WP04 OAuth token relay seams (tests): outbound fetch, the environment the
    * provider credentials and OAUTH_RELAY are read from, the logger, and budgets.
    * Defaults: global fetch, process.env, console, RELAY_LIMITS.
@@ -239,6 +247,13 @@ export async function createProvider(
   // Behind a TLS-terminating proxy (auth.citrate.ai) we trust X-Forwarded-* so
   // discovery advertises https URLs and secure cookies behave.
   provider.proxy = true;
+
+  // AUTH-HARDEN: every token is dual-signed (RS256 RSA-3072 + ML-DSA-65). Mounted first so
+  // its post-processing wraps panva's own `/jwks` and `/token` answers: `/jwks` also
+  // publishes the ML-DSA-65 key, and each id_token response gains `citrate_pq_sig`.
+  // loadOrCreatePqJwks refuses to boot on a runtime without ML-DSA-65.
+  const pqJwks = loadOrCreatePqJwks();
+  mountDualJws(provider as never, pqJwks);
 
   // Branded static assets (brand marks + self-hosted fonts) are served from
   // /brand/* and /fonts/*. Mounted FIRST so a request for a font/logo never
@@ -322,7 +337,7 @@ export async function createProvider(
     ...(options.oauthRelay ?? {}),
     rateLimiter: relayLimiter,
     ...(options.redis ? { redis: options.redis } : {}),
-    assertionSigner: { signingJwk: jwks.keys[0], issuer },
+    assertionSigner: { signingJwk: jwks.keys[0], pqSigningJwk: pqJwks.keys[0], issuer },
   });
   const rpcUrl = options.rpcUrl ?? process.env.CITRATE_RPC_URL;
   const publicClient =
@@ -384,6 +399,7 @@ export async function createProvider(
     expectedDomain: siweDomainFromIssuer(issuer),
     issuer,
     signingJwk: jwks.keys[0],
+    pqSigningJwk: pqJwks.keys[0],
     publicClient,
     googleEnabled,
     githubEnabled,
@@ -399,8 +415,13 @@ export async function createProvider(
   // branded /interaction/:uid page calls. Read/write the user + credential
   // stores wired by initAuthStoresFromEnv (Postgres in prod, in-memory in
   // dev — same posture as the KYC store).
+  // AUTH-HARDEN: bound user-code guessing on the device flow (per IP).
+  mountDeviceGuard(provider, options.rateLimiter ?? createRateLimiter(options.redis));
+
   mountPasswordRoutes(provider, {
     rateLimiter: options.rateLimiter ?? createRateLimiter(options.redis),
+    // AUTH-HARDEN: exponential backoff + lockout alerts, shared across instances via Redis.
+    backoff: options.backoff ?? createBackoff(createBackoffStore(options.redis)),
   });
 
   // IDP-S3: identity ↔ wallet registry. The link proof rides the SAME

@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./dual-jws": {
+      "types": "./dist/dual-jws.d.ts",
+      "import": "./dist/dual-jws.js"
     }
   },
   "files": [
