@@ -30,6 +30,7 @@ import { mountHttpExtras } from './http-extras.js';
 import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
+import { mountSbtMintFromEnv } from './sbt/routes.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
 import { mountBundlerKeyRoutes } from './aa/bundler-key-routes.js';
@@ -593,6 +594,11 @@ export async function createProvider(
       if (REGISTRY_UUID_RE.test(sub)) await getUserStore().setPrimaryWallet(sub, account);
     },
   });
+
+  // Owner round 7 item 5: the AttestorRegistry fallback MemberSBT mint (/sbt/membership), sent
+  // by the attestor's PQAccount as a sponsored UserOp. Off unless CITRATE_SBT_MINT_PATH=attestor
+  // and the chain shows MemberSBTv2 in MODE_ATTESTOR; answers 503 otherwise.
+  await mountSbtMintFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
 
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
