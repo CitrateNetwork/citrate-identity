@@ -29,19 +29,15 @@ import { getAddress, isAddressEqual, keccak256, type Address, type Hex } from 'v
 
 import type { KycCase } from '../kyc-cases-pg.js';
 import type { PqAccountBindingStore } from '../pq-account/service.js';
-import { signAttestorUserOp, type AttestorKeyBackend } from './attestor-key.js';
-import { MODE_ATTESTOR, type SbtChain, type SponsorFields, type UserOpTransport } from './chain.js';
+import type { AttestorKeyBackend } from './attestor-key.js';
+import { sendAttestorOp } from './attestor-op.js';
+import { checkKycPerson } from './eligibility.js';
+import { MODE_ATTESTOR, type SbtChain, type UserOpTransport } from './chain.js';
 import type { MintRow, MintStore } from './mint-store-pg.js';
 import { attestorNullifier, personTagRef } from './person-tag.js';
-import {
-  attestorMintCallData,
-  dummyHybridSignature,
-  encodeHybridSignature,
-  mintNonceKey,
-  toRpc,
-  userOpHash,
-  type UserOp,
-} from './userop.js';
+import { attestorMintCallData, mintNonceKey } from './userop.js';
+
+export { MAX_PM_POSTOP_GAS, MAX_PM_VERIFICATION_GAS } from './attestor-op.js';
 
 export type MintRefusal =
   | 'kyc_not_verified'
@@ -125,9 +121,6 @@ const ELIGIBILITY_REASONS: ReadonlySet<string> = new Set<MintRefusal>([
 ]);
 /** Sends per person before a mint that keeps reverting is refused for review. */
 export const MAX_SUBMISSIONS_PER_PERSON = 5;
-/** Upper bounds on the sponsor's paymaster gas fields (the attestor signs over them). */
-export const MAX_PM_VERIFICATION_GAS = 500_000n;
-export const MAX_PM_POSTOP_GAS = 100_000n;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 6 * HOUR;
 
@@ -165,14 +158,8 @@ export class AttestorMintService {
    */
   private async eligibility(sub: string): Promise<{ personId: string; account: Address }> {
     const { cases, dedup, accounts, config } = this.deps;
-    const now = this.now();
-    const c = await cases.getLatestCaseForUser(sub);
-    if (!c || c.status !== 'verified') throw new MintRefused('kyc_not_verified', 403);
-    if (c.expiresAt !== undefined && c.expiresAt <= now) throw new MintRefused('kyc_expired', 403);
-    if ((await cases.getAdultCheck(c.caseId)) !== 'adult') throw new MintRefused('not_adult', 403);
-    const person = await dedup.caseBinding(c.caseId);
-    if (!person) throw new MintRefused('no_person', 403);
-    if (person.status !== 'live') throw new MintRefused('person_revoked', 403);
+    const person = await checkKycPerson({ cases, dedup }, sub, this.now());
+    if (!person.ok) throw new MintRefused(person.code, 403);
     if (!(await dedup.sbtPersonTag(person.personId))) throw new MintRefused('no_person_tag', 409);
     const b = await accounts.get(sub);
     if (!b) throw new MintRefused('no_pq_account', 409);
@@ -293,46 +280,10 @@ export class AttestorMintService {
     return submitted;
   }
 
-  /** Builds, sponsors, signs and sends the mint UserOp. Returns the local UserOp hash. */
+  /** Builds, sponsors, signs and sends the mint UserOp (`attestor-op.ts`). Returns the local UserOp hash. */
   async submit(member: Address, tag: Hex): Promise<Hex> {
     const { chain, transport, key, config } = this.deps;
-    const pk = `0x${Buffer.from(key.mldsaPublicKey).toString('hex')}` as Hex;
-    const ctx = { pqAccount: { factoryData: config.attestorFactoryData } };
-    const fees = await chain.fees();
-    const op: UserOp = {
-      sender: getAddress(config.attestor),
-      nonce: await chain.getNonce(config.attestor, mintNonceKey(tag)),
-      callData: attestorMintCallData(config.sbt, member, tag),
-      callGasLimit: 0n,
-      verificationGasLimit: 0n,
-      preVerificationGas: 0n,
-      maxFeePerGas: fees.maxFeePerGas,
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-      signature: dummyHybridSignature(config.signerIndex, pk),
-    };
-    Object.assign(op, this.pinnedSponsor(await transport.sponsorStub(toRpc(op), ctx)));
-    const est = await transport.estimate(toRpc(op));
-    const m = BigInt(100 + (config.gasMarginPct ?? 20));
-    op.callGasLimit = (est.callGasLimit * m) / 100n;
-    op.verificationGasLimit = (est.verificationGasLimit * m) / 100n;
-    op.preVerificationGas = (est.preVerificationGas * m) / 100n;
-    Object.assign(op, this.pinnedSponsor(await transport.sponsorSign(toRpc(op), ctx)));
-
-    const h = userOpHash(op, config.entryPoint, config.chainId);
-    const sig = await signAttestorUserOp(key, h);
-    op.signature = encodeHybridSignature(config.signerIndex, sig.mldsaPublicKey, sig.mldsaSignature, sig.ecdsaSignature);
-    const sent = await transport.send(toRpc(op));
-    if (sent.toLowerCase() !== h.toLowerCase()) throw new Error('the bundler reported another UserOp hash');
-    return h;
-  }
-
-  /** The sponsor may only name the block-0 paymaster, within bounded gas (the attestor signs it). */
-  private pinnedSponsor(f: SponsorFields): SponsorFields {
-    if (!isAddressEqual(f.paymaster, this.deps.config.paymaster)) throw new Error('the sponsor named another paymaster');
-    if (f.paymasterVerificationGasLimit > MAX_PM_VERIFICATION_GAS || f.paymasterPostOpGasLimit > MAX_PM_POSTOP_GAS) {
-      throw new Error('the sponsor asked for paymaster gas above the bound');
-    }
-    return f;
+    return sendAttestorOp({ config, chain, transport, key }, attestorMintCallData(config.sbt, member, tag), mintNonceKey(tag));
   }
 
   private wait(row: MintRow, reason: string, tag: Hex): Promise<MintRow> {

@@ -1,0 +1,219 @@
+/**
+ * B21 / owner round 8 item 5: STARK-mode membership (TOK1B genesis with MemberSBTv2 in
+ * MODE_STARK = 1). The member's app makes a secret and its commitment (citrate-stark
+ * member::Secret::commitment, 48 bytes); identity, the KYC-individual attestor, checks the
+ * caller's KYC and one-person record and adds the commitment to its member tree on chain
+ * (AttestorRegistry.commit, sent as a UserOp from the role:InitialAttestor PQAccount). The member
+ * then proves membership anonymously against the posted root in their own UserOp
+ * (MemberSBTv2.mint -> precompile 0x0131). Identity never sees the secret, the proof or the
+ * minting wallet.
+ *
+ * Rules:
+ *  - KYC gate (`../sbt/eligibility.ts`): verified, unexpired, adult, a live deduplicated person.
+ *  - One commitment per person; one person per commitment. A renewal (`replace`) revokes the old
+ *    leaf and adds the new one in the next flush, at most once per `rotateMinMs`; a token proven
+ *    from the old leaf then lapses at its next non-revocation re-proof.
+ *  - A dedup person that is revoked (re-screening, duplicate) gets its leaf revoked at the next
+ *    worker tick.
+ *  - Root cadence: revocations flush at the next tick; additions flush when `batch` are pending or
+ *    the oldest has waited `flushMs` (each root post supersedes the previous root, which the
+ *    verifier accepts for its `rootGrace` only, so roots are not posted more often than needed).
+ *
+ * The row in {@link PgStarkCommitmentStore} is the truth; the outbox work it implies is written
+ * after it and re-derived by the tick when a crash fell in between.
+ *
+ * Audit: one hash-chained KYC audit row per change with hashes only (keccak of the commitment,
+ * keccak of the person id). Never logs a commitment next to a person.
+ */
+import { keccak256, toHex, type Address, type Hex } from 'viem';
+
+import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from '../sbt/eligibility.js';
+import type { AttestorClient, AttestorOutbox, FlushReport } from './attestor-client.js';
+import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
+import type { PgStarkCommitmentStore, StarkCommitmentRow } from './stark-commitment-store.js';
+import { canonicalCommitment } from './stark-tree.js';
+
+export type StarkRefusal =
+  | KycPersonRefusal
+  | 'invalid_commitment'
+  | 'commitment_in_use'
+  | 'commitment_already_registered'
+  | 'person_has_other_account'
+  | 'rotate_too_soon';
+
+export class StarkRefused extends Error {
+  constructor(
+    readonly code: StarkRefusal,
+    readonly status: number,
+  ) {
+    super(code);
+    this.name = 'StarkRefused';
+  }
+}
+
+export interface StarkMembershipView {
+  /** queued: waiting for the next root post; committed: in the current root; revoked. */
+  status: 'queued' | 'committed' | 'revoked';
+  commitment: Hex;
+  /** The attestor the member names in MemberSBTv2.mint (its PQAccount). */
+  attestor: Address;
+  scope: number;
+  /** For `committed`: the leaf index, the registry's current root and the path to it. */
+  leafIndex?: number;
+  root?: Hex;
+  siblings?: Hex[];
+  pathIndex?: number;
+}
+
+export interface StarkMembershipConfig {
+  /** Commitments per root post (1..64). */
+  batch: number;
+  /** Longest a pending addition waits for a root post. */
+  flushMs: number;
+  /** Shortest interval between two renewals of one person. */
+  rotateMinMs: number;
+}
+
+export interface StarkMembershipDeps extends KycPersonDeps {
+  config: StarkMembershipConfig;
+  client: AttestorClient;
+  outbox: Pick<AttestorOutbox, 'pending' | 'oldest'>;
+  store: PgStarkCommitmentStore;
+  audit: { record(entry: { actor: string; action: string; detail?: Record<string, unknown> }): Promise<unknown> };
+  now?: () => number;
+}
+
+const KYC = SCOPE_KYC_INDIVIDUAL;
+const REFUSAL_STATUS: Record<KycPersonRefusal, number> = {
+  kyc_not_verified: 403,
+  kyc_expired: 403,
+  not_adult: 403,
+  no_person: 403,
+  person_revoked: 403,
+};
+
+export class StarkMembershipService {
+  constructor(private readonly deps: StarkMembershipDeps) {
+    const c = deps.config;
+    if (!Number.isInteger(c.batch) || c.batch < 1 || c.batch > 64) throw new RangeError('batch must be an integer in 1..64');
+    if (!(c.flushMs > 0) || !(c.rotateMinMs >= 0)) throw new RangeError('flushMs must be > 0 and rotateMinMs >= 0');
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  /**
+   * Registers (or, with `replace`, renews) the caller's commitment. Idempotent for the same
+   * commitment. Throws {@link StarkRefused} for every refusal.
+   */
+  async register(sub: string, raw: unknown, replace: boolean): Promise<StarkMembershipView> {
+    const { store, client } = this.deps;
+    const commitment = canonicalCommitment(raw);
+    if (!commitment) throw new StarkRefused('invalid_commitment', 400);
+    const now = this.now();
+    const person = await checkKycPerson(this.deps, sub, now);
+    if (!person.ok) throw new StarkRefused(person.code, REFUSAL_STATUS[person.code]);
+
+    let row = await store.getByPerson(person.personId);
+    if (row && row.sub !== sub) throw new StarkRefused('person_has_other_account', 409);
+    if (!row && (await store.getBySub(sub))) throw new StarkRefused('person_has_other_account', 409);
+    if (row && !row.synced) {
+      await this.sync(row);
+      row = await store.getByPerson(person.personId);
+    }
+
+    if (row && row.commitment === commitment && row.status === 'active') return this.view(row);
+
+    // One person per commitment: never another person's, never one the tree already holds.
+    const holder = await store.holderOf(commitment);
+    if (holder !== null && holder !== person.personId) throw new StarkRefused('commitment_in_use', 409);
+    if ((await client.status(KYC, commitment)).state !== 'absent') throw new StarkRefused('commitment_in_use', 409);
+
+    if (!row) {
+      if (!(await store.insert(person.personId, sub, commitment, now))) {
+        // Lost a race (same person twice, or the commitment taken meanwhile): report what holds.
+        const again = await store.getByPerson(person.personId);
+        if (again && again.sub === sub && again.commitment === commitment) return this.view(again);
+        throw new StarkRefused(again ? 'commitment_already_registered' : 'commitment_in_use', 409);
+      }
+      row = (await store.getByPerson(person.personId))!;
+      await this.audit('membership.stark.commitment.registered', row);
+    } else {
+      if (!replace && row.status === 'active') throw new StarkRefused('commitment_already_registered', 409);
+      const last = row.rotatedAt ?? row.createdAt;
+      if (row.status === 'active' && now - last < this.deps.config.rotateMinMs) throw new StarkRefused('rotate_too_soon', 429);
+      if (!(await store.replace(person.personId, row.commitment, commitment, now))) {
+        throw new StarkRefused('commitment_already_registered', 409);
+      }
+      row = (await store.getByPerson(person.personId))!;
+      await this.audit('membership.stark.commitment.replaced', row);
+    }
+    await this.sync(row);
+    return this.view((await store.getByPerson(person.personId)) ?? row);
+  }
+
+  /** The caller's commitment and where it stands on chain, or null when none was registered. */
+  async status(sub: string): Promise<StarkMembershipView | null> {
+    const row = await this.deps.store.getBySub(sub);
+    return row ? this.view(row) : null;
+  }
+
+  /**
+   * One worker pass: revoke the leaves of persons who are no longer live, record any outbox work
+   * a crash left out, then post a root when the cadence says so. Returns the flush report, or
+   * null when nothing was due.
+   */
+  async tick(limit = 200): Promise<FlushReport | null> {
+    const { store, outbox, client, config } = this.deps;
+    const now = this.now();
+    for (const r of await store.activeWithRevokedPerson(limit)) {
+      if (await store.markRevoked(r.personId, r.commitment, now)) {
+        await this.audit('membership.stark.commitment.revoked', { ...r, status: 'revoked' });
+      }
+    }
+    for (const r of await store.unsynced(limit)) await this.sync(r);
+
+    const p = await outbox.pending(KYC);
+    if (p.revokes.length === 0 && p.adds.length === 0) return null;
+    const oldest = await outbox.oldest(KYC, 'commit');
+    const due = p.revokes.length > 0 || p.adds.length >= config.batch || (oldest !== undefined && now - oldest >= config.flushMs);
+    if (!due) return null;
+    return client.flush(KYC);
+  }
+
+  /** Writes the outbox work a row implies, then marks the row synced. Idempotent. */
+  private async sync(r: StarkCommitmentRow): Promise<void> {
+    const { client, store } = this.deps;
+    if (r.status === 'active') {
+      if (r.prevCommitment) await client.enqueueRevoke(KYC, r.prevCommitment);
+      await client.enqueueCommit(KYC, r.commitment);
+    } else {
+      await client.enqueueRevoke(KYC, r.commitment);
+    }
+    await store.markSynced(r, this.now());
+  }
+
+  private async view(r: StarkCommitmentRow): Promise<StarkMembershipView> {
+    const base = { commitment: r.commitment, attestor: this.deps.client.attestor, scope: KYC };
+    if (r.status === 'revoked') return { status: 'revoked', ...base };
+    const s = await this.deps.client.status(KYC, r.commitment);
+    if (s.state === 'live') {
+      return { status: 'committed', ...base, leafIndex: s.index, root: s.root, siblings: s.path.siblings, pathIndex: s.path.index };
+    }
+    return { status: s.state === 'revoked' ? 'revoked' : 'queued', ...base };
+  }
+
+  private async audit(action: string, r: StarkCommitmentRow): Promise<void> {
+    await this.deps.audit.record({
+      actor: 'system',
+      action,
+      detail: {
+        personRef: keccak256(toHex(r.personId)),
+        commitmentRef: keccak256(r.commitment),
+        ...(r.prevCommitment ? { replacedRef: keccak256(r.prevCommitment) } : {}),
+        status: r.status,
+      },
+    });
+  }
+}

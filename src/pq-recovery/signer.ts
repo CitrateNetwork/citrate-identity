@@ -1,7 +1,7 @@
 /**
  * The hybrid recovery guardian signer (ADR_PQ_ACCOUNTS 13.2), by key REFERENCE only.
  *
- * Same custody pattern as src/attestor/attestor-signer.ts: the keys are
+ * Custody by reference: the keys are
  * non-exportable in a KMS/HSM, this service holds `kms://...` references, and an
  * injected {@link HybridGuardianBackend} signs inside the custody boundary. One
  * guardian = an ML-DSA-65 key AND a secp256k1 key; an approval counts on-chain only

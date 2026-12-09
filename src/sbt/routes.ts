@@ -123,6 +123,9 @@ const int = (env: NodeJS.ProcessEnv, k: string, dflt: number | undefined, lo: nu
   return Number(raw);
 };
 
+/** The same env readers for the STARK attestor (`../attestor/stark-routes.ts`), which shares the account. */
+export { addr as envAddress, req as envRequired, int as envInt };
+
 /** Null when the attestor mint path is not enabled; throws when it is enabled but malformed. */
 export function parseSbtMintEnv(env: NodeJS.ProcessEnv): SbtMintEnv | null {
   const path = env.CITRATE_SBT_MINT_PATH?.trim();

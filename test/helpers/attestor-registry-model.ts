@@ -1,12 +1,14 @@
 /**
- * Test-only in-memory model of AttestorRegistry (citrate-chain#521 @8b683c96): the same
- * revert rules for commit and revoke (active, scope, field, empty batch, duplicates, unknown
- * or already revoked commitments, root posted once) and the same keccak log chains. It also
- * injects transport faults so the client's retry and idempotency paths can be driven.
- * Synthetic data only. Not evidence of on-chain behaviour (Rule 1); the anvil suite is.
+ * Test-only in-memory model of AttestorRegistry (citrate-chain main, bytes-digest ABI): the same
+ * revert rules for commit and revoke (active, frozen, scope, canonical non-zero 48-byte digests,
+ * empty batch, duplicates, unknown or already revoked commitments, root posted once, the zero
+ * digest exactly when every leaf is revoked, the named pause on commit) and the same keccak log
+ * chains. It also injects transport faults so the client's retry and idempotency paths can be
+ * driven. Synthetic data only. Not evidence of on-chain behaviour (Rule 1); the anvil suite runs
+ * the real contract.
  */
 import type { Address, Hex } from 'viem';
-import { SNARK_SCALAR_FIELD } from '../../src/attestor/lean-imt.js';
+import { canonicalCommitment, ZERO_DIGEST } from '../../src/attestor/stark-tree.js';
 import {
   ZERO_LOG,
   logStep,
@@ -35,13 +37,15 @@ type Fault =
 
 interface ModelTree {
   state: TreeState;
-  leaves: Map<bigint, { revoked: boolean }>;
-  roots: Set<bigint>;
+  leaves: Map<Hex, { revoked: boolean }>;
+  roots: Set<Hex>;
   events: TreeEvent[];
 }
 
 export class AttestorRegistryModel {
   readonly active = new Map<Address, number>(); // attestor -> scope bitmap
+  readonly frozen = new Set<Address>();
+  paused = false;
   private readonly trees = new Map<string, ModelTree>();
   readonly sent: RegistryCall[] = [];
   faults: Fault[] = [];
@@ -64,7 +68,7 @@ export class AttestorRegistryModel {
     let t = this.trees.get(k);
     if (!t) {
       t = {
-        state: { root: 0n, count: 0n, log: ZERO_LOG, revoked: 0n, revLog: ZERO_LOG },
+        state: { root: ZERO_DIGEST, count: 0n, log: ZERO_LOG, revoked: 0n, revLog: ZERO_LOG },
         leaves: new Map(),
         roots: new Set(),
         events: [],
@@ -74,10 +78,18 @@ export class AttestorRegistryModel {
     return t;
   }
 
+  private digest(d: Hex): Hex {
+    const c = canonicalCommitment(d);
+    if (!c) throw new Revert('InvalidFieldElement');
+    return c;
+  }
+
   /** Executes a call exactly as the contract would, as `from`. */
   execute(from: Address, call: RegistryCall): void {
+    if (call.fn === 'commit' && this.paused) throw new Revert('ContractPaused');
     const scopes = this.active.get(from);
     if (scopes === undefined) throw new Revert('NotActiveAttestor');
+    if (this.frozen.has(from)) throw new Revert('AttestorFrozen');
     if (![1, 2, 4].includes(call.scope)) throw new Revert('InvalidScope');
     if ((scopes & call.scope) === 0) throw new Revert('OutOfScope');
     if (call.commitments.length === 0) throw new Revert('EmptyBatch');
@@ -86,8 +98,8 @@ export class AttestorRegistryModel {
     const leaves = new Map(t.leaves);
     if (call.fn === 'commit') {
       let h = s.log;
-      for (const c of call.commitments) {
-        if (c === 0n || c >= SNARK_SCALAR_FIELD) throw new Revert('InvalidFieldElement');
+      for (const raw of call.commitments) {
+        const c = this.digest(raw);
         if (leaves.has(c)) throw new Revert('AlreadyCommitted');
         leaves.set(c, { revoked: false });
         h = logStep(h, c);
@@ -96,7 +108,8 @@ export class AttestorRegistryModel {
       s.log = h;
     } else {
       let h = s.revLog;
-      for (const c of call.commitments) {
+      for (const raw of call.commitments) {
+        const c = this.digest(raw);
         const l = leaves.get(c);
         if (!l) throw new Revert('UnknownCommitment');
         if (l.revoked) throw new Revert('AlreadyRevoked');
@@ -106,16 +119,23 @@ export class AttestorRegistryModel {
       s.revoked += BigInt(call.commitments.length);
       s.revLog = h;
     }
-    if (call.newRoot === 0n || call.newRoot >= SNARK_SCALAR_FIELD) throw new Revert('InvalidFieldElement');
-    if (t.roots.has(call.newRoot)) throw new Revert('RootAlreadyUsed');
-    t.roots.add(call.newRoot);
-    s.root = call.newRoot;
+    const newRoot = call.newRoot.toLowerCase() as Hex;
+    if (call.fn === 'revoke' && s.count <= s.revoked) {
+      if (newRoot !== ZERO_DIGEST) throw new Revert('NonzeroEmptyRoot');
+      s.root = ZERO_DIGEST;
+    } else {
+      const r = this.digest(newRoot);
+      if (t.roots.has(r)) throw new Revert('RootAlreadyUsed');
+      t.roots.add(r);
+      s.root = r;
+    }
     t.state = s;
     t.leaves = leaves;
+    const cs = call.commitments.map((c) => c.toLowerCase() as Hex);
     t.events.push(
       call.fn === 'commit'
-        ? { kind: 'added', firstIndex: s.count - BigInt(call.commitments.length), commitments: [...call.commitments], newRoot: call.newRoot, log: s.log }
-        : { kind: 'revoked', commitments: [...call.commitments], newRoot: call.newRoot, revLog: s.revLog },
+        ? { kind: 'added', firstIndex: s.count - BigInt(cs.length), commitments: cs, newRoot, log: s.log }
+        : { kind: 'revoked', commitments: cs, newRoot, revLog: s.revLog },
     );
   }
 
@@ -123,7 +143,7 @@ export class AttestorRegistryModel {
   port(from: Address): AttestorRegistryPort {
     return {
       isActive: async (a) => this.active.has(a),
-      hasScope: async (a, scope) => ((this.active.get(a) ?? 0) & scope) !== 0,
+      hasScope: async (a, scope) => !this.frozen.has(a) && ((this.active.get(a) ?? 0) & scope) !== 0,
       treeState: async (a, scope) => {
         if (this.staleReads > 0 && this.lastPre) {
           this.staleReads--;
@@ -131,7 +151,7 @@ export class AttestorRegistryModel {
         }
         return { ...this.tree(a, scope).state };
       },
-      rootKnown: async (a, scope, root) => this.tree(a, scope).roots.has(root),
+      rootKnown: async (a, scope, root) => this.tree(a, scope).roots.has(root.toLowerCase() as Hex),
       history: async (a, scope) => [...this.tree(a, scope).events],
       submit: async (call): Promise<SubmitOutcome> => {
         this.sent.push({ ...call, commitments: [...call.commitments] });
