@@ -29,7 +29,8 @@ import { mountAdminEntitlementsRoute } from './admin-routes.js';
 import { mountAlfEnrollRoute } from './alf-routes.js';
 import { mountHttpExtras } from './http-extras.js';
 import { mountOAuthBounce } from './oauth-bounce.js';
-import { mountAaRoutes } from './aa/aa-routes.js';
+import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
+import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
 import { mountBundlerKeyRoutes } from './aa/bundler-key-routes.js';
@@ -76,7 +77,7 @@ function readPackageVersion(): string {
   }
 }
 import { createCitratePublicClient, CITRATE_CHAIN_ID, InMemoryNonceStore, type NonceStore } from './siwe.js';
-import { mountIdentityRegistryRoutes, setWalletRegistry } from './identity-registry.js';
+import { getWalletRegistry, mountIdentityRegistryRoutes, setWalletRegistry } from './identity-registry.js';
 import { initWalletRegistryFromEnv } from './wallet-registry-pg.js';
 import { mountDirectoryRoutes, setDirectoryStore } from './directory.js';
 import { initDirectoryStoreFromEnv } from './directory-pg.js';
@@ -596,6 +597,24 @@ export async function createProvider(
   // /sessions/events streams those events to subscribed relying parties (SSE).
   mountLogoutRoutes(provider, { endIndexedSessions: sessionControls });
 
+  // CUTOVER G-3: which wallet stack new users get. `pq` (TOK1B): new wallets are
+  // hybrid PQAccounts from the block-0 factory (/aa/pq-account); the Kernel routes
+  // below stay read-only (creation answers 410), no Kernel guardian nominations,
+  // and no predicted Kernel address is ever put in a token. An unknown value
+  // refuses the boot.
+  const aaStack = parseAaStack(process.env.CITRATE_AA_STACK);
+  // The bound PQAccount becomes the identity's canonical wallet and primaryWallet,
+  // so the wallet_address claim names it (same wire as onCanonicalWalletChange).
+  await mountPqAccountFromEnv(provider, process.env, {
+    ...(options.redis ? { redis: options.redis } : {}),
+    bindWallet: async (sub, account) => {
+      const registry = getWalletRegistry();
+      await registry.link(sub, account);
+      await registry.setCanonical(sub, account);
+      if (REGISTRY_UUID_RE.test(sub)) await getUserStore().setPrimaryWallet(sub, account);
+    },
+  });
+
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
   // is set (CITRATE_AA_FACTORY etc.); production refuses to boot via
@@ -635,6 +654,7 @@ export async function createProvider(
     } else {
       mountAaRoutes(provider, {
         config: aaCfg,
+        stack: aaStack,
         rpcUrl: rpc,
         // Permit budget shared across instances (R2 verifier nit, PBA-L3a-004).
         redis: options.redis,
@@ -645,8 +665,9 @@ export async function createProvider(
     // EW-S1 WP-10 item 31: guardian nominations — stored at signup,
     // installed on-chain with the wallet's first deploy (the SDK appends
     // the served initConfig entry to initialize()). Citrate's own signer
-    // can never be nominated.
-    mountGuardianRoutes(provider, {
+    // can never be nominated. Kernel-only: PQAccount guardians are hybrid
+    // ML-DSA keys inside the account config, so the PQ stack skips this.
+    if (aaStack === 'kernel') mountGuardianRoutes(provider, {
         ...(process.env.CITRATE_AA_GUARDIAN_RECOVERY
           ? { recoveryModule: process.env.CITRATE_AA_GUARDIAN_RECOVERY as `0x${string}` }
           : {}),
@@ -656,10 +677,12 @@ export async function createProvider(
     // EW-S1 WP-6: with the AA stack configured, every UUID-keyed user's
     // ID token carries their (counterfactual) smart-wallet address —
     // findAccount predicts it through this seam.
-    setWalletClaimsConfig({
-      factory: aaCfg.factory,
-      kernelImpl: aaCfg.kernelImpl,
-    });
+    if (aaStack === 'kernel') {
+      setWalletClaimsConfig({
+        factory: aaCfg.factory,
+        kernelImpl: aaCfg.kernelImpl,
+      });
+    }
   }
 
   // EW-S1 WP-4 slice B (item 12): admin-gated `bk_` bundler-API-key minting.
