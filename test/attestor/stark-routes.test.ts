@@ -9,8 +9,9 @@ import { createPublicClient, custom, encodeErrorResult, getAddress, parseAbi, ty
 import { AA_PERMIT_CLIENT_IDS } from '../../src/aa/aa-routes.js';
 import { AttestorHalted } from '../../src/attestor/attestor-client.js';
 import { SCOPE_KYC_INDIVIDUAL as KYC } from '../../src/attestor/registry-port.js';
-import { AttestorConfigError, REGISTRY_NONCE_KEY, userOpAttestorRegistry } from '../../src/attestor/registry-userop.js';
-import { STARK_COMMITMENT_PATH, mountStarkMembershipRoutes, parseStarkAttestorEnv } from '../../src/attestor/stark-routes.js';
+import { AttestorConfigError, REGISTRY_NONCE_KEY, probeCallFromAttestor, unknownCode, userOpAttestorRegistry } from '../../src/attestor/registry-userop.js';
+import { StarkAttestorMonitor, type AttestorAlert } from '../../src/attestor/stark-health.js';
+import { STARK_BODY_MAX_BYTES, STARK_COMMITMENT_PATH, mountStarkMembershipRoutes, parseStarkAttestorEnv } from '../../src/attestor/stark-routes.js';
 import { StarkRefused } from '../../src/attestor/stark-membership.js';
 import type { UserOpTransport } from '../../src/sbt/chain.js';
 import { mintNonceKey, userOpHash } from '../../src/sbt/userop.js';
@@ -65,6 +66,43 @@ describe('HTTP surface', () => {
   };
   const post = (url: string, body: unknown) =>
     fetch(`${url}${STARK_COMMITMENT_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  it('caps the request body at 4 KiB: a declared or streamed oversize body is 413 and never reaches the service', async () => {
+    const calls: unknown[] = [];
+    const svc = { status: async () => null, register: async (...a: unknown[]) => (calls.push(a), { status: 'queued' }) };
+    const s = await start(svc, async () => ({ accountId: 'ann', clientId: PERMITTED }));
+    const big = JSON.stringify({ commitment: A, pad: 'x'.repeat(STARK_BODY_MAX_BYTES) });
+    const r1 = await post(s.url, JSON.parse(big));
+    expect([r1.status, await r1.json()]).toEqual([413, { error: 'body_too_large', maxBytes: 4096 }]);
+    // Chunked (no content-length): counted while streaming.
+    const chunked = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (let i = 0; i < 8; i++) c.enqueue(new TextEncoder().encode('x'.repeat(1024)));
+        c.close();
+      },
+    });
+    const r2 = await fetch(`${s.url}${STARK_COMMITMENT_PATH}`, { method: 'POST', body: chunked, duplex: 'half' } as RequestInit);
+    expect(r2.status).toBe(413);
+    // Just under the cap still parses (the payload itself is ~120 bytes).
+    const under = await post(s.url, { commitment: A, pad: 'x'.repeat(STARK_BODY_MAX_BYTES - 200) });
+    expect(under.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    await s.close();
+  });
+
+  it('a halted attestor answers 503 attestor_halted and alerts once through the monitor', async () => {
+    const alerts: AttestorAlert[] = [];
+    const monitor = new StarkAttestorMonitor(async (a) => void alerts.push(a));
+    const svc = { status: async () => null, register: async () => { throw new AttestorHalted('diverged', 'x'); } };
+    const provider = fakeProvider('http://127.0.0.1', () => undefined);
+    mountStarkMembershipRoutes(provider as never, { service: svc as never, resolve: (async () => ({ accountId: 'ann', clientId: PERMITTED })) as never, monitor });
+    const s = await serve(provider);
+    expect((await post(s.url, { commitment: A })).status).toBe(503);
+    expect((await post(s.url, { commitment: A })).status).toBe(503);
+    expect(alerts).toEqual([expect.objectContaining({ state: 'halted', reason: 'diverged' })]);
+    expect(monitor.health()).toMatchObject({ state: 'halted', reason: 'diverged' });
+    await s.close();
+  });
 
   it('503 unconfigured, 401 without a token, 403 for another client', async () => {
     const none = await start(undefined, async () => null);
@@ -121,7 +159,7 @@ describe('registry adapter outcomes', () => {
   const TX = `0x${'ab'.repeat(32)}` as Hex;
 
   /** A JSON-RPC double for viem: chain id, fees, EntryPoint nonce, registry eth_call, receipts. */
-  function rpc(o: { chainId?: number; callError?: Hex; revertAfterSend?: Hex }) {
+  function rpc(o: { chainId?: number; callError?: Hex; revertAfterSend?: Hex; refuseContractCaller?: boolean; callResult?: Hex }) {
     const state = { sent: false, simulatedAt: [] as (string | undefined)[] };
     const client = createPublicClient({
       transport: custom({
@@ -134,9 +172,13 @@ describe('registry adapter outcomes', () => {
             const [tx, block] = (params ?? []) as [{ to: string }, string | undefined];
             if (getAddress(tx.to) === EP) return `0x${'00'.repeat(32)}`; // getNonce = 0
             state.simulatedAt.push(block);
+            if (o.refuseContractCaller) {
+              // What a Citrate node answers today (G-19): EIP-3607 applied to eth_call.
+              throw Object.assign(new Error('execution reverted: revm execution failed: Transaction(RejectCallerWithCode)'), { code: -32000 });
+            }
             const data = state.sent ? o.revertAfterSend : o.callError;
             if (data) throw Object.assign(new Error('execution reverted'), { code: 3, data });
-            return '0x';
+            return o.callResult ?? '0x';
           }
           if (method === 'eth_getTransactionReceipt') {
             return { blockNumber: '0x11', status: '0x1', logs: [], transactionHash: TX, blockHash: `0x${'cd'.repeat(32)}`, transactionIndex: '0x0', from: REGISTRY, to: EP, cumulativeGasUsed: '0x0', gasUsed: '0x0', logsBloom: `0x${'00'.repeat(256)}`, type: '0x2', effectiveGasPrice: '0x0', contractAddress: null };
@@ -182,6 +224,23 @@ describe('registry adapter outcomes', () => {
     const b = bundler(state, () => null);
     expect(await userOpAttestorRegistry(cfg, { client, transport: b, key }).submit(call)).toEqual({ kind: 'reverted', error: 'RootAlreadyUsed' });
     expect(b.ops).toBe(0);
+  });
+
+  it('G-19: a node refusing eth_call from the attestor account is a coded unknown; nothing is sent', async () => {
+    const { client, state } = rpc({ refuseContractCaller: true });
+    const b = bundler(state, () => null);
+    const out = await userOpAttestorRegistry(cfg, { client, transport: b, key }).submit(call);
+    expect(out).toMatchObject({ kind: 'unknown', code: 'eth_call_from_contract_refused', cause: expect.stringMatching(/RejectCallerWithCode/) });
+    expect(b.ops).toBe(0);
+  });
+
+  it('the boot probe names G-19, and passes on a node that accepts the call', async () => {
+    expect(await probeCallFromAttestor(rpc({ refuseContractCaller: true }).client, REGISTRY, cfg.attestor)).toMatchObject({ ok: false, code: 'eth_call_from_contract_refused' });
+    const ok = rpc({ callResult: `0x${'00'.repeat(31)}01` });
+    expect(await probeCallFromAttestor(ok.client, REGISTRY, cfg.attestor)).toEqual({ ok: true });
+    expect(unknownCode('revm execution failed: Transaction(RejectCallerWithCode)')).toBe('eth_call_from_contract_refused');
+    expect(unknownCode('reject transactions from senders with deployed code')).toBe('eth_call_from_contract_refused');
+    expect(unknownCode('timeout')).toBeUndefined();
   });
 
   it('a mined op is reported with its transaction hash', async () => {

@@ -33,7 +33,9 @@ type Fault =
   /** The call never reaches the chain; the client sees a timeout. */
   | 'lost'
   /** The call lands and the client sees it mined. */
-  | 'ok';
+  | 'ok'
+  /** The node refuses the pre-send eth_call from the attestor contract (G-19); nothing is sent. */
+  | 'call-from-contract-refused';
 
 interface ModelTree {
   state: TreeState;
@@ -160,6 +162,9 @@ export class AttestorRegistryModel {
         const fault = this.faults.shift() ?? 'ok';
         const txHash = `0x${(++this.tx).toString(16).padStart(64, '0')}` as Hex;
         if (fault === 'lost') return { kind: 'unknown', cause: 'timeout' };
+        if (fault === 'call-from-contract-refused') {
+          return { kind: 'unknown', cause: 'simulation failed: Transaction(RejectCallerWithCode)', code: 'eth_call_from_contract_refused' };
+        }
         try {
           this.execute(from, call);
         } catch (e) {

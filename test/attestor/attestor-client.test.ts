@@ -220,6 +220,18 @@ describe('retries and idempotency', () => {
     expect(r2.landed).toHaveLength(1);
   });
 
+  it('the node refusing eth_call from the attestor (G-19) gives up at once with the cause, no resend, no halt', async () => {
+    const { client, model, outbox, sleeps } = setup({ maxAttempts: 5 });
+    model.faults = ['call-from-contract-refused', 'call-from-contract-refused'];
+    await enqueueAll(client, [A, B]);
+    const r = await client.flush(KYC);
+    expect(r).toMatchObject({ gaveUp: true, landed: [], lastUnknown: { code: 'eth_call_from_contract_refused' } });
+    expect(model.sent).toHaveLength(1);
+    expect(sleeps).toHaveLength(0);
+    expect(client.haltReason).toBeUndefined();
+    expect((await outbox.pending(KYC)).adds).toHaveLength(2);
+  });
+
   it('a paused registry keeps every item pending without halting; the next flush lands', async () => {
     const { client, model, outbox } = setup();
     model.paused = true;
