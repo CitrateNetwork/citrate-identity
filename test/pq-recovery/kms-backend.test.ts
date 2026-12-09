@@ -166,6 +166,12 @@ describe('AwsKmsGuardianBackend requests', () => {
     for (const c of creates) {
       expect(c.body.KeyUsage).toBe('SIGN_VERIFY');
       expect(JSON.stringify(c.body.Tags)).toContain(acct);
+      // The owner's IAM policy (pq-recovery-kms) allows CreateKey, and every later use of the key,
+      // only with the tag purpose=citrate-pq-recovery (AWS_KMS_RECOVERY_SETUP step 4).
+      expect(c.body.Tags).toContainEqual({ TagKey: 'purpose', TagValue: 'citrate-pq-recovery' });
+      // ... and only single-region keys from AWS_KMS key material.
+      expect(c.body.MultiRegion).toBe(false);
+      expect(c.body.Origin).toBe('AWS_KMS');
       expect(c.url).toBe('https://kms.us-east-1.amazonaws.com/');
       expect(c.headers.authorization).toMatch(/^AWS4-HMAC-SHA256 Credential=ASIAROLEEXAMPLE\//);
     }
