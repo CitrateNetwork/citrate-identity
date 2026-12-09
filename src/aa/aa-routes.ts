@@ -464,10 +464,10 @@ function parseUserIdQuery(ctx: Ctx): Hex | null {
   return q as Hex;
 }
 
-async function readJsonBody(ctx: Ctx): Promise<Record<string, unknown> | null> {
+export async function readJsonBody(ctx: Ctx): Promise<Record<string, unknown> | null> {
   // panva exposes the koa context with a request.body usually set by
   // a body parser if mounted; otherwise we read raw.
-  const existing = (ctx.request as { body?: unknown }).body;
+  const existing = (ctx.request as { body?: unknown } | undefined)?.body;
   if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
     return existing as Record<string, unknown>;
   }

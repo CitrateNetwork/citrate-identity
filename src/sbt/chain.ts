@@ -58,6 +58,8 @@ const ACCOUNT_ABI = [
   { type: 'function', name: 'mode', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] },
 ] as const;
 
+/** MemberSBTv2.MODE_STARK: anonymous STARK proofs through 0x0131 (`../attestor/stark-routes.ts`). */
+export const MODE_STARK = 1;
 /** MemberSBTv2.MODE_ATTESTOR. */
 export const MODE_ATTESTOR = 2;
 /** AttestorRegistry.SCOPE_KYC_INDIVIDUAL. */

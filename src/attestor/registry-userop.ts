@@ -1,0 +1,255 @@
+/**
+ * AttestorRegistry (citrate-chain main, bytes-digest ABI) for the attestor client: reads over
+ * JSON-RPC (viem), writes as ERC-4337 v0.7 UserOps from the attestor's hybrid PQAccount
+ * (role:InitialAttestor), paymaster-sponsored through citrate-bundler (`../sbt/attestor-op.ts`).
+ * The registry authorises `commit` / `revoke` by msg.sender, which is the PQAccount executing
+ * `execute(registry, 0, commit|revoke(scope, bytes[] commitments, bytes newRoot))`.
+ *
+ * - Every send is simulated first as an eth_call from the attestor account, so a deterministic
+ *   revert comes back by name without spending sponsored gas.
+ * - Root posts use ONE EntryPoint nonce lane ({@link REGISTRY_NONCE_KEY}): each root builds on
+ *   the previous one, so they are sequential by construction, and they never share a lane with
+ *   the fallback mint (whose lanes are keyed by person tag).
+ * - Before every send the RPC's chain id is checked against the configured one.
+ * - The UserOp receipt decides mined / reverted; a timeout is `unknown` (the client then reads
+ *   the registry's logs and state to decide whether the batch landed).
+ *
+ * Sources of truth: contracts/src/identity/AttestorRegistry.sol, contracts/src/aa/pq/PQAccount.sol,
+ * lib/account-abstraction v0.7 EntryPoint (citrate-chain), citrate-bundler sponsor (#16, #18).
+ */
+
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  encodeFunctionData,
+  getAddress,
+  keccak256,
+  parseAbi,
+  toHex,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from 'viem';
+
+import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
+import { sendAttestorOp, type AttestorOpConfig } from '../sbt/attestor-op.js';
+import type { UserOpTransport } from '../sbt/chain.js';
+import { ACCOUNT_EXECUTE_ABI } from '../sbt/userop.js';
+import type {
+  AttestorRegistryPort,
+  RegistryCall,
+  RegistryRevert,
+  Scope,
+  SubmitOutcome,
+  TreeEvent,
+  TreeState,
+} from './registry-port.js';
+
+export const ATTESTOR_REGISTRY_ABI = parseAbi([
+  'function commit(uint8 scope, bytes[] commitments, bytes newRoot)',
+  'function revoke(uint8 scope, bytes[] commitments, bytes newRoot)',
+  'function isActive(address attestor) view returns (bool)',
+  'function hasScope(address attestor, uint8 scope) view returns (bool)',
+  'function commitmentRoot(address attestor, uint8 scope) view returns (bytes)',
+  'function commitmentCount(address attestor, uint8 scope) view returns (uint256)',
+  'function commitmentLog(address attestor, uint8 scope) view returns (bytes32)',
+  'function revocationCount(address attestor, uint8 scope) view returns (uint256)',
+  'function revocationLog(address attestor, uint8 scope) view returns (bytes32)',
+  'function rootStatus(address attestor, uint8 credScope, bytes root) view returns (bool known, uint64 supersededAt)',
+  'event CommitmentsAdded(address indexed attestor, uint8 indexed scope, uint256 firstIndex, bytes[] commitments, bytes newRoot, bytes32 log)',
+  'event CommitmentsRevoked(address indexed attestor, uint8 indexed scope, bytes[] commitments, bytes newRoot, bytes32 revLog)',
+  'error InvalidScope()',
+  'error InvalidFieldElement()',
+  'error EmptyBatch()',
+  'error NotActiveAttestor(address attestor)',
+  'error AttestorFrozen(address attestor)',
+  'error OutOfScope(address attestor, uint8 scope)',
+  'error AlreadyCommitted(bytes commitment)',
+  'error UnknownCommitment(bytes commitment)',
+  'error AlreadyRevoked(bytes commitment)',
+  'error RootAlreadyUsed(bytes root)',
+  'error NonzeroEmptyRoot(bytes root)',
+  'error NotSealed()',
+  'error ContractPaused(address target)',
+]);
+
+/** EntryPoint v0.7 nonce key of the root-post lane: the top 192 bits of keccak256 of its label. */
+export const REGISTRY_NONCE_KEY = BigInt(keccak256(toHex('citrate-identity/attestor-registry/v1'))) >> 64n;
+
+const ENTRY_POINT_NONCE_ABI = parseAbi(['function getNonce(address sender, uint192 key) view returns (uint256)']);
+
+const KNOWN_REVERTS: ReadonlySet<string> = new Set<RegistryRevert>([
+  'NotActiveAttestor',
+  'AttestorFrozen',
+  'OutOfScope',
+  'InvalidScope',
+  'InvalidFieldElement',
+  'EmptyBatch',
+  'AlreadyCommitted',
+  'UnknownCommitment',
+  'AlreadyRevoked',
+  'RootAlreadyUsed',
+  'NonzeroEmptyRoot',
+  'NotSealed',
+  'ContractPaused',
+]);
+
+export class AttestorConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AttestorConfigError';
+  }
+}
+
+export interface RegistryUserOpConfig extends AttestorOpConfig {
+  registry: Address;
+  /** First block to read registry events from (the genesis: 0). */
+  fromBlock: bigint;
+  /** Block span per eth_getLogs request. */
+  logSpan?: bigint;
+  /** How long to wait for a UserOp receipt before reporting `unknown`. */
+  receiptTimeoutMs?: number;
+  receiptPollMs?: number;
+}
+
+export function userOpAttestorRegistry(
+  cfg: RegistryUserOpConfig,
+  deps: {
+    client: PublicClient;
+    transport: UserOpTransport;
+    key: AttestorKeyBackend;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  },
+): AttestorRegistryPort {
+  const { client: pub, transport, key } = deps;
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const address = getAddress(cfg.registry);
+  const attestor = getAddress(cfg.attestor);
+  const span = cfg.logSpan ?? 10_000n;
+  const read = <T>(functionName: string, args: readonly unknown[], blockNumber?: bigint) =>
+    pub.readContract({ address, abi: ATTESTOR_REGISTRY_ABI, functionName, args, ...(blockNumber !== undefined ? { blockNumber } : {}) } as never) as Promise<T>;
+  const chain = {
+    getNonce: (sender: Address, k: bigint) =>
+      pub.readContract({ address: getAddress(cfg.entryPoint), abi: ENTRY_POINT_NONCE_ABI, functionName: 'getNonce', args: [sender, k] }),
+    async fees() {
+      const f = await pub.estimateFeesPerGas();
+      return { maxFeePerGas: f.maxFeePerGas ?? 0n, maxPriorityFeePerGas: f.maxPriorityFeePerGas ?? 0n };
+    },
+  };
+
+  const callOf = (call: RegistryCall) =>
+    ({
+      address,
+      abi: ATTESTOR_REGISTRY_ABI,
+      functionName: call.fn,
+      args: [call.scope, call.commitments, call.newRoot],
+      account: attestor,
+    }) as const;
+
+  async function simulate(call: RegistryCall, blockNumber?: bigint): Promise<RegistryRevert | 'ok' | { failed: string }> {
+    try {
+      await pub.simulateContract({ ...callOf(call), ...(blockNumber !== undefined ? { blockNumber } : {}) } as never);
+      return 'ok';
+    } catch (e) {
+      return revertName(e) ?? { failed: shortCause(e) };
+    }
+  }
+
+  return {
+    isActive: (a) => read<boolean>('isActive', [a]),
+    hasScope: (a, scope) => read<boolean>('hasScope', [a, scope]),
+    async treeState(a: Address, scope: Scope): Promise<TreeState> {
+      const blockNumber = await pub.getBlockNumber({ cacheTime: 0 });
+      const at = <T>(fn: string) => read<T>(fn, [a, scope], blockNumber);
+      const [root, count, log, revoked, revLog] = await Promise.all([
+        at<Hex>('commitmentRoot'),
+        at<bigint>('commitmentCount'),
+        at<Hex>('commitmentLog'),
+        at<bigint>('revocationCount'),
+        at<Hex>('revocationLog'),
+      ]);
+      return { root: root.toLowerCase() as Hex, count, log, revoked, revLog };
+    },
+    async rootKnown(a, scope, root) {
+      const [known] = await read<readonly [boolean, bigint]>('rootStatus', [a, scope, root]);
+      return known;
+    },
+    async history(a: Address, scope: Scope): Promise<TreeEvent[]> {
+      const head = await pub.getBlockNumber({ cacheTime: 0 });
+      const out: { e: TreeEvent; block: bigint; index: number }[] = [];
+      for (let from = cfg.fromBlock; from <= head; from += span) {
+        const to = from + span - 1n < head ? from + span - 1n : head;
+        const logs = await pub.getContractEvents({ address, abi: ATTESTOR_REGISTRY_ABI, args: { attestor: a, scope }, fromBlock: from, toBlock: to, strict: true });
+        for (const l of logs) {
+          const lower = (xs: readonly Hex[]) => xs.map((x) => x.toLowerCase() as Hex);
+          const e: TreeEvent =
+            l.eventName === 'CommitmentsAdded'
+              ? { kind: 'added', firstIndex: l.args.firstIndex, commitments: lower(l.args.commitments), newRoot: l.args.newRoot.toLowerCase() as Hex, log: l.args.log }
+              : { kind: 'revoked', commitments: lower(l.args.commitments), newRoot: l.args.newRoot.toLowerCase() as Hex, revLog: l.args.revLog };
+          out.push({ e, block: l.blockNumber, index: l.logIndex });
+        }
+      }
+      out.sort((x, y) => (x.block === y.block ? x.index - y.index : x.block < y.block ? -1 : 1));
+      return out.map((x) => x.e);
+    },
+    async submit(call: RegistryCall): Promise<SubmitOutcome> {
+      const id = await pub.getChainId();
+      if (id !== cfg.chainId) throw new AttestorConfigError(`RPC chain id ${id} is not the configured chain id ${cfg.chainId}`);
+      const pre = await simulate(call);
+      if (typeof pre === 'object') return { kind: 'unknown', cause: `simulation failed: ${pre.failed}` };
+      if (pre !== 'ok') return { kind: 'reverted', error: pre };
+
+      const inner = encodeFunctionData({ abi: ATTESTOR_REGISTRY_ABI, functionName: call.fn, args: [call.scope, call.commitments, call.newRoot] });
+      const callData = encodeFunctionData({ abi: ACCOUNT_EXECUTE_ABI, functionName: 'execute', args: [address, 0n, inner] });
+      let opHash: Hex;
+      try {
+        opHash = await sendAttestorOp({ config: cfg, chain, transport, key }, callData, REGISTRY_NONCE_KEY);
+      } catch (e) {
+        return { kind: 'unknown', cause: `send failed: ${shortCause(e)}` };
+      }
+
+      const deadline = now() + (cfg.receiptTimeoutMs ?? 120_000);
+      for (;;) {
+        let rc;
+        try {
+          rc = await transport.receipt(opHash);
+        } catch (e) {
+          rc = undefined;
+          if (now() >= deadline) return { kind: 'unknown', cause: `receipt: ${shortCause(e)}` };
+        }
+        if (rc) {
+          if (rc.success) return { kind: 'mined', txHash: rc.txHash };
+          // The account's call reverted inside handleOps: name it against the state it saw.
+          try {
+            const tx = await pub.getTransactionReceipt({ hash: rc.txHash });
+            const why = await simulate(call, tx.blockNumber - 1n);
+            return { kind: 'reverted', error: typeof why === 'string' && why !== 'ok' ? why : 'Unknown', txHash: rc.txHash };
+          } catch {
+            return { kind: 'reverted', error: 'Unknown', txHash: rc.txHash };
+          }
+        }
+        if (now() >= deadline) return { kind: 'unknown', cause: 'receipt timeout' };
+        await sleep(cfg.receiptPollMs ?? 2_000);
+      }
+    },
+  };
+}
+
+/** The AttestorRegistry custom error name inside a viem error, if any. */
+export function revertName(e: unknown): RegistryRevert | undefined {
+  if (!(e instanceof BaseError)) return undefined;
+  const r = e.walk((x) => x instanceof ContractFunctionRevertedError);
+  if (r instanceof ContractFunctionRevertedError) {
+    const n = r.data?.errorName;
+    if (n && KNOWN_REVERTS.has(n)) return n as RegistryRevert;
+    return 'Unknown';
+  }
+  return undefined;
+}
+
+function shortCause(e: unknown): string {
+  if (e instanceof BaseError) return e.shortMessage;
+  return e instanceof Error ? e.message : String(e);
+}

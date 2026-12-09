@@ -1,34 +1,37 @@
 /**
- * TOK1B I2-3: the attestor client. It publishes the attestor's identity commitments to
- * AttestorRegistry (citrate-chain#521) in batches, and revokes by zeroing the leaf and
- * posting the new root (Semaphore v4 revocation by leaf removal, owner 2026-11-30 05:20Z Q15).
+ * The attestor client (TOK1B I2-3, B21 STARK model). It publishes the attestor's member
+ * commitments to AttestorRegistry in batches, and revokes by zeroing the leaf and posting the
+ * new root. Commitments and roots are 48-byte Poseidon2-KoalaBear digests (`stark-tree.ts`, the
+ * tree AIR_MEMBERSHIP_V2 proves against through precompile 0x0131).
  *
- * Planset: TOK1B 05 ID-S2 I2-3; 02 section 2.2. Contract rules it must live with:
+ * Contract rules it must live with (citrate-chain main, AttestorRegistry.sol):
  *   - each root can be posted ONCE (`RootAlreadyUsed`), so a retry never reposts an old root;
- *   - a removed attestor is FROZEN (`NotActiveAttestor`): the client halts and keeps every
- *     pending item, it never retries into a frozen registry entry;
+ *   - a removed or guardian-frozen attestor cannot commit (`NotActiveAttestor`,
+ *     `AttestorFrozen`): the client halts and keeps every pending item;
+ *   - revoking the last live leaf posts the zero digest (the empty tree, never a known root);
+ *   - `commit` is the contract's named pause target: while paused, the client keeps its items
+ *     and tries again on the next flush (no halt);
  *   - the registry keeps keccak chains over every added and every revoked commitment. After
- *     any send, whatever the transport said, the client reads the chain state and compares
- *     it with the state its batch must produce. Equal means landed (so a lost receipt, a
- *     resend or a crash between send and record is idempotent); unchanged means retry;
- *     anything else means another writer moved the tree, and the client rebuilds its mirror
- *     from the chain log before planning again.
+ *     any send, whatever the transport said, the client reads the chain state and compares it
+ *     with the state its batch must produce. Equal means landed (so a lost receipt, a resend or
+ *     a crash between send and record is idempotent); unchanged means retry; anything else
+ *     means another writer moved the tree, and the client rebuilds its mirror from the chain
+ *     log before planning again.
  *
- * The mirror is rebuilt from `CommitmentsAdded` / `CommitmentsRevoked` and every posted root
- * is recomputed. A root that does not reproduce halts the client (`diverged`): that is the
- * off-chain check the registry's trust model relies on (fabricated root re-including a
+ * The mirror is rebuilt from `CommitmentsAdded` / `CommitmentsRevoked` and every posted root is
+ * recomputed. A root that does not reproduce halts the client (`diverged`): that is the
+ * off-chain check the registry's trust model relies on (a fabricated root re-including a
  * revoked leaf).
  *
- * Signing is by key reference only (`attestor-signer.ts`). {@link AttestorClient.create} is
- * the only constructor path: with no key provisioned it throws, so nothing is ever sent.
+ * The registry port carries the sender (the attestor's hybrid PQAccount, UserOps only;
+ * `registry-userop.ts`). {@link AttestorClient.create} refuses to build without a durable outbox.
  *
- * Data: commitments are hiding Semaphore identity commitments (public on chain anyway). This
- * module stores and reports nothing else, and never logs.
+ * Data: commitments are hiding member commitments (public on chain anyway). This module stores
+ * and reports nothing else, and never logs.
  */
 
-import type { Address } from 'viem';
-import { LeanIMT, TreeError, requireField } from './lean-imt.js';
-import { resolveAttestorSigner, type AttestorSigner, type AttestorSigningBackend } from './attestor-signer.js';
+import { getAddress, type Address, type Hex } from 'viem';
+import { StarkTree, TreeError, canonicalCommitment, isZeroDigest, ZERO_DIGEST, type StarkPath } from './stark-tree.js';
 import {
   ZERO_LOG,
   logChain,
@@ -42,7 +45,7 @@ import {
 } from './registry-port.js';
 
 export type HaltReason =
-  /** The attestor is removed or lost the scope: the registry freezes it. */
+  /** The attestor is removed, frozen or lost the scope. */
   | 'frozen'
   /** The chain log does not reproduce (a posted root or log does not match the mirror). */
   | 'diverged'
@@ -59,39 +62,47 @@ export class AttestorHalted extends Error {
 }
 
 /**
- * Durable queue of work not yet on chain. Production injects a durable store (Postgres,
- * follow-up); {@link MemoryOutbox} is for tests and is never a default.
+ * Durable queue of work not yet on chain. Production uses {@link PgAttestorOutbox}
+ * (`outbox-pg.ts`); {@link MemoryOutbox} is for tests and is never a default.
  */
 export interface AttestorOutbox {
-  pending(scope: Scope): Promise<{ adds: bigint[]; revokes: bigint[] }>;
-  add(scope: Scope, fn: RegistryCall['fn'], commitment: bigint): Promise<void>;
-  remove(scope: Scope, fn: RegistryCall['fn'], commitments: readonly bigint[]): Promise<void>;
+  pending(scope: Scope): Promise<{ adds: Hex[]; revokes: Hex[] }>;
+  add(scope: Scope, fn: RegistryCall['fn'], commitment: Hex): Promise<void>;
+  remove(scope: Scope, fn: RegistryCall['fn'], commitments: readonly Hex[]): Promise<void>;
+  /** Enqueue time (ms) of the oldest pending item of `fn`, if any (root cadence). */
+  oldest(scope: Scope, fn: RegistryCall['fn']): Promise<number | undefined>;
 }
 
 export class MemoryOutbox implements AttestorOutbox {
-  private readonly q = new Map<string, Set<bigint>>();
-  private set(scope: Scope, fn: RegistryCall['fn']): Set<bigint> {
+  private readonly q = new Map<string, Map<Hex, number>>();
+  constructor(private readonly now: () => number = Date.now) {}
+  private set(scope: Scope, fn: RegistryCall['fn']): Map<Hex, number> {
     const k = `${scope}:${fn}`;
     let s = this.q.get(k);
-    if (!s) this.q.set(k, (s = new Set()));
+    if (!s) this.q.set(k, (s = new Map()));
     return s;
   }
   async pending(scope: Scope) {
-    return { adds: [...this.set(scope, 'commit')], revokes: [...this.set(scope, 'revoke')] };
+    return { adds: [...this.set(scope, 'commit').keys()], revokes: [...this.set(scope, 'revoke').keys()] };
   }
-  async add(scope: Scope, fn: RegistryCall['fn'], c: bigint) {
-    this.set(scope, fn).add(c);
+  async add(scope: Scope, fn: RegistryCall['fn'], c: Hex) {
+    const s = this.set(scope, fn);
+    if (!s.has(c)) s.set(c, this.now());
   }
-  async remove(scope: Scope, fn: RegistryCall['fn'], cs: readonly bigint[]) {
+  async remove(scope: Scope, fn: RegistryCall['fn'], cs: readonly Hex[]) {
     const s = this.set(scope, fn);
     for (const c of cs) s.delete(c);
+  }
+  async oldest(scope: Scope, fn: RegistryCall['fn']) {
+    const ts = [...this.set(scope, fn).values()];
+    return ts.length ? Math.min(...ts) : undefined;
   }
 }
 
 export interface LandedBatch {
   fn: RegistryCall['fn'];
   size: number;
-  newRoot: bigint;
+  newRoot: Hex;
   txHash?: string;
   attempts: number;
 }
@@ -100,15 +111,21 @@ export interface FlushReport {
   scope: Scope;
   landed: LandedBatch[];
   /** Dropped as already done on chain, cancelled, or revocations of unknown commitments. */
-  dropped: { commitment: bigint; reason: 'already-on-chain' | 'already-revoked' | 'cancelled' | 'unknown-commitment' }[];
-  /** Kept pending: revoking the only leaf would post root 0, which the registry refuses. */
-  blocked: { commitment: bigint; reason: 'sole-leaf' }[];
+  dropped: { commitment: Hex; reason: 'already-on-chain' | 'already-revoked' | 'cancelled' | 'unknown-commitment' }[];
   /** Kept pending: the retry budget ran out with the chain unchanged. */
   gaveUp: boolean;
+  /** Kept pending: the registry is paused or not sealed yet (no halt; the next flush retries). */
+  paused: boolean;
 }
 
+/** Where a commitment stands in the attestor's tree, as the chain says right now. */
+export type CommitmentStatus =
+  | { state: 'absent' }
+  | { state: 'revoked'; index: number }
+  | { state: 'live'; index: number; root: Hex; path: StarkPath };
+
 export interface AttestorClientOptions {
-  /** Upper bound on commitments per transaction. */
+  /** Upper bound on commitments per UserOp. */
   maxBatch?: number;
   /** Sends per batch before giving up for this flush (items stay pending). */
   maxAttempts?: number;
@@ -118,12 +135,17 @@ export interface AttestorClientOptions {
 }
 
 interface Mirror {
-  tree: LeanIMT;
+  tree: StarkTree;
   state: TreeState;
 }
 
-const EMPTY: TreeState = { root: 0n, count: 0n, log: ZERO_LOG, revoked: 0n, revLog: ZERO_LOG };
+/** Most commitments one UserOp carries: 64 x 128 bytes of calldata stays far under the sponsor's 16 KiB cap. */
+export const MAX_BATCH_CEILING = 64;
+
+const EMPTY: TreeState = { root: ZERO_DIGEST, count: 0n, log: ZERO_LOG, revoked: 0n, revLog: ZERO_LOG };
 const RETRYABLE: ReadonlySet<RegistryRevert> = new Set(['AlreadyCommitted', 'AlreadyRevoked', 'RootAlreadyUsed', 'UnknownCommitment']);
+const FROZEN: ReadonlySet<RegistryRevert> = new Set(['NotActiveAttestor', 'AttestorFrozen', 'OutOfScope']);
+const PAUSED: ReadonlySet<RegistryRevert> = new Set(['ContractPaused', 'NotSealed']);
 
 export class AttestorClient {
   private readonly mirrors = new Map<Scope, Mirror>();
@@ -140,34 +162,31 @@ export class AttestorClient {
     private readonly outbox: AttestorOutbox,
     opts: AttestorClientOptions,
   ) {
-    this.maxBatch = opts.maxBatch ?? 256;
+    this.maxBatch = opts.maxBatch ?? 32;
     this.maxAttempts = opts.maxAttempts ?? 5;
     this.backoffMs = opts.backoffMs ?? ((n) => Math.min(60_000, 1_000 * 2 ** (n - 2)));
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    if (!Number.isInteger(this.maxBatch) || this.maxBatch < 1) throw new RangeError('maxBatch must be a positive integer');
+    if (!Number.isInteger(this.maxBatch) || this.maxBatch < 1 || this.maxBatch > MAX_BATCH_CEILING) {
+      throw new RangeError(`maxBatch must be an integer in 1..${MAX_BATCH_CEILING}`);
+    }
     if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) throw new RangeError('maxAttempts must be a positive integer');
   }
 
   /**
-   * The only way to build a client. Resolves the signer by reference (fails closed with no
-   * key provisioned) and hands it to `registryFor`, so the registry port can only ever send
-   * from the governed-in attestor key.
+   * The only way to build a client. `registry` sends as `attestor` (the governed-in attestor
+   * account); `outbox` must be durable in production (pending revocations live there).
    */
-  static async create(
-    env: NodeJS.ProcessEnv,
-    deps: {
-      backend?: AttestorSigningBackend;
-      registryFor: (signer: AttestorSigner) => AttestorRegistryPort;
-      /** Required: a durable store in production. Pending revocations live here until they land. */
-      outbox: AttestorOutbox;
-      options?: AttestorClientOptions;
-    },
-  ): Promise<AttestorClient> {
+  static create(deps: {
+    attestor: Address;
+    registry: AttestorRegistryPort;
+    outbox: AttestorOutbox;
+    options?: AttestorClientOptions;
+  }): AttestorClient {
     if (!deps.outbox) {
       throw new TypeError('AttestorClient.create needs an outbox (a durable store in production); refusing a silent in-memory default');
     }
-    const signer = await resolveAttestorSigner(env, { backend: deps.backend });
-    return new AttestorClient(signer.address, deps.registryFor(signer), deps.outbox, deps.options ?? {});
+    if (!deps.registry) throw new TypeError('AttestorClient.create needs a registry port');
+    return new AttestorClient(getAddress(deps.attestor), deps.registry, deps.outbox, deps.options ?? {});
   }
 
   get haltReason(): HaltReason | undefined {
@@ -175,17 +194,15 @@ export class AttestorClient {
   }
 
   /** Queues a commitment for the next batch. Idempotent. */
-  async enqueueCommit(scope: Scope, commitment: bigint): Promise<void> {
+  async enqueueCommit(scope: Scope, commitment: Hex): Promise<void> {
     this.assertLive();
-    fieldOrThrow(commitment);
-    await this.outbox.add(scope, 'commit', commitment);
+    await this.outbox.add(scope, 'commit', commitmentOrThrow(commitment));
   }
 
   /** Queues a revocation (leaf removal). Idempotent. */
-  async enqueueRevoke(scope: Scope, commitment: bigint): Promise<void> {
+  async enqueueRevoke(scope: Scope, commitment: Hex): Promise<void> {
     this.assertLive();
-    fieldOrThrow(commitment);
-    await this.outbox.add(scope, 'revoke', commitment);
+    await this.outbox.add(scope, 'revoke', commitmentOrThrow(commitment));
   }
 
   /** Rebuilds the mirror from the chain log and checks every posted root. */
@@ -193,6 +210,23 @@ export class AttestorClient {
     await this.serial(async () => {
       this.assertLive();
       await this.rebuild(scope);
+    });
+  }
+
+  /**
+   * Where `commitment` stands in the chain's current tree; for a live leaf, its path against
+   * the root the registry holds now (what the member proves against).
+   */
+  async status(scope: Scope, commitment: Hex): Promise<CommitmentStatus> {
+    const c = commitmentOrThrow(commitment);
+    return this.serial(async () => {
+      this.assertLive();
+      await this.ensureMirror(scope);
+      const { tree, state } = this.mirrors.get(scope)!;
+      const at = tree.indexOf(c);
+      if (at < 0) return { state: 'absent' };
+      if (tree.isRevoked(at)) return { state: 'revoked', index: at };
+      return { state: 'live', index: at, root: state.root, path: tree.path(at) };
     });
   }
 
@@ -205,7 +239,7 @@ export class AttestorClient {
 
   private async flushLocked(scope: Scope): Promise<FlushReport> {
     this.assertLive();
-    const report: FlushReport = { scope, landed: [], dropped: [], blocked: [], gaveUp: false };
+    const report: FlushReport = { scope, landed: [], dropped: [], gaveUp: false, paused: false };
     await this.preflight(scope);
     await this.ensureMirror(scope);
 
@@ -213,22 +247,20 @@ export class AttestorClient {
       const { adds, revokes } = await this.normalise(scope, report);
       if (adds.length === 0 && revokes.length === 0) return report;
 
-      const mirror = this.mirrors.get(scope)!;
-      // Revocations first (they count against the revocation time limit), unless revoking
-      // would empty a one-leaf tree to root 0: then additions go first.
-      const revokeFirst = !(mirror.tree.size === 1 && adds.length > 0 && revokes.length > 0);
-      const phases: [RegistryCall['fn'], bigint[]][] = revokeFirst
-        ? [['revoke', revokes], ['commit', adds]]
-        : [['commit', adds], ['revoke', revokes]];
-
+      // Revocations first: they count against the revocation time limit (INV-W1 / INV-I7).
+      const phases: [RegistryCall['fn'], Hex[]][] = [
+        ['revoke', revokes],
+        ['commit', adds],
+      ];
       let replan = false;
       for (const [fn, items] of phases) {
         for (let i = 0; i < items.length && !replan; i += this.maxBatch) {
           const batch = items.slice(i, i + this.maxBatch);
           const r = await this.sendBatch(scope, fn, batch, report);
           if (r === 'replan') replan = true;
-          if (r === 'gave-up') {
-            report.gaveUp = true;
+          if (r === 'gave-up' || r === 'paused') {
+            report.gaveUp = r === 'gave-up';
+            report.paused = r === 'paused';
             return report;
           }
         }
@@ -240,20 +272,20 @@ export class AttestorClient {
     return report;
   }
 
-  /** Drops what the chain already reflects; cancels add+revoke pairs; finds sole-leaf blocks. */
-  private async normalise(scope: Scope, report: FlushReport): Promise<{ adds: bigint[]; revokes: bigint[] }> {
+  /** Drops what the chain already reflects and cancels add + revoke pairs not yet published. */
+  private async normalise(scope: Scope, report: FlushReport): Promise<{ adds: Hex[]; revokes: Hex[] }> {
     const { tree } = this.mirrors.get(scope)!;
     const p = await this.outbox.pending(scope);
     const pendingAdds = new Set(p.adds);
-    const adds: bigint[] = [];
-    const revokes: bigint[] = [];
-    const doneAdds: bigint[] = [];
-    const doneRevokes: bigint[] = [];
+    const adds: Hex[] = [];
+    const revokes: Hex[] = [];
+    const doneAdds: Hex[] = [];
+    const doneRevokes: Hex[] = [];
 
     for (const c of p.revokes) {
       const at = tree.indexOf(c);
       if (at >= 0) {
-        if (tree.leaf(at) === 0n) {
+        if (tree.isRevoked(at)) {
           doneRevokes.push(c);
           report.dropped.push({ commitment: c, reason: 'already-revoked' });
         } else revokes.push(c);
@@ -277,32 +309,22 @@ export class AttestorClient {
     }
     if (doneAdds.length) await this.outbox.remove(scope, 'commit', doneAdds);
     if (doneRevokes.length) await this.outbox.remove(scope, 'revoke', doneRevokes);
-
-    // A one-leaf tree whose leaf is revoked with nothing to add would post root 0.
-    if (adds.length === 0 && tree.size === 1 && revokes.length === 1) {
-      report.blocked.push({ commitment: revokes[0]!, reason: 'sole-leaf' });
-      revokes.length = 0;
-    }
     return { adds, revokes };
   }
 
   private async sendBatch(
     scope: Scope,
     fn: RegistryCall['fn'],
-    batch: bigint[],
+    batch: Hex[],
     report: FlushReport,
-  ): Promise<'landed' | 'replan' | 'gave-up'> {
+  ): Promise<'landed' | 'replan' | 'gave-up' | 'paused'> {
     const mirror = this.mirrors.get(scope)!;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       if (attempt > 1) await this.sleep(this.backoffMs(attempt));
       const pre = mirror.state;
       const mark = mirror.tree.mark();
       const expected = apply(mirror.tree, pre, fn, batch);
-      if (expected.root === 0n) {
-        mirror.tree.rollback(mark);
-        throw this.halt('rejected', 'batch would post root 0');
-      }
-      if (await this.registry.rootKnown(this.attestor, scope, expected.root)) {
+      if (!isZeroDigest(expected.root) && (await this.registry.rootKnown(this.attestor, scope, expected.root))) {
         mirror.tree.rollback(mark);
         throw this.halt('root-reused', `root ${expected.root} was already posted`);
       }
@@ -319,18 +341,12 @@ export class AttestorClient {
         mirror.tree.commit();
         mirror.state = expected;
         await this.outbox.remove(scope, fn, batch);
-        report.landed.push({
-          fn,
-          size: batch.length,
-          newRoot: expected.root,
-          txHash: outcome.txHash,
-          attempts: attempt,
-        });
+        report.landed.push({ fn, size: batch.length, newRoot: expected.root, txHash: outcome.txHash, attempts: attempt });
         return 'landed';
       }
       mirror.tree.rollback(mark);
 
-      if (outcome.kind === 'reverted' && (outcome.error === 'NotActiveAttestor' || outcome.error === 'OutOfScope')) {
+      if (outcome.kind === 'reverted' && FROZEN.has(outcome.error)) {
         throw this.halt('frozen', `registry refused ${fn}: ${outcome.error}`);
       }
       if (!sameTree(chain, pre)) {
@@ -339,6 +355,7 @@ export class AttestorClient {
         await this.rebuild(scope);
         return 'replan';
       }
+      if (outcome.kind === 'reverted' && PAUSED.has(outcome.error)) return 'paused';
       if (outcome.kind === 'mined') throw this.halt('diverged', `${fn} mined but the tree state did not change`);
       if (outcome.kind === 'reverted' && !RETRYABLE.has(outcome.error)) {
         throw this.halt('rejected', `registry refused ${fn}: ${outcome.error}`);
@@ -359,7 +376,7 @@ export class AttestorClient {
       this.registry.hasScope(this.attestor, scope),
     ]);
     if (!active) throw this.halt('frozen', 'attestor is not active in AttestorRegistry');
-    if (!scoped) throw this.halt('frozen', `attestor does not hold scope ${scope}`);
+    if (!scoped) throw this.halt('frozen', `attestor does not hold scope ${scope} (or is frozen)`);
   }
 
   private async ensureMirror(scope: Scope): Promise<void> {
@@ -373,7 +390,7 @@ export class AttestorClient {
     // before the mismatch counts as divergence.
     for (let pass = 0; ; pass++) {
       const events = await this.registry.history(this.attestor, scope);
-      let tree: LeanIMT;
+      let tree: StarkTree;
       let state: TreeState;
       try {
         ({ tree, state } = replay(events));
@@ -410,38 +427,45 @@ export class AttestorClient {
 }
 
 /** Rebuilds the tree from the chain log, recomputing and checking every posted root and log. */
-export function replay(events: readonly TreeEvent[]): { tree: LeanIMT; state: TreeState } {
-  const tree = new LeanIMT();
+export function replay(events: readonly TreeEvent[]): { tree: StarkTree; state: TreeState } {
+  const tree = new StarkTree();
   let state = EMPTY;
   for (const e of events) {
+    const cs = e.commitments.map((c) => {
+      const k = canonicalCommitment(c);
+      if (!k) throw new TreeError('the log holds a non-canonical commitment');
+      return k;
+    });
     if (e.kind === 'added') {
       if (e.firstIndex !== BigInt(tree.size)) throw new TreeError('added batch index gap');
-      state = apply(tree, state, 'commit', e.commitments);
-      if (state.log !== e.log) throw new TreeError('commitment log does not reproduce');
+      state = apply(tree, state, 'commit', cs);
+      if (state.log.toLowerCase() !== e.log.toLowerCase()) throw new TreeError('commitment log does not reproduce');
     } else {
-      state = apply(tree, state, 'revoke', e.commitments);
-      if (state.revLog !== e.revLog) throw new TreeError('revocation log does not reproduce');
+      state = apply(tree, state, 'revoke', cs);
+      if (state.revLog.toLowerCase() !== e.revLog.toLowerCase()) throw new TreeError('revocation log does not reproduce');
     }
-    if (state.root !== e.newRoot) throw new TreeError(`posted root ${e.newRoot} does not reproduce`);
+    if (state.root !== e.newRoot.toLowerCase()) throw new TreeError(`posted root ${e.newRoot} does not reproduce`);
     tree.commit();
   }
   return { tree, state };
 }
 
 /** Applies a batch to the tree and returns the registry state it must produce. */
-function apply(tree: LeanIMT, s: TreeState, fn: RegistryCall['fn'], cs: readonly bigint[]): TreeState {
+function apply(tree: StarkTree, s: TreeState, fn: RegistryCall['fn'], cs: readonly Hex[]): TreeState {
   if (fn === 'commit') {
-    for (const c of cs) tree.insert(c);
-    return { ...s, root: tree.root, count: s.count + BigInt(cs.length), log: logChain(s.log, cs) };
+    tree.insertMany(cs);
+    return { ...s, root: tree.registryRoot, count: s.count + BigInt(cs.length), log: logChain(s.log, cs) };
   }
   for (const c of cs) {
     const at = tree.indexOf(c);
     if (at < 0) throw new TreeError('revocation of a commitment not in the tree');
     tree.zero(at);
   }
-  return { ...s, root: tree.root, revoked: s.revoked + BigInt(cs.length), revLog: logChain(s.revLog, cs) };
+  return { ...s, root: tree.registryRoot, revoked: s.revoked + BigInt(cs.length), revLog: logChain(s.revLog, cs) };
 }
 
-function fieldOrThrow(c: bigint): void {
-  requireField(c);
+function commitmentOrThrow(c: Hex): Hex {
+  const k = canonicalCommitment(c);
+  if (!k) throw new TreeError('not a canonical non-zero 48-byte commitment');
+  return k;
 }
