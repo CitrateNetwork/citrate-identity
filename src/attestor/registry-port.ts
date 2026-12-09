@@ -64,7 +64,14 @@ export type SubmitOutcome =
   | { kind: 'mined'; txHash: Hex }
   | { kind: 'reverted'; error: RegistryRevert; txHash?: Hex }
   /** Timeout, dropped connection, replaced or unknown operation: it may or may not land. */
-  | { kind: 'unknown'; txHash?: Hex; cause: string };
+  | { kind: 'unknown'; txHash?: Hex; cause: string; code?: UnknownCode };
+
+/**
+ * A known cause of an `unknown` outcome that retrying will not fix by itself.
+ * `eth_call_from_contract_refused`: the node refuses an eth_call whose `from` has code (EIP-3607
+ * applied to eth_call, `RejectCallerWithCode`; G-19, fixed in the node). Nothing was sent.
+ */
+export type UnknownCode = 'eth_call_from_contract_refused';
 
 export interface AttestorRegistryPort {
   isActive(attestor: Address): Promise<boolean>;

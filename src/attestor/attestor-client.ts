@@ -42,6 +42,7 @@ import {
   type Scope,
   type TreeEvent,
   type TreeState,
+  type UnknownCode,
 } from './registry-port.js';
 
 export type HaltReason =
@@ -116,6 +117,8 @@ export interface FlushReport {
   gaveUp: boolean;
   /** Kept pending: the registry is paused or not sealed yet (no halt; the next flush retries). */
   paused: boolean;
+  /** Why the last send of a batch that did not land was inconclusive (set when `gaveUp`). */
+  lastUnknown?: { cause: string; code?: UnknownCode };
 }
 
 /** Where a commitment stands in the attestor's tree, as the chain says right now. */
@@ -330,6 +333,7 @@ export class AttestorClient {
       }
 
       const outcome = await this.registry.submit({ fn, scope, commitments: batch, newRoot: expected.root });
+      if (outcome.kind === 'unknown') report.lastUnknown = { cause: outcome.cause, ...(outcome.code ? { code: outcome.code } : {}) };
       let chain = await this.registry.treeState(this.attestor, scope);
       if (outcome.kind === 'mined' && sameTree(chain, pre)) {
         // A mined receipt with an unchanged read: the RPC may serve a lagging node. Re-read once.
@@ -365,7 +369,9 @@ export class AttestorClient {
         await this.rebuild(scope);
         return 'replan';
       }
-      // 'unknown' with the chain unchanged: safe to resend the same batch and root.
+      // 'unknown' with the chain unchanged: safe to resend the same batch and root, unless the
+      // cause is one a resend cannot fix (the node refusing the simulation): stop for this flush.
+      if (outcome.kind === 'unknown' && outcome.code === 'eth_call_from_contract_refused') return 'gave-up';
     }
     return 'gave-up';
   }

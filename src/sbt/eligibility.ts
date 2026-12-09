@@ -22,7 +22,7 @@ export interface KycPersonDeps {
   };
 }
 
-export type KycPersonResult = { ok: true; personId: string } | { ok: false; code: KycPersonRefusal };
+export type KycPersonResult = { ok: true; personId: string; expiresAt?: number } | { ok: false; code: KycPersonRefusal };
 
 export async function checkKycPerson(deps: KycPersonDeps, sub: string, now: number): Promise<KycPersonResult> {
   const c = await deps.cases.getLatestCaseForUser(sub);
@@ -32,5 +32,5 @@ export async function checkKycPerson(deps: KycPersonDeps, sub: string, now: numb
   const person = await deps.dedup.caseBinding(c.caseId);
   if (!person) return { ok: false, code: 'no_person' };
   if (person.status !== 'live') return { ok: false, code: 'person_revoked' };
-  return { ok: true, personId: person.personId };
+  return { ok: true, personId: person.personId, ...(c.expiresAt !== undefined ? { expiresAt: c.expiresAt } : {}) };
 }

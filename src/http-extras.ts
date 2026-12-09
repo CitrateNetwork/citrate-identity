@@ -93,6 +93,12 @@ export interface HttpExtrasOptions {
    * `/health` omits the `db` field.
    */
   pingDb?: () => Promise<boolean>;
+  /**
+   * Component states shown on `/health` (e.g. `starkAttestor`). Read-only snapshots; MUST NOT
+   * throw (a throwing getter is reported as `{ error: true }`). The probe still answers 200: a
+   * halted or blocked component is reported, not a reason to restart the process.
+   */
+  components?: () => Record<string, unknown>;
 }
 
 /**
@@ -157,7 +163,7 @@ export function mountHttpExtras(
 
     // --- /health (+ /healthz alias) — never throws. ---
     if (method === 'GET' && (path === '/health' || path === '/healthz')) {
-      const body: { status: 'ok'; sha: string; redis?: boolean; db?: boolean } = {
+      const body: { status: 'ok'; sha: string; redis?: boolean; db?: boolean; [component: string]: unknown } = {
         status: 'ok',
         sha: GIT_SHA,
       };
@@ -173,6 +179,13 @@ export function mountHttpExtras(
           body.db = await options.pingDb();
         } catch {
           body.db = false;
+        }
+      }
+      if (options.components) {
+        try {
+          for (const [k, v] of Object.entries(options.components())) if (v !== undefined && !(k in body)) body[k] = v;
+        } catch {
+          body.components = { error: true };
         }
       }
       ctx.status = 200;

@@ -34,6 +34,7 @@ import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
 import { mountStarkMembershipFromEnv } from './attestor/stark-routes.js';
+import { starkAttestorMonitor } from './attestor/stark-health.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
 import { mountBundlerKeyRoutes } from './aa/bundler-key-routes.js';
@@ -292,6 +293,7 @@ export async function createProvider(
   mountHttpExtras(provider, {
     ...(pingRedis ? { pingRedis } : {}),
     ...(pingDb ? { pingDb } : {}),
+    components: () => ({ starkAttestor: starkAttestorMonitor.health() }),
   });
 
   // PBA-L3a-008: account-wide revocation epoch (password reset / log out
