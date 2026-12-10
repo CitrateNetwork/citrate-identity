@@ -78,6 +78,12 @@ export interface WalletRegistry {
    * Throws {@link WalletRegistryError} if the wallet is not linked to `sub`.
    */
   setCanonical(sub: string, address: string): Promise<void>;
+  /**
+   * The identity a wallet is linked to, or null. A wallet links to at most one identity
+   * (`link` refuses a second), so the answer is unique. Read by the service-guarded
+   * membership KYC check (`sbt/kyc-status-routes.ts`).
+   */
+  ownerOf(address: string): Promise<string | null>;
 }
 
 // ── in-memory implementation (dev/test; Postgres impl mirrors it) ────
@@ -130,6 +136,11 @@ export class InMemoryWalletRegistry implements WalletRegistry {
   async canonicalFor(sub: string): Promise<string | null> {
     const mine = this.rows.filter((r) => r.sub === sub).sort((a, b) => a.seq - b.seq);
     return this.resolveCanonical(sub, mine);
+  }
+
+  async ownerOf(address: string): Promise<string | null> {
+    const addr = address.toLowerCase();
+    return this.rows.find((r) => r.address === addr)?.sub ?? null;
   }
 
   async setCanonical(sub: string, address: string): Promise<void> {
