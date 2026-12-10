@@ -178,7 +178,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 /** Constant-time string compare that never short-circuits on length. */
-function secretMatches(presented: string, expected: string): boolean {
+export function secretMatches(presented: string, expected: string): boolean {
   const a = Buffer.from(presented, 'utf8');
   const b = Buffer.from(expected, 'utf8');
   if (a.length !== b.length) {
@@ -190,7 +190,7 @@ function secretMatches(presented: string, expected: string): boolean {
 }
 
 /** Extract the presented secret from `Authorization: Bearer` or the header. */
-function presentedSecret(req: IncomingMessage): string | undefined {
+export function presentedSecret(req: IncomingMessage): string | undefined {
   const auth = req.headers['authorization'];
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
     return auth.slice('Bearer '.length).trim();
