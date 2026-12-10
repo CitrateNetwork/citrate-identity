@@ -190,6 +190,12 @@ export class PgWalletRegistry implements WalletRegistry {
     return this.rowToLinked(inserted.rows[0]!, await this.canonicalFor(sub));
   }
 
+  async ownerOf(address: string): Promise<string | null> {
+    const r = await this.pool.query('SELECT sub FROM linked_wallets WHERE address = $1', [address.toLowerCase()]);
+    const row = r.rows[0] as { sub?: unknown } | undefined;
+    return typeof row?.sub === 'string' ? row.sub : null;
+  }
+
   async unlink(sub: string, address: string): Promise<void> {
     await this.pool.query('DELETE FROM linked_wallets WHERE sub = $1 AND address = $2', [
       sub,
