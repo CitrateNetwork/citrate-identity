@@ -12,7 +12,12 @@ import type Provider from 'oidc-provider';
 
 import { InMemoryWalletRegistry } from '../src/identity-registry.js';
 import type { KycCase } from '../src/kyc-cases-pg.js';
-import { mountMembershipKycStatusRoute, type MembershipKycStatusDeps } from '../src/sbt/kyc-status-routes.js';
+import {
+  assertMembershipSecretsDistinct,
+  mountMembershipKycStatusFromEnv,
+  mountMembershipKycStatusRoute,
+  type MembershipKycStatusDeps,
+} from '../src/sbt/kyc-status-routes.js';
 
 type Mw = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
 const SHARED_FIXTURE = 'sponsor-secret-0123456789abcdef';
@@ -20,6 +25,7 @@ const NOW = 1_800_000_000_000;
 const ACCOUNT = '0x5aD411c52aF440461aDC66C13078aFb6801Ba843';
 const COSIGNER = '0x000000000000000000000000000000000000c051';
 const OTHER = '0x000000000000000000000000000000000000c052';
+
 
 let server: Server | null = null;
 let base = '';
@@ -124,12 +130,12 @@ describe('GET /membership/kyc-status: the membership KYC person gate for an acco
     expect(JSON.stringify(r.json)).not.toContain('u1');
   });
 
-  it('verified member through the co-signer wallet linked to the identity', async () => {
+  it('verified member through the account itself linked to the identity (proof of control)', async () => {
     const w = world();
-    await w.registry.link('u2', COSIGNER);
+    await w.registry.link('u2', ACCOUNT);
     verified(w, 'u2');
     await mount({ w });
-    expect((await get(`account=${ACCOUNT}&cosigners=${COSIGNER}`)).json.status).toBe('verified');
+    expect((await get(`account=${ACCOUNT}`)).json.status).toBe('verified');
   });
 
   it('expired KYC answers kyc_expired', async () => {
@@ -153,15 +159,15 @@ describe('GET /membership/kyc-status: the membership KYC person gate for an acco
     expect((await get(`account=${ACCOUNT}`)).json.status).toBe('kyc_not_verified');
   });
 
-  it('no identity -> 404; two identities -> 409 (ambiguous, the caller refuses)', async () => {
+  it('no identity -> 404; binding and registry naming two identities -> 409 (the caller refuses)', async () => {
     const w = world();
     await mount({ w });
-    expect((await get(`account=${ACCOUNT}&cosigners=${COSIGNER}`)).status).toBe(404);
+    expect((await get(`account=${ACCOUNT}`)).status).toBe(404);
     w.bindings.set(ACCOUNT.toLowerCase(), 'u5');
-    await w.registry.link('u6', COSIGNER);
+    await w.registry.link('u6', ACCOUNT);
     verified(w, 'u5');
     verified(w, 'u6');
-    const r = await get(`account=${ACCOUNT}&cosigners=${COSIGNER}`);
+    const r = await get(`account=${ACCOUNT}`);
     expect(r.status).toBe(409);
     expect(r.json.error).toBe('ambiguous_identity');
   });
@@ -170,12 +176,47 @@ describe('GET /membership/kyc-status: the membership KYC person gate for an acco
     const w = world();
     await mount({ w });
     expect((await get('account=0x12')).status).toBe(400);
-    expect((await get(`account=${ACCOUNT}&cosigners=0xzz`)).status).toBe(400);
-    const many = Array.from({ length: 9 }, () => OTHER).join(',');
-    expect((await get(`account=${ACCOUNT}&cosigners=${many}`)).status).toBe(400);
+    expect((await get('account=')).status).toBe(400);
+    expect((await get(`account=${ACCOUNT}&extra=1`)).status).toBe(400);
     w.bindings.set(ACCOUNT.toLowerCase(), 'u7');
     w.fail = true;
     expect((await get(`account=${ACCOUNT}`)).status).toBe(502);
+  });
+});
+
+describe('REVIEWER-C3 on #95: identity only from proof of control', () => {
+  it('KYC borrowing: an unbound account naming a verified member\'s wallet as a co-signer is NOT that member', async () => {
+    const w = world();
+    await w.registry.link('victim', COSIGNER);
+    verified(w, 'victim');
+    await mount({ w });
+    // Co-signer addresses are no longer an input: the query parameter is refused outright.
+    const r = await get(`account=${ACCOUNT}&cosigners=${OTHER},${COSIGNER}`);
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.json)).not.toContain('verified');
+    // And without it, the unbound account resolves to nobody.
+    expect((await get(`account=${ACCOUNT}`)).status).toBe(404);
+  });
+
+  it('KYC oracle: a wallet address cannot be probed through cosigners', async () => {
+    const w = world();
+    await w.registry.link('minor', COSIGNER);
+    w.cases.set('minor', { caseId: 'c-minor', externalUserId: 'minor', status: 'verified', expiresAt: NOW + 1000 });
+    w.adult.set('c-minor', 'minor');
+    w.persons.set('c-minor', { personId: 'p', status: 'live' });
+    await mount({ w });
+    const r = await get(`account=${OTHER}&cosigners=${COSIGNER}`);
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.json)).not.toContain('not_adult');
+  });
+
+  it('boot refuses a membership secret that is also a /kyc/status secret (either list)', async () => {
+    const base = { MEMBERSHIP_KYC_STATUS_SECRETS: `paymaster-sponsor:${SHARED_FIXTURE}` };
+    expect(() => assertMembershipSecretsDistinct({ ...base, KYC_STATUS_SECRET: SHARED_FIXTURE })).toThrow(/MEMBERSHIP_KYC_STATUS_SECRETS/);
+    expect(() => assertMembershipSecretsDistinct({ ...base, KYC_STATUS_SECRETS: `dataroom:${SHARED_FIXTURE}` })).toThrow(/MEMBERSHIP_KYC_STATUS_SECRETS/);
+    expect(() => assertMembershipSecretsDistinct({ ...base, KYC_STATUS_SECRETS: 'dataroom:another-value-0123456789' })).not.toThrow();
+    const env = { ...base, KYC_STATUS_SECRET: SHARED_FIXTURE, DATABASE_URL: '' };
+    await expect(mountMembershipKycStatusFromEnv({ use: () => undefined } as unknown as Provider, env)).rejects.toThrow(/MEMBERSHIP_KYC_STATUS_SECRETS/);
   });
 });
 
