@@ -43,7 +43,8 @@ export function userConfig(d: Device, guardians = 2, over: Partial<PqConfigV2> =
     guardians: gs.map((g) => g.hash),
     guardianCosigners: gs.map((g) => g.cosigner),
     guardianThreshold: guardians === 0 ? 0 : 2,
-    recoveryDelay: 14 * DAY,
+    // PQAccount rule 9: no guardians -> delay 0; guardians -> 14..90 days.
+    recoveryDelay: guardians === 0 ? 0 : 14 * DAY,
     ...over,
   };
 }
