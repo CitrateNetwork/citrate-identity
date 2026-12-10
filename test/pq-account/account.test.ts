@@ -45,8 +45,9 @@ describe('new-user config defaults', () => {
     expect(checkNewUserConfig(userConfig(d))).toBeNull();
     expect(checkNewUserConfig(userConfig(d, 3))).toBeNull();
   });
-  it('accepts no guardians (the response warns)', () => {
+  it('accepts no guardians with recovery delay 0 (the response warns); refuses a delay without guardians', () => {
     expect(checkNewUserConfig(userConfig(d, 0))).toBeNull();
+    expect(checkNewUserConfig(userConfig(d, 0, { recoveryDelay: 14 * DAY }))).toBe('config_recovery_delay');
   });
   it('refuses classical-only or PQ-only modes, more signers, other thresholds', () => {
     expect(checkNewUserConfig(userConfig(d, 2, { mode: MODE_PQ_ONLY }))).toBe('config_not_hybrid');
@@ -63,7 +64,7 @@ describe('new-user config defaults', () => {
     expect(checkNewUserConfig({ ...c, guardianCosigners: [c.signerCosigners[0] as `0x${string}`, c.guardianCosigners[1] as `0x${string}`] })).toBe('config_invalid');
     expect(checkNewUserConfig(userConfig(d, 0, { guardianThreshold: 2 }))).toBe('config_guardians');
   });
-  it('refuses a recovery delay outside 14..90 days', () => {
+  it('refuses a recovery delay outside 14..90 days when there are guardians', () => {
     expect(checkNewUserConfig(userConfig(d, 2, { recoveryDelay: 14 * DAY - 1 }))).toBe('config_recovery_delay');
     expect(checkNewUserConfig(userConfig(d, 0, { recoveryDelay: 91 * DAY }))).toBe('config_recovery_delay');
   });

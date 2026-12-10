@@ -90,13 +90,18 @@ export type NewAccountRefusal =
 export function checkNewUserConfig(cfg: PqConfigV2): NewAccountRefusal | null {
   if (cfg.mode !== MODE_HYBRID) return 'config_not_hybrid';
   if (cfg.signers.length !== 1 || cfg.signerCosigners.length !== 1 || cfg.threshold !== 1) return 'config_one_signer_pair';
-  if (cfg.recoveryDelay < MIN_RECOVERY_DELAY_SEC || cfg.recoveryDelay > MAX_RECOVERY_DELAY_SEC) return 'config_recovery_delay';
   if (cfg.guardians.length === 0) {
     if (cfg.guardianCosigners.length !== 0 || cfg.guardianThreshold !== 0) return 'config_guardians';
+    // PQAccount._validateConfig rule 9 with no guardians: the recovery delay must be 0 (there is
+    // no recovery to delay); any other value reverts InvalidConfig(9) and the account could never
+    // be deployed (CORE-MINT 2026-12-10; wallet-core agrees).
+    if (cfg.recoveryDelay !== 0) return 'config_recovery_delay';
     if (BigInt(cfg.signers[0] as Hex) === 0n || /^0x0{40}$/i.test(cfg.signerCosigners[0] as string)) return 'config_invalid';
     return null;
   }
   if (cfg.guardians.length > MAX_GUARDIANS || cfg.guardians.length < 2) return 'config_guardians';
+  // Rule 9 with guardians: MIN_RECOVERY_DELAY (14 days) .. MAX_RECOVERY_DELAY (90 days).
+  if (cfg.recoveryDelay < MIN_RECOVERY_DELAY_SEC || cfg.recoveryDelay > MAX_RECOVERY_DELAY_SEC) return 'config_recovery_delay';
   // With guardians, the config must be one the recovery service could ever co-sign into:
   // HYBRID, guardianThreshold >= 2, distinct classical keys (contract rules 12-17).
   const r = checkRecoveryConfig(cfg);
