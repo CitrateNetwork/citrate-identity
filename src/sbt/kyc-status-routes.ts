@@ -1,5 +1,5 @@
 /**
- * GET /membership/kyc-status?account=0x<PQAccount>&cosigners=0x<a>,0x<b>
+ * GET /membership/kyc-status?account=0x<PQAccount>
  *
  * Owner decision 2026-12-09 (soak): the paymaster sponsor (citrate-bundler sponsor/) refuses to
  * sponsor a membership mint for a member whose KYC is expired. It asks this endpoint, which applies
@@ -9,14 +9,17 @@
  * Auth: a service secret, never a user token. `MEMBERSHIP_KYC_STATUS_SECRETS` = `name:secret,...`
  * (one per caller, e.g. `paymaster-sponsor:<secret>`, at least 16 characters each, never equal to
  * KYC_WEBHOOK_SECRET), presented as `Authorization: Bearer <secret>`, compared in constant time
- * against every entry. It is a separate list from KYC_STATUS_SECRETS, so the existing /kyc/status
- * callers cannot read membership status and this caller cannot read /kyc/status.
+ * against every entry. It is a separate list from KYC_STATUS_SECRET(S): the boot refuses any value
+ * shared between the two (assertMembershipSecretsDistinct), so a /kyc/status caller cannot read
+ * membership status and this caller cannot read /kyc/status.
  *
- * Which identity: the account is resolved to exactly ONE identity (sub) from
- *   - the PQAccount binding (POST /aa/pq-account), and
- *   - the wallet registry owner of the account itself and of each cosigner (the classical
- *     co-signer wallets of the account's config; the sponsor has verified that config against the
- *     account's CREATE2 address before it asks).
+ * Which identity (REVIEWER-C3 on #95, lead decision 2026-12-10): ONLY from proof of control of the
+ * ACCOUNT itself, never from addresses listed in its config:
+ *   - the PQAccount binding (POST /aa/pq-account: the account signs the binding, ERC-1271), and
+ *   - the wallet-registry owner of the account (a link the account proved).
+ * A co-signer address proves nothing (a HYBRID config may list a non-signing co-signer, so an
+ * account could name a verified member's wallet and borrow their KYC, and a co-signer lookup would
+ * be a KYC oracle on arbitrary wallets); any `cosigners` (or other) query parameter is refused.
  * No identity -> 404 no_identity; more than one -> 409 ambiguous_identity. The caller treats every
  * answer but 200 `status: "verified"` as "do not sponsor" (fail closed).
  *
@@ -37,12 +40,35 @@ type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
 export const MEMBERSHIP_KYC_STATUS_PATH = '/membership/kyc-status';
-/** A PQAccount config has a handful of signers; anything longer is not a member account. */
-export const MAX_COSIGNERS = 8;
+
+/**
+ * Boot check (REVIEWER-C3 on #95): no MEMBERSHIP_KYC_STATUS_SECRETS value may also be a
+ * KYC_STATUS_SECRET / KYC_STATUS_SECRETS value, or one caller set could read the other endpoint.
+ * Throws (the server refuses to start) naming the variable, never the value.
+ */
+export function assertMembershipSecretsDistinct(env: NodeJS.ProcessEnv): void {
+  const values = (list: string | undefined): string[] =>
+    (list ?? '')
+      .split(',')
+      .map((e) => e.trim())
+      .filter(Boolean)
+      .map((e) => (e.includes(':') ? e.slice(e.indexOf(':') + 1).trim() : e));
+  const membership = new Set(values(env.MEMBERSHIP_KYC_STATUS_SECRETS));
+  if (membership.size === 0) return;
+  const status = [...values(env.KYC_STATUS_SECRETS)];
+  const single = (env.KYC_STATUS_SECRET ?? '').trim();
+  if (single) status.push(single);
+  if (status.some((v) => membership.has(v))) {
+    throw new Error(
+      'Refusing to start: a MEMBERSHIP_KYC_STATUS_SECRETS secret is also a KYC_STATUS_SECRET(S) secret; give each caller set its own',
+    );
+  }
+}
 
 export interface MembershipKycStatusDeps extends KycPersonDeps {
   bindings: { getByAccount(account: `0x${string}`): Promise<{ sub: string } | null> };
   registry: { ownerOf(address: string): Promise<string | null> };
+
 }
 
 export interface MembershipKycStatusOptions {
@@ -71,7 +97,7 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
   const now = opts.now ?? Date.now;
   if (!resolved.ok) {
     // eslint-disable-next-line no-console
-    console.warn(`[membership] ${MEMBERSHIP_KYC_STATUS_PATH} disabled: ${resolved.error}`);
+    console.warn(`[membership] ${MEMBERSHIP_KYC_STATUS_PATH} disabled: MEMBERSHIP_KYC_STATUS_SECRETS ${resolved.error === 'kyc_status_unconfigured' ? 'is unset' : 'is malformed (name:secret, >= 16 chars, distinct, never KYC_WEBHOOK_SECRET)'}`);
   }
 
   provider.use(async (ctx: Ctx, next: Next) => {
@@ -90,23 +116,17 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
 
     const q = ctx.query as Record<string, unknown>;
     const account = q.account;
-    const rawCosigners = q.cosigners ?? '';
-    if (typeof account !== 'string' || !isAddress(account, { strict: false }) || typeof rawCosigners !== 'string') {
-      return respond(ctx.res, 400, { error: 'invalid_request', reason: 'account=0x<address>[&cosigners=0x<a>,0x<b>]' });
-    }
-    const cosigners = rawCosigners === '' ? [] : rawCosigners.split(',');
-    if (cosigners.length > MAX_COSIGNERS || !cosigners.every((c) => isAddress(c, { strict: false }))) {
-      return respond(ctx.res, 400, { error: 'invalid_request', reason: `cosigners: at most ${MAX_COSIGNERS} addresses` });
+    // Exactly one parameter: `account`. Anything else (notably `cosigners`) is refused.
+    if (Object.keys(q).some((k) => k !== 'account') || typeof account !== 'string' || !isAddress(account, { strict: false })) {
+      return respond(ctx.res, 400, { error: 'invalid_request', reason: 'exactly one parameter: account=0x<PQAccount>' });
     }
     const acct = getAddress(account);
     try {
       const subs = new Set<string>();
       const bound = await deps.bindings.getByAccount(acct);
       if (bound) subs.add(bound.sub);
-      for (const a of [acct, ...cosigners.map((c) => getAddress(c))]) {
-        const owner = await deps.registry.ownerOf(a);
-        if (owner) subs.add(owner);
-      }
+      const owner = await deps.registry.ownerOf(acct);
+      if (owner) subs.add(owner);
       if (subs.size === 0) return respond(ctx.res, 404, { error: 'no_identity' });
       if (subs.size > 1) return respond(ctx.res, 409, { error: 'ambiguous_identity' });
       const [sub] = [...subs] as [string];
@@ -127,6 +147,7 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
 
 /** Production wiring: Postgres stores behind DATABASE_URL; without it the endpoint answers 503. */
 export async function mountMembershipKycStatusFromEnv(provider: Provider, env: NodeJS.ProcessEnv): Promise<void> {
+  assertMembershipSecretsDistinct(env);
   const db = (env.DATABASE_URL ?? '').trim();
   let deps: MembershipKycStatusDeps | undefined;
   if (db && (env.MEMBERSHIP_KYC_STATUS_SECRETS ?? '').trim()) {
