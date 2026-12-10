@@ -34,6 +34,7 @@ import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
 import { mountStarkMembershipFromEnv } from './attestor/stark-routes.js';
+import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
@@ -640,6 +641,10 @@ export async function createProvider(
   // same attestor PQAccount. Off unless CITRATE_MEMBERSHIP_ATTESTOR=stark and the chain shows
   // MemberSBTv2 in MODE_STARK; answers 503 otherwise.
   await mountStarkMembershipFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
+  // Owner decision 2026-12-09: the paymaster sponsor refuses a membership mint for a member whose
+  // KYC is expired; it asks GET /membership/kyc-status (service secret, the same KYC person gate
+  // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
+  await mountMembershipKycStatusFromEnv(provider, process.env);
 
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
