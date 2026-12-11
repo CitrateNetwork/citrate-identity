@@ -84,6 +84,9 @@ const NOT_PASSED: Record<string, string> = {
   PQ_RECOVERY_MIN_KYC_LEVEL: 'default is the floor; empty would refuse',
   // Automatic rejection stays off in production by decision; turning it on is a compose change.
   KYC_AUTO_REJECT_ENABLE: 'off in production by decision',
+  // Tests and local development only: turns the one-person gate off. Production refuses it at
+  // boot of the gate, and compose must never pass it, so the production container never has it.
+  KYC_DEDUP_GATE: 'non-production opt-out; refused in production, never passed',
 };
 
 /**
@@ -196,6 +199,11 @@ describe('every setting src/ reads reaches the container or is excluded on purpo
 });
 
 describe('the key folder', () => {
+  it('never passes the non-production opt-out of the one-person gate', () => {
+    expect(composeValue('KYC_DEDUP_GATE')).toBeUndefined();
+    expect(compose).not.toMatch(/KYC_DEDUP_GATE/);
+  });
+
   it('is mounted read-only at /etc/citrate-identity', () => {
     expect(identityBlock).toMatch(/^\s+- \/opt\/citrate-identity\/keys:\/etc\/citrate-identity:ro\s*$/m);
   });
