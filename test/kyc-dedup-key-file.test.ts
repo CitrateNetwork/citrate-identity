@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { newDb } from 'pg-mem';
 
 import { DedupGate, DedupKeyError, resolveDedupKeySource } from '../src/kyc-dedup.js';
-import { FileSecretResolver, dedupGateFromEnv } from '../src/kyc-dedup-key-file.js';
+import { FileSecretResolver, dedupGateFromEnv, dedupGateMode, getDedupGate } from '../src/kyc-dedup-key-file.js';
 
 function keyFile(bytes: Buffer | string, mode = 0o400): string {
   const dir = mkdtempSync(join(tmpdir(), 'dedup-key-'));
@@ -67,8 +67,40 @@ describe('file:// key reference (0400 key file)', () => {
 });
 
 describe('dedupGateFromEnv: the gate the verification engine gets', () => {
-  it('is off (undefined) when KYC_DEDUP_KEY_REF is unset, as today', async () => {
-    expect(await dedupGateFromEnv({}, { pool: pool() })).toBeUndefined();
+  it('is off (undefined) only on the explicit opt-out KYC_DEDUP_GATE=off outside production', async () => {
+    expect(await dedupGateFromEnv({ KYC_DEDUP_GATE: 'off' }, { pool: pool() })).toBeUndefined();
+    expect(await dedupGateFromEnv({ NODE_ENV: 'test', KYC_DEDUP_GATE: 'OFF' }, { pool: pool() })).toBeUndefined();
+  });
+
+  it('refuses when KYC_DEDUP_KEY_REF is unset or empty and there is no opt-out (never silently off)', async () => {
+    for (const env of [{}, { NODE_ENV: 'development' }, { KYC_DEDUP_KEY_REF: '' }, { KYC_DEDUP_KEY_REF: '  ' }]) {
+      await expect(dedupGateFromEnv(env, { pool: pool() })).rejects.toThrow(/KYC_DEDUP_KEY_REF is unset/);
+    }
+  });
+
+  it('refuses in production with no reference, and refuses the opt-out there', async () => {
+    for (const prod of [{ NODE_ENV: 'production' }, { CITRATE_ENV: 'production' }]) {
+      await expect(dedupGateFromEnv({ ...prod }, { pool: pool() })).rejects.toThrow(/required in production/);
+      await expect(dedupGateFromEnv({ ...prod, KYC_DEDUP_KEY_REF: '' }, { pool: pool() })).rejects.toThrow(/required in production/);
+      await expect(dedupGateFromEnv({ ...prod, KYC_DEDUP_GATE: 'off' }, { pool: pool() })).rejects.toThrow(/refused in production/);
+      await expect(
+        dedupGateFromEnv({ ...prod, KYC_DEDUP_GATE: 'off', KYC_DEDUP_KEY_REF: `file://${keyFile(randomBytes(32))}` }, { pool: pool() }),
+      ).rejects.toThrow(/refused in production/);
+    }
+  });
+
+  it('starts in production with a good key file', async () => {
+    const g = await dedupGateFromEnv(
+      { NODE_ENV: 'production', KYC_DEDUP_KEY_REF: `file://${keyFile(randomBytes(32))}` },
+      { pool: pool() },
+    );
+    expect(g).toBeInstanceOf(DedupGate);
+  });
+
+  it('accepts only "off" as the opt-out value', () => {
+    expect(() => dedupGateMode({ KYC_DEDUP_GATE: 'no' })).toThrow(DedupKeyError);
+    expect(() => dedupGateMode({ KYC_DEDUP_GATE: '0' })).toThrow(DedupKeyError);
+    expect(dedupGateMode({ KYC_DEDUP_GATE: '' , KYC_DEDUP_KEY_REF: 'file:///x' })).toBe('required');
   });
 
   it('starts with a good key file and checks the key before returning', async () => {
@@ -88,5 +120,13 @@ describe('dedupGateFromEnv: the gate the verification engine gets', () => {
     ]) {
       await expect(dedupGateFromEnv(env, { pool: pool() })).rejects.toThrow(DedupKeyError);
     }
+  });
+});
+
+describe('getDedupGate: the process-wide gate the /verify/complete path awaits', () => {
+  it('rejects in production with no reference, so the gated case is not run', async () => {
+    await expect(getDedupGate({ NODE_ENV: 'production', DATABASE_URL: 'postgres://unused/db' })).rejects.toThrow(
+      /required in production/,
+    );
   });
 });

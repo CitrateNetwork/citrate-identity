@@ -236,8 +236,9 @@ export function mountVerifyRoutes(provider: Provider): void {
       // is unset (dev/test) the engine never runs here — the capture stays pending.
       if (process.env.KYC_INFERENCE_URL) {
         // TOK1B I1-2 one-person gate (lead decision 2026-12-09T12:39:58Z: the dedup key is a
-        // 0400 file). Off when KYC_DEDUP_KEY_REF is unset; when it is set but unusable the case
-        // is NOT run (it stays pending -> manual review), never verified without the gate.
+        // 0400 file). Required: when KYC_DEDUP_KEY_REF is unset (in production always; elsewhere
+        // unless KYC_DEDUP_GATE=off) or unusable, the case is NOT run (it stays pending -> manual
+        // review), never verified without the gate.
         const caseId = claims.caseId;
         void getDedupGate()
           .then((dedup) =>

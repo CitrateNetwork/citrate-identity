@@ -10,6 +10,11 @@
  * the service user, or anything but exactly 32 bytes (raw, or 64 hex characters) refuses. The
  * key is never logged and never put in an error message. op:// and kms:// references still
  * parse (kyc-dedup.ts) but have no resolver backend here, so they refuse too.
+ *
+ * Required, not optional: with no reference the gate is never silently off. In production
+ * (NODE_ENV or CITRATE_ENV = production) an unset or empty KYC_DEDUP_KEY_REF refuses, so no
+ * case is run without the gate (it stays pending for manual review). Outside production the
+ * gate is off only on the explicit opt-out KYC_DEDUP_GATE=off, which production refuses.
  */
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -51,13 +56,44 @@ export class FileSecretResolver implements SecretResolver {
   }
 }
 
+/** The explicit opt-out for tests and local development; refused in production. */
+export const DEDUP_GATE_OPT_OUT = 'KYC_DEDUP_GATE';
+
+function isProduction(env: NodeJS.ProcessEnv): boolean {
+  return env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+}
+
 /**
- * The one-person gate for the verification engine, or undefined when KYC_DEDUP_KEY_REF is unset
- * (today's behaviour). Throws DedupKeyError when the reference is set but unusable, after
- * reading the key once, so a bad key file stops the gate at startup instead of at the first case.
+ * Whether the gate is to be built ('required') or is explicitly off ('opted-out'). Throws
+ * DedupKeyError when it can be neither: production with no reference, production with the
+ * opt-out set, or no reference and no opt-out anywhere.
+ */
+export function dedupGateMode(env: NodeJS.ProcessEnv): 'required' | 'opted-out' {
+  const optOut = (env[DEDUP_GATE_OPT_OUT] ?? '').trim().toLowerCase();
+  if (optOut !== '' && optOut !== 'off') {
+    throw new DedupKeyError(`${DEDUP_GATE_OPT_OUT} accepts only "off" (got another value); refusing`);
+  }
+  if (isProduction(env) && optOut === 'off') {
+    throw new DedupKeyError(`${DEDUP_GATE_OPT_OUT}=off is refused in production: the one-person gate is required`);
+  }
+  const hasRef = (env.KYC_DEDUP_KEY_REF ?? '').trim() !== '' || env.KYC_DEDUP_KEY !== undefined;
+  if (hasRef) return 'required';
+  if (optOut === 'off') return 'opted-out';
+  throw new DedupKeyError(
+    isProduction(env)
+      ? 'KYC_DEDUP_KEY_REF is unset: the one-person gate is required in production, so no case is verified without it (refusing)'
+      : `KYC_DEDUP_KEY_REF is unset; set it, or set ${DEDUP_GATE_OPT_OUT}=off to run without the one-person gate outside production`,
+  );
+}
+
+/**
+ * The one-person gate for the verification engine, or undefined only on the explicit
+ * non-production opt-out (KYC_DEDUP_GATE=off). Throws DedupKeyError when the reference is unset
+ * without that opt-out, or set but unusable (after reading the key once, so a bad key file
+ * stops the gate at startup instead of at the first case).
  */
 export async function dedupGateFromEnv(env: NodeJS.ProcessEnv, deps: { pool: PgLike }): Promise<DedupGate | undefined> {
-  if (env.KYC_DEDUP_KEY_REF === undefined && env.KYC_DEDUP_KEY === undefined) return undefined;
+  if (dedupGateMode(env) === 'opted-out') return undefined;
   const keySource = resolveDedupKeySource(env, { resolver: new FileSecretResolver() });
   const probe = await keySource.getKey();
   probe.fill(0);
@@ -68,10 +104,13 @@ export async function dedupGateFromEnv(env: NodeJS.ProcessEnv, deps: { pool: PgL
 
 let cached: Promise<DedupGate | undefined> | undefined;
 
-/** The process-wide gate over DATABASE_URL (built once). Rejects when the key file is unusable. */
+/**
+ * The process-wide gate over DATABASE_URL (built once). Rejects when the reference is unset
+ * without the non-production opt-out, or when the key file is unusable.
+ */
 export function getDedupGate(env: NodeJS.ProcessEnv = process.env): Promise<DedupGate | undefined> {
   cached ??= (async () => {
-    if (env.KYC_DEDUP_KEY_REF === undefined && env.KYC_DEDUP_KEY === undefined) return undefined;
+    if (dedupGateMode(env) === 'opted-out') return undefined;
     const db = env.DATABASE_URL?.trim();
     if (!db) throw new DedupKeyError('KYC_DEDUP_KEY_REF is set but DATABASE_URL is not (the dedup index lives there)');
     const { Pool } = await import('pg');
