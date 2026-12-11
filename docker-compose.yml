@@ -95,6 +95,59 @@ services:
       # Entitlements admin API shared secret (POST /admin/entitlements; fail-closed 503 when unset).
       # Must match core-membership's Vercel value so the grant's entitlement raise authenticates.
       ENTITLEMENTS_ADMIN_SECRET: ${ENTITLEMENTS_ADMIN_SECRET:-}
+      # Every setting src/ reads is listed here or on the commented exclusion list in
+      # test/relay-compose-passthrough.test.ts, which fails on a name that is in neither.
+      # This service has no env_file, so a name missing here never reaches the container
+      # even when it is in .env. `${X:-}` turns an unset X into an EMPTY string, so a
+      # setting the code reads as `X ?? fallback` gets that fallback as its compose
+      # default (the test checks this too). Secrets stay references or file paths:
+      # KYC_DEDUP_KEY_REF is an op://, kms:// or file:/// reference (a raw KYC_DEDUP_KEY
+      # is refused at boot and is not passed), and the *_FILE paths point into the
+      # read-only /etc/citrate-identity mount below.
+      MEMBERSHIP_KYC_STATUS_SECRETS: ${MEMBERSHIP_KYC_STATUS_SECRETS:-}
+      BUNDLER_KEY_ADMIN_SUBS: ${BUNDLER_KEY_ADMIN_SUBS:-}
+      BUNDLER_REDIS_URL: ${BUNDLER_REDIS_URL:-}
+      KYC_DEDUP_KEY_REF: ${KYC_DEDUP_KEY_REF:-}
+      KYC_REQUIRE_KMS: ${KYC_REQUIRE_KMS:-}
+      KYC_MASTER_KEY_SOURCE: ${KYC_MASTER_KEY_SOURCE:-env}
+      KYC_INFERENCE_TIMEOUT_MS: ${KYC_INFERENCE_TIMEOUT_MS:-}
+      KYC_VERIFIED_TTL_MS: ${KYC_VERIFIED_TTL_MS:-}
+      KYC_RETENTION_DAYS: ${KYC_RETENTION_DAYS:-}
+      KYC_DEFAULT_RETURN: ${KYC_DEFAULT_RETURN:-}
+      KYC_RETURN_ALLOWED_ORIGINS: ${KYC_RETURN_ALLOWED_ORIGINS:-}
+      SANCTIONS_CSL_URL: ${SANCTIONS_CSL_URL:-}
+      WALLET_EXTENSION_REDIRECT_URI: ${WALLET_EXTENSION_REDIRECT_URI:-}
+      PQ_JWKS_PATH: ${PQ_JWKS_PATH:-}
+      AUTH_ALERT_EMAIL: ${AUTH_ALERT_EMAIL:-}
+      ATTESTOR_ALERT_EMAIL: ${ATTESTOR_ALERT_EMAIL:-${AUTH_ALERT_EMAIL:-}}
+      # Wallet stack for new users (kernel | pq); an empty value refuses the boot.
+      CITRATE_AA_STACK: ${CITRATE_AA_STACK:-kernel}
+      CITRATE_MEMBERSHIP_ATTESTOR: ${CITRATE_MEMBERSHIP_ATTESTOR:-}
+      ATTESTOR_REGISTRY_FROM_BLOCK: ${ATTESTOR_REGISTRY_FROM_BLOCK:-}
+      CITRATE_SBT_ADDRESS: ${CITRATE_SBT_ADDRESS:-}
+      CITRATE_ENTRY_POINT: ${CITRATE_ENTRY_POINT:-}
+      CITRATE_SBT_MINT_PATH: ${CITRATE_SBT_MINT_PATH:-}
+      SBT_ATTESTOR_ACCOUNT: ${SBT_ATTESTOR_ACCOUNT:-}
+      SBT_ATTESTOR_FACTORY_DATA: ${SBT_ATTESTOR_FACTORY_DATA:-}
+      SBT_ATTESTOR_SIGNER_INDEX: ${SBT_ATTESTOR_SIGNER_INDEX:-}
+      SBT_ATTESTOR_MLDSA_SEED_FILE: ${SBT_ATTESTOR_MLDSA_SEED_FILE:-}
+      SBT_ATTESTOR_SECP_KEY_FILE: ${SBT_ATTESTOR_SECP_KEY_FILE:-}
+      SBT_MINT_PAYMASTER: ${SBT_MINT_PAYMASTER:-}
+      SBT_MINT_BUNDLER_URL: ${SBT_MINT_BUNDLER_URL:-}
+      SBT_MINT_SPONSOR_URL: ${SBT_MINT_SPONSOR_URL:-}
+      SBT_MINT_MAX_PER_HOUR: ${SBT_MINT_MAX_PER_HOUR:-}
+      SBT_MINT_WORKER_INTERVAL_SEC: ${SBT_MINT_WORKER_INTERVAL_SEC:-}
+      STARK_ATTESTOR_BATCH: ${STARK_ATTESTOR_BATCH:-}
+      STARK_ATTESTOR_FLUSH_SEC: ${STARK_ATTESTOR_FLUSH_SEC:-}
+      STARK_ATTESTOR_TICK_SEC: ${STARK_ATTESTOR_TICK_SEC:-}
+      STARK_COMMITMENT_ROTATE_MIN_DAYS: ${STARK_COMMITMENT_ROTATE_MIN_DAYS:-}
+      CITRATE_PQ_ACCOUNT_CHAIN_ID: ${CITRATE_PQ_ACCOUNT_CHAIN_ID:-}
+      CITRATE_PQ_ACCOUNT_FACTORY: ${CITRATE_PQ_ACCOUNT_FACTORY:-}
+      CITRATE_PQ_ACCOUNT_IMPL: ${CITRATE_PQ_ACCOUNT_IMPL:-}
+      CITRATE_PQ_ACCOUNT_RPC_URL: ${CITRATE_PQ_ACCOUNT_RPC_URL:-${CITRATE_RPC_URL:-}}
+      PQ_RECOVERY_KMS_ENDPOINT: ${PQ_RECOVERY_KMS_ENDPOINT:-}
+      PQ_RECOVERY_KMS_REGION: ${PQ_RECOVERY_KMS_REGION:-}
+      PQ_RECOVERY_RPC_URL: ${PQ_RECOVERY_RPC_URL:-${CITRATE_RPC_URL:-}}
       # VERI in-house KYC provider. KYC_PROVIDER=inhouse turns on the server-blind
       # capture flow (/verify) + engine; requires KYC_MASTER_KEY + the two secrets
       # or assertProductionConfig fail-closes on boot. KYC_INFERENCE_URL points at
@@ -209,6 +262,11 @@ services:
       # keep verifying. Mount a host path or named volume; the container writes
       # /app/.keys/jwks.json on first boot if absent.
       - identity_keys:/app/.keys
+      # Key files (sbt-attestor-mldsa.seed, sbt-attestor-secp.key, kyc-dedup.key), read-only.
+      # Each is mode 0400 and owned by uid 1000 (the image's `node` user); the readers refuse
+      # any other mode or owner. Settings name them by the in-container path, e.g.
+      #   SBT_ATTESTOR_MLDSA_SEED_FILE=/etc/citrate-identity/sbt-attestor-mldsa.seed
+      - /opt/citrate-identity/keys:/etc/citrate-identity:ro
     depends_on:
       postgres:
         condition: service_healthy
