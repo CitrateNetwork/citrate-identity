@@ -69,7 +69,8 @@ function isProduction(env: NodeJS.ProcessEnv): boolean {
  * opt-out set, or no reference and no opt-out anywhere.
  */
 export function dedupGateMode(env: NodeJS.ProcessEnv): 'required' | 'opted-out' {
-  const optOut = (env[DEDUP_GATE_OPT_OUT] ?? '').trim().toLowerCase();
+  // Read as env.KYC_DEDUP_GATE (not env[DEDUP_GATE_OPT_OUT]) so the compose drift scan sees the name.
+  const optOut = (env.KYC_DEDUP_GATE ?? '').trim().toLowerCase();
   if (optOut !== '' && optOut !== 'off') {
     throw new DedupKeyError(`${DEDUP_GATE_OPT_OUT} accepts only "off" (got another value); refusing`);
   }
