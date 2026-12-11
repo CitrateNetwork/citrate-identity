@@ -32,6 +32,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { KycCaseStore } from '../kyc-cases-pg.js';
 import { parseKycChecks } from '../kyc.js';
 import { newDek, unwrapDek, wrapDek } from '../kyc-crypto.js';
+import type { KycPqEscrow } from '../kyc-pq-escrow.js';
 import type {
   KycEvent,
   KycEventKind,
@@ -57,6 +58,11 @@ export interface InhouseKycProviderConfig extends KycProviderBaseConfig {
   retentionDays?: number;
   /** Verified-claim TTL in ms (default 365d). */
   verifiedTtlMs?: number;
+  /**
+   * L9-WP17: when set (`KYC_PQ_ESCROW=1`), each new case DEK is also sealed to the owner's
+   * offline post-quantum recovery key (`kyc-pq-escrow.ts`).
+   */
+  pqEscrow?: KycPqEscrow;
 }
 
 /** Decoded capture token payload. */
@@ -105,6 +111,7 @@ export class InhouseKycProvider implements KycProvider {
   private readonly captureBaseUrl: string;
   private readonly retentionMs: number;
   private readonly verifiedTtlMs: number;
+  private readonly pqEscrow?: KycPqEscrow;
 
   constructor(config: InhouseKycProviderConfig) {
     this.store = config.store;
@@ -114,6 +121,7 @@ export class InhouseKycProvider implements KycProvider {
     this.captureBaseUrl = config.captureBaseUrl.replace(/\/+$/, '');
     this.retentionMs = (config.retentionDays ?? 365) * DAY_MS;
     this.verifiedTtlMs = config.verifiedTtlMs ?? 365 * DAY_MS;
+    this.pqEscrow = config.pqEscrow;
   }
 
   /**
@@ -129,10 +137,27 @@ export class InhouseKycProvider implements KycProvider {
   }): Promise<{ applicantId: string }> {
     const existing = await this.store.getLatestCaseForUser(input.externalUserId);
     if (existing && (existing.status === 'created' || existing.status === 'pending')) {
+      // L9-WP17: a reused in-flight case gets its escrow copy if it has none (made before escrow
+      // was on, or its first escrow write failed and the rollback could not run). Fail closed.
+      if (this.pqEscrow) {
+        await this.pqEscrow.ensure(existing.caseId, unwrapDek(existing.wrappedDek, this.masterKey));
+      }
       return { applicantId: existing.caseId };
     }
     const dek = newDek();
     const c = await this.store.createCase(input.externalUserId, wrapDek(dek, this.masterKey));
+    // L9-WP17: the post-quantum escrow copy. If it cannot be written, the new case is removed
+    // again (it has no evidence yet), so no case exists without an escrow copy while escrow is
+    // on; the call fails (fail closed). If even the removal fails, the reuse path above
+    // backfills the copy on the next attempt.
+    if (this.pqEscrow) {
+      try {
+        await this.pqEscrow.put(c.caseId, dek);
+      } catch (e) {
+        await this.store.deleteCase(c.caseId).catch(() => undefined);
+        throw e;
+      }
+    }
     return { applicantId: c.caseId };
   }
 
