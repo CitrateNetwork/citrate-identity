@@ -110,6 +110,8 @@ again.
 | `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` | optional | GitHub connections app for the relay. Either unset = GitHub relay answers 503, never called. Not the `CITRATE_AA_GITHUB_*` login app. Set from 1Password only; see [`docs/OAUTH_RELAY.md`](docs/OAUTH_RELAY.md) |
 | `NOTION_CLIENT_ID` / `NOTION_CLIENT_SECRET` | optional | Notion public integration for the relay; same rules as GitHub |
 | `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | optional | Core Slack MCP user app for the relay (approved user scopes only); same rules as GitHub |
+| `ASANA_CLIENT_ID` / `ASANA_CLIENT_SECRET`, `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | optional | Core Asana and HubSpot MCP apps for the relay; same rules as GitHub |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional | Core Google Desktop client for the relay (Drive, Sheets, Calendar); same rules as GitHub. Not the `CITRATE_AA_GOOGLE_*` sign-in client |
 
 \*`KYC_WEBHOOK_SECRET` is only needed when the KYC vendor webhook is wired; safe to
 set now so it's ready.

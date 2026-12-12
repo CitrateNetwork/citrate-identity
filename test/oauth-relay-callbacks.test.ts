@@ -1,6 +1,7 @@
 /**
  * Exact callbacks across the relay rows: each provider accepts only its
- * registered redirect (GitHub the loopback, Notion and Slack the hosted bounce,
+ * registered redirect (GitHub and Google the loopback, Notion, Slack, Asana and
+ * HubSpot the hosted bounce,
  * LinkedIn its own route), and a callback registered for one provider is
  * refused by every other provider's exchange.
  */
@@ -24,6 +25,8 @@ const ENV = {
   ASANA_CLIENT_SECRET: 'asana-callback-fixture',
   HUBSPOT_CLIENT_ID: 'hubspot-id',
   HUBSPOT_CLIENT_SECRET: 'hubspot-callback-fixture',
+  GOOGLE_CLIENT_ID: 'google-id',
+  GOOGLE_CLIENT_SECRET: 'google-callback-fixture',
   GITHUB_CLIENT_ID: 'gh-id',
   GITHUB_CLIENT_SECRET: 'fixture-gh-' + 'g'.repeat(24),
   NOTION_CLIENT_ID: 'notion-id',
@@ -37,6 +40,7 @@ const REGISTERED: Record<string, string> = {
   asana: HOSTED_BOUNCE_REDIRECT,
   hubspot: HOSTED_BOUNCE_REDIRECT,
   github: CORE_LOOPBACK_CALLBACK,
+  google: CORE_LOOPBACK_CALLBACK,
   notion: HOSTED_BOUNCE_REDIRECT,
   slack: HOSTED_BOUNCE_REDIRECT,
 };

@@ -36,6 +36,8 @@ const ENV_BOTH = {
   ASANA_CLIENT_SECRET: 'asana-fixture-secret',
   HUBSPOT_CLIENT_ID: 'hubspot-fixture-id',
   HUBSPOT_CLIENT_SECRET: 'hubspot-fixture-secret',
+  GOOGLE_CLIENT_ID: 'google-fixture-id.apps.googleusercontent.com',
+  GOOGLE_CLIENT_SECRET: 'google-fixture-secret',
   GITHUB_CLIENT_ID: GH_ID,
   GITHUB_CLIENT_SECRET: GH_SECRET,
   NOTION_CLIENT_ID: NOTION_ID,
@@ -752,5 +754,92 @@ describe('fixed MCP relay providers', () => {
     const hubspot = await post(auth, '/oauth/relay/v1/hubspot/revoke', { token: 'refresh-fixture' }, member);
     expect(hubspot.status).toBe(400);
     expect(up.seen).toHaveLength(1);
+  });
+});
+
+describe('google relay row (Citrate Core Desktop client)', () => {
+  const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+  const GOOGLE_ANSWER = JSON.stringify({
+    access_token: 'access-fixture',
+    expires_in: 3599,
+    refresh_token: '1//fixture-refresh',
+    scope: 'https://www.googleapis.com/auth/spreadsheets',
+    token_type: 'Bearer',
+  });
+
+  it('exchanges a code on the loopback with the Desktop client secret in the form body', async () => {
+    up.reply = () => ({ status: 200, body: GOOGLE_ANSWER });
+    const r = await post(auth, '/oauth/relay/v1/google/token', tokenBody({ client_secret: 'caller-supplied' }), member);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(GOOGLE_ANSWER);
+    expect(up.seen).toHaveLength(1);
+    expect(up.seen[0].requestedUrl).toBe(GOOGLE_TOKEN);
+    expect(up.seen[0].method).toBe('POST');
+    expect(up.seen[0].headers['content-type']).toMatch(/^application\/x-www-form-urlencoded/);
+    expect(up.seen[0].headers.authorization).toBeUndefined();
+    expect(Object.fromEntries(new URLSearchParams(up.seen[0].body))).toEqual({
+      grant_type: 'authorization_code',
+      code: CODE,
+      code_verifier: VERIFIER,
+      redirect_uri: CORE_LOOPBACK_CALLBACK,
+      client_id: 'google-fixture-id.apps.googleusercontent.com',
+      client_secret: 'google-fixture-secret',
+    });
+  });
+
+  it('refuses the hosted bounce and any other redirect before calling Google', async () => {
+    for (const redirect_uri of [HOSTED_BOUNCE_REDIRECT, 'http://127.0.0.1:8976/oauth/callback', 'http://localhost:8975/oauth/callback']) {
+      const r = await post(auth, '/oauth/relay/v1/google/token', tokenBody({ redirect_uri }), member);
+      expect(r.status, redirect_uri).toBe(400);
+    }
+    expect(up.seen).toHaveLength(0);
+  });
+
+  it('refreshes at the token endpoint and passes the answer through unchanged', async () => {
+    const answer = JSON.stringify({ access_token: 'refreshed-fixture', expires_in: 3599, token_type: 'Bearer' });
+    up.reply = () => ({ status: 200, body: answer });
+    const r = await post(auth, '/oauth/relay/v1/google/refresh', { refresh_token: '1//fixture-refresh' }, member);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe(answer);
+    expect(up.seen[0].requestedUrl).toBe(GOOGLE_TOKEN);
+    expect(Object.fromEntries(new URLSearchParams(up.seen[0].body))).toEqual({
+      grant_type: 'refresh_token',
+      refresh_token: '1//fixture-refresh',
+      client_id: 'google-fixture-id.apps.googleusercontent.com',
+      client_secret: 'google-fixture-secret',
+    });
+  });
+
+  it('revokes with the token alone: no client id or secret goes to Google', async () => {
+    const r = await post(auth, '/oauth/relay/v1/google/revoke', { token: '1//fixture-refresh' }, member);
+    expect(await r.json()).toEqual({ revoked: true, upstream_status: 200 });
+    expect(up.seen[0].requestedUrl).toBe('https://oauth2.googleapis.com/revoke');
+    expect(up.seen[0].method).toBe('POST');
+    expect(up.seen[0].headers.authorization).toBeUndefined();
+    expect(Object.fromEntries(new URLSearchParams(up.seen[0].body))).toEqual({ token: '1//fixture-refresh' });
+    expect(up.seen[0].body).not.toContain('google-fixture-secret');
+  });
+
+  it('answers 502 provider_rejected when Google refuses the revocation', async () => {
+    up.reply = () => ({ status: 400, body: JSON.stringify({ error: 'invalid_token' }) });
+    const r = await post(auth, '/oauth/relay/v1/google/revoke', { token: 'unknown' }, member);
+    expect(r.status).toBe(502);
+    expect(await r.json()).toMatchObject({ error: 'provider_rejected', revoked: false, upstream_status: 400 });
+  });
+
+  it('is not the CITRATE_AA_GOOGLE_* sign-in client: only GOOGLE_* configures it', async () => {
+    const solo = await startAuthority({
+      fetch: seamFetch(up),
+      env: { CITRATE_AA_GOOGLE_CLIENT_ID: 'login.apps.googleusercontent.com', CITRATE_AA_GOOGLE_CLIENT_SECRET: 'login-fixture' },
+    });
+    try {
+      const m = await mintAccessToken(solo.provider, 'member-google-solo');
+      const r = await post(solo, '/oauth/relay/v1/google/token', tokenBody(), m);
+      expect(r.status).toBe(503);
+      expect(((await r.json()) as { error: string }).error).toBe('not_configured');
+      expect(up.seen).toHaveLength(0);
+    } finally {
+      await stop(solo.server);
+    }
   });
 });
