@@ -25,6 +25,7 @@ ASANA_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/ASANA_CLIENT_SECR
 HUBSPOT_CLIENT_ID={{ op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_ID }}
 HUBSPOT_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_SECRET }}
 
-# Google remains vaulted and is not enabled on this relay.
-# GOOGLE_CLIENT_ID=op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_ID
-# GOOGLE_CLIENT_SECRET=op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_SECRET
+# Core Google Desktop client (Drive, Sheets, Calendar). Not the
+# CITRATE_AA_GOOGLE_* sign-in client.
+GOOGLE_CLIENT_ID={{ op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_ID }}
+GOOGLE_CLIENT_SECRET={{ op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_SECRET }}

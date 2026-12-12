@@ -160,6 +160,39 @@ const SLACK: RelayProvider = Object.freeze({
   answerPolicy: Object.freeze({ kind: 'slack_user' as const, approvedUserScopes: SLACK_APPROVED_USER_SCOPES }),
 });
 
+/**
+ * Citrate Core's Google Desktop client ("Citrate Core Desktop", project
+ * citrate-core-support; citrate-core docs/CONNECTIONS_RUNBOOK.md section 2.2).
+ * Not the CITRATE_AA_GOOGLE_* sign-in client: that is a Web client for this
+ * authority's own login, with its own redirect and consent scopes. Google's
+ * installed-app flow needs the Desktop client's secret on the token call, so
+ * the exchange runs here. A Desktop client accepts any loopback redirect, so
+ * core sends the plain loopback (connections.rs `redirect_uri` for Drive,
+ * Sheets and Calendar); nothing is typed on the portal.
+ */
+const GOOGLE: RelayProvider = Object.freeze({
+  id: 'google',
+  envPrefix: 'GOOGLE',
+  // Code exchange and refresh (grant_type=refresh_token) share the endpoint.
+  // A refresh answer carries no new refresh token; core keeps the old one.
+  tokenUrl: 'https://oauth2.googleapis.com/token',
+  refreshUrl: 'https://oauth2.googleapis.com/token',
+  revoke: Object.freeze({
+    // POST /revoke, form `token` (access or refresh); the token is the
+    // credential, no client secret is sent. Answers 200 on success.
+    url: () => 'https://oauth2.googleapis.com/revoke',
+    method: 'POST' as const,
+    auth: 'none' as const,
+    tokenField: 'token',
+    encoding: 'form' as const,
+    headers: Object.freeze({ accept: 'application/json' }),
+  }),
+  authStyle: 'body',
+  encoding: 'form',
+  headers: Object.freeze({ accept: 'application/json' }),
+  redirectUris: Object.freeze([CORE_LOOPBACK_CALLBACK]),
+});
+
 // These MCP apps are registered with the hosted callback. Pin the provider
 // endpoints from their published OAuth authorization server metadata.
 function mcpProvider(
@@ -196,7 +229,7 @@ const ASANA = mcpProvider('asana', 'ASANA', 'https://app.asana.com/-/oauth_token
 const HUBSPOT = mcpProvider('hubspot', 'HUBSPOT', 'https://mcp.hubspot.com/oauth/v3/token');
 
 export const RELAY_PROVIDERS: ReadonlyMap<string, RelayProvider> = new Map(
-  [GITHUB, NOTION, SLACK, ASANA, HUBSPOT].map((p) => [p.id, p] as const),
+  [GITHUB, NOTION, SLACK, GOOGLE, ASANA, HUBSPOT].map((p) => [p.id, p] as const),
 );
 
 /** Exact-match lookup; anything else (case variants, `__proto__`) is unknown. */

@@ -229,6 +229,10 @@ services:
       ASANA_CLIENT_SECRET: ${ASANA_CLIENT_SECRET:-}
       HUBSPOT_CLIENT_ID: ${HUBSPOT_CLIENT_ID:-}
       HUBSPOT_CLIENT_SECRET: ${HUBSPOT_CLIENT_SECRET:-}
+      # Core Google Desktop client (Drive, Sheets, Calendar); not the
+      # CITRATE_AA_GOOGLE_* sign-in client above. Same 503 rule.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       # FWA #87.1 — Resend transactional email (verification codes). SMTP egress
       # is blocked on the droplet, so this HTTPS sender is REQUIRED for the
       # password verified-email flow (else register/login 503).

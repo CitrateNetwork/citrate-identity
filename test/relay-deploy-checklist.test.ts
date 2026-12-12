@@ -49,7 +49,7 @@ describe('relay deployment checklist', () => {
     ['duplicate assignment', [...assignments, assignments[0]!, marker]],
     ['blank value', ['GITHUB_CLIENT_ID=  ', ...assignments.filter((line) => !line.startsWith('GITHUB_CLIENT_ID=')), marker]],
     ['unresolved reference', [...assignments.map((line) => line.startsWith('GITHUB_CLIENT_ID=') ? 'GITHUB_CLIENT_ID={{ op://fixture }}' : line), marker]],
-    ['unknown key', [...assignments, 'GOOGLE_CLIENT_ID=fixture_extra', marker]],
+    ['unknown key', [...assignments, 'X_CLIENT_ID=fixture_extra', marker]],
     ['trailing input', [...assignments, marker, '# trailing']],
   ] as const)('rejects %s without changing the environment', (_label, input) => {
     exercise([...input], (dir, status) => {

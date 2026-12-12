@@ -1,6 +1,6 @@
 ---
 created: 2026-11-27T00:00:00Z
-last_updated: 2026-11-29
+last_updated: 2026-12-12
 branch: ops/oauth-relay-env-tpl
 author: Larry Klosowski
 status: active
@@ -9,7 +9,7 @@ planset: 2026-11-07-v060 (L6-WP04, AR-E8.1 / F-20)
 
 # OAuth token relay (`/oauth/relay/v1`)
 
-Citrate Core connects members to GitHub, Notion, Slack and other providers whose token
+Citrate Core connects members to GitHub, Google, Notion, Slack and other providers whose token
 endpoint needs a client secret. A desktop binary cannot keep a secret, so the
 code exchange runs here: the app sends the authorization code and PKCE
 verifier, this authority adds the client secret, calls the provider's fixed
@@ -69,17 +69,39 @@ Answers:
 | `github` | `https://github.com/login/oauth/access_token` (form body, `Accept: application/json`) | `DELETE https://api.github.com/applications/{client_id}/token`, Basic, JSON `{access_token}` | secret in form body | `http://127.0.0.1:8975/oauth/callback` |
 | `notion` | `https://api.notion.com/v1/oauth/token` (JSON body) | none | Basic | `https://auth.citrate.ai/oauth/callback` (the hosted bounce, because Notion rejects an http loopback) |
 | `slack` | `https://slack.com/api/oauth.v2.user.access` (form body) | `POST https://slack.com/api/auth.revoke`, form `token`, no client credentials | secret in form body | `https://auth.citrate.ai/oauth/callback` (the hosted bounce) |
+| `google` | `https://oauth2.googleapis.com/token` (form body) | `POST https://oauth2.googleapis.com/revoke`, form `token`, no client credentials | secret in form body | `http://127.0.0.1:8975/oauth/callback` (a Desktop client accepts any loopback) |
+| `asana` | `https://app.asana.com/-/oauth_token` (form body) | `POST https://app.asana.com/-/oauth_revoke`, form `token` plus client credentials | secret in form body | `https://auth.citrate.ai/oauth/callback` (the hosted bounce) |
+| `hubspot` | `https://mcp.hubspot.com/oauth/v3/token` (form body) | none (the MCP issuer advertises none) | secret in form body | `https://auth.citrate.ai/oauth/callback` (the hosted bounce) |
 
 Each row accepts exactly one `redirect_uri`, compared as a whole string (no
 trailing slash, case or query variants). LinkedIn is not a row: its token
 never reaches the desktop, so `/oauth/relay/v1/linkedin/*` answers 404.
 
-Known limit (accepted): Notion and Slack share the hosted bounce
-`https://auth.citrate.ai/oauth/callback`, so the relay cannot tell a Notion
-callback from a Slack one by its redirect. A code sent to the wrong provider's
+Known limit (accepted): Notion, Slack, Asana and HubSpot share the hosted bounce
+`https://auth.citrate.ai/oauth/callback`, and GitHub and Google share the
+loopback, so the relay cannot tell one provider's callback from another's by its
+redirect. A code sent to the wrong provider's
 exchange is refused by that provider, which did not issue it. The binding of a
 callback to the flow that started it (`state` and the PKCE verifier) is
 enforced in Citrate Core, not here.
+
+### Google (Citrate Core Desktop client)
+
+The Desktop client of the `citrate-core-support` project (citrate-core
+`docs/CONNECTIONS_RUNBOOK.md` section 2.2) serves Drive, Sheets and Calendar,
+and the Google Drive and Gmail MCP servers. It is not the `CITRATE_AA_GOOGLE_*`
+client, which is the Web client for this authority's own Google sign-in.
+
+- `token`: code, PKCE verifier and the loopback redirect, with the client
+  secret in the form body.
+- `refresh`: the same endpoint with `grant_type=refresh_token`. Google answers
+  without a new refresh token; the app keeps the one it has.
+- `revoke`: the access or refresh token as form field `token`; no client
+  credentials. Revoking either ends the whole grant.
+
+While the app is unverified, only the test users listed on the Google Auth
+Platform Audience page can consent, and restricted scopes (`drive.readonly`)
+show Google's unverified-app warning.
 
 ### Asana and HubSpot MCP
 
@@ -205,6 +227,7 @@ Slack docs used (checked 2026-11-27):
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | Core Slack MCP user app. `SLACK_APP_ID` is informational and not read. |
 | `ASANA_CLIENT_ID`, `ASANA_CLIENT_SECRET` | Core Asana MCP app. |
 | `HUBSPOT_CLIENT_ID`, `HUBSPOT_CLIENT_SECRET` | Core HubSpot MCP auth app. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Core Google Desktop client. Not the `CITRATE_AA_GOOGLE_*` sign-in client. |
 
 The compose file passes these names through (`test/relay-compose-passthrough.test.ts` fails if a provider row or a template line has none); `.env` holds the values. Values
 live in 1Password only:
@@ -219,6 +242,8 @@ live in 1Password only:
 - `op://citrate-infra/identity.oauth-relay/ASANA_CLIENT_SECRET`
 - `op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_ID`
 - `op://citrate-infra/identity.oauth-relay/HUBSPOT_CLIENT_SECRET`
+- `op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_ID`
+- `op://citrate-infra/identity.oauth-relay/GOOGLE_CLIENT_SECRET`
 
 ## Deploy checklist (operator)
 
@@ -227,18 +252,19 @@ history. On the authorized deployment host, work in the directory containing
 the current identity `.env`.
 
 1. Check that the registered callback matches each app. GitHub uses
-   `http://127.0.0.1:8975/oauth/callback`. Notion, Slack, Asana, and
+   `http://127.0.0.1:8975/oauth/callback`; Google's Desktop client accepts
+   any loopback, so it has nothing to register. Notion, Slack, Asana, and
    HubSpot use `https://auth.citrate.ai/oauth/callback`. LinkedIn has its
    own callback in [OAUTH_LINKEDIN.md](OAUTH_LINKEDIN.md).
 2. Use the tracked [1Password template](../deploy/oauth-relay.env.tpl) from the
-   reviewed commit. It contains the GitHub, Notion, Slack, LinkedIn, Asana, and
-   HubSpot ID/secret pairs. Google stays commented. Confirm the HubSpot
+   reviewed commit. It contains the GitHub, Notion, Slack, Google, LinkedIn,
+   Asana, and HubSpot ID/secret pairs. Confirm the HubSpot
    reference resolves the rotated credential before proceeding.
 3. Run the following from the operator checkout, substituting the approved host
    and identity directory. Allow one operator to update the file at a time.
    First resolve any prior rollout and remove its named backup. The completion
    marker is emitted only when injection succeeds. The remote
-   script validates the exact twelve nonempty assignments, creates a mode-0600
+   script validates the exact fourteen nonempty assignments, creates a mode-0600
    backup, and atomically replaces `.env`. It prints no values.
 
    ```sh
@@ -257,7 +283,7 @@ the current identity `.env`.
        trap cleanup EXIT
        next=$(mktemp .env.relay-next.XXXXXX)
        cat > "$incoming"
-       prefixes="GITHUB NOTION SLACK LINKEDIN ASANA HUBSPOT"
+       prefixes="GITHUB NOTION SLACK GOOGLE LINKEDIN ASANA HUBSPOT"
 
        awk -v prefixes="$prefixes" "
          BEGIN {
