@@ -102,11 +102,19 @@ export class AttestorConfigError extends Error {
   }
 }
 
+/**
+ * Most blocks one eth_getLogs request may cover. A Citrate node refuses a range over 1,000
+ * heights with -32005 (citrate-chain core/api canonical_logs::MAX_LOG_BLOCK_RANGE), which viem
+ * reports as "Request exceeds defined limit."; a 10,000-block page refused every boot sync
+ * (identity live 2026-12-13, chain at ~130k).
+ */
+export const MAX_LOG_SPAN = 1_000n;
+
 export interface RegistryUserOpConfig extends AttestorOpConfig {
   registry: Address;
   /** First block to read registry events from (the genesis: 0). */
   fromBlock: bigint;
-  /** Block span per eth_getLogs request. */
+  /** Block span per eth_getLogs request (default and ceiling: {@link MAX_LOG_SPAN}). */
   logSpan?: bigint;
   /** How long to wait for a UserOp receipt before reporting `unknown`. */
   receiptTimeoutMs?: number;
@@ -128,7 +136,8 @@ export function userOpAttestorRegistry(
   const now = deps.now ?? Date.now;
   const address = getAddress(cfg.registry);
   const attestor = getAddress(cfg.attestor);
-  const span = cfg.logSpan ?? 10_000n;
+  const span = cfg.logSpan ?? MAX_LOG_SPAN;
+  if (span < 1n || span > MAX_LOG_SPAN) throw new AttestorConfigError(`logSpan must be 1..${MAX_LOG_SPAN}`);
   const read = <T>(functionName: string, args: readonly unknown[], blockNumber?: bigint) =>
     pub.readContract({ address, abi: ATTESTOR_REGISTRY_ABI, functionName, args, ...(blockNumber !== undefined ? { blockNumber } : {}) } as never) as Promise<T>;
   const chain = {
