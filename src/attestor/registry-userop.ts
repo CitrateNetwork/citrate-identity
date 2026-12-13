@@ -116,6 +116,10 @@ export interface RegistryUserOpConfig extends AttestorOpConfig {
   fromBlock: bigint;
   /** Block span per eth_getLogs request (default and ceiling: {@link MAX_LOG_SPAN}). */
   logSpan?: bigint;
+  /** Stops a history read between pages (the boot cap, STARK_ATTESTOR_SYNC_MAX_SEC). */
+  signal?: AbortSignal;
+  /** Called after each history page with the last block read and the head being read to. */
+  onHistoryProgress?: (read: bigint, head: bigint) => void;
   /** How long to wait for a UserOp receipt before reporting `unknown`. */
   receiptTimeoutMs?: number;
   receiptPollMs?: number;
@@ -188,8 +192,23 @@ export function userOpAttestorRegistry(
     },
     async history(a: Address, scope: Scope): Promise<TreeEvent[]> {
       const head = await pub.getBlockNumber({ cacheTime: 0 });
+      // An attestor that never posted has no events: the registry's own counters and hash-chain
+      // logs, read at the same head, prove it, so the page scan (about 10 s per 1,000 blocks on a
+      // Citrate node, identity live 2026-12-13) is skipped.
+      const at = <T>(fn: string) => read<T>(fn, [a, scope], head);
+      const [count, revoked, log, revLog] = await Promise.all([
+        at<bigint>('commitmentCount'),
+        at<bigint>('revocationCount'),
+        at<Hex>('commitmentLog'),
+        at<Hex>('revocationLog'),
+      ]);
+      if (count === 0n && revoked === 0n && BigInt(log) === 0n && BigInt(revLog) === 0n) {
+        cfg.onHistoryProgress?.(head, head);
+        return [];
+      }
       const out: { e: TreeEvent; block: bigint; index: number }[] = [];
       for (let from = cfg.fromBlock; from <= head; from += span) {
+        if (cfg.signal?.aborted) throw new AttestorConfigError('registry history read stopped (STARK_ATTESTOR_SYNC_MAX_SEC)');
         const to = from + span - 1n < head ? from + span - 1n : head;
         const logs = await pub.getContractEvents({ address, abi: ATTESTOR_REGISTRY_ABI, args: { attestor: a, scope }, fromBlock: from, toBlock: to, strict: true });
         for (const l of logs) {
@@ -200,6 +219,7 @@ export function userOpAttestorRegistry(
               : { kind: 'revoked', commitments: lower(l.args.commitments), newRoot: l.args.newRoot.toLowerCase() as Hex, revLog: l.args.revLog };
           out.push({ e, block: l.blockNumber, index: l.logIndex });
         }
+        cfg.onHistoryProgress?.(to, head);
       }
       out.sort((x, y) => (x.block === y.block ? x.index - y.index : x.block < y.block ? -1 : 1));
       return out.map((x) => x.e);

@@ -21,10 +21,11 @@ The STARK attestor (`src/attestor/stark-routes.ts`) registers KYC-verified membe
 | state | reason | what it means | members see |
 |---|---|---|---|
 | `ok` | | root posts land | normal |
+| `degraded` | `starting` | the boot runs in the background after the server listens (chain, key and registry-history checks; at most `STARK_ATTESTOR_SYNC_MAX_SEC`, default 1800 s). Progress lines: `[stark-attestor] registry history: block N of HEAD`, then `[stark-attestor] up after N s`. OIDC and every other route are served meanwhile. | `POST`/`GET` answer 503 `stark_attestor_starting` |
 | `degraded` | `root_post_failed: ...`, `registry_paused`, `worker_error: ...` | a flush gave up for a transient cause (sponsor, bundler, RPC, the registry's 72 h emergency pause); the next tick retries. Alerted after 3 in a row. | registrations queue (`status: queued`) |
 | `blocked` | `eth_call_from_contract_refused` | the node refuses `eth_call` with `from` = a contract (EIP-3607 on eth_call, revm `RejectCallerWithCode`, G-19). Every root post is simulated that way first, so none can be sent. Detected at boot by a read-only probe and on every flush. | registrations queue; nothing reaches chain |
 | `halted` | `frozen`, `diverged`, `root-reused`, `rejected` | the attestor client stopped itself; sticky until restart | `POST` answers 503 `attestor_halted` |
-| `disabled` | `boot_refused`, `halted_at_boot: ...` | enabled by env but the boot checks failed (the `[stark-attestor] disabled: ...` log line has the cause) | every call 503 `stark_attestor_unconfigured` |
+| `disabled` | `boot_refused`, `halted_at_boot: ...` | enabled by env but the boot checks failed or passed `STARK_ATTESTOR_SYNC_MAX_SEC` (the `[stark-attestor] disabled: ...` log line has the cause) | every call 503 `stark_attestor_unconfigured` |
 
 ## What to do
 
@@ -42,7 +43,7 @@ A halt is deliberate and needs a person. Restarting does not fix the cause; it o
 
 Restart procedure (any halt, after the cause is resolved):
 1. Restart the identity service the usual way for this deployment.
-2. Watch for `[stark-attestor] disabled:` in the boot log (boot re-runs the mode, scope, key and full-replay checks).
+2. The server is healthy and serves OIDC at once; the attestor boots in the background. Watch for `[stark-attestor] up after N s`, or `[stark-attestor] disabled:` (boot re-runs the mode, scope, key and full-replay checks). The replay reads `eth_getLogs` in 1,000-block pages (the node's limit), about 10 s each on a Citrate node, so a registry with events takes minutes; an attestor that never posted skips the scan (its counters and logs are zero).
 3. `GET /health`: `starkAttestor.state` should be `ok` (or `blocked` if G-19 still applies).
 4. The pending queue drains on the next ticks; overdue revocations alert after 1 h.
 
