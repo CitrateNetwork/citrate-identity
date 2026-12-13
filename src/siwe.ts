@@ -355,8 +355,8 @@ function mapSiweError(error: unknown): SiweVerificationError {
  * Production passes the Citrate RPC URL; tests can inject their own client
  * (e.g. pointed at an anvil/mock node) instead of calling this.
  */
-export function createCitratePublicClient(rpcUrl: string): PublicClient {
-  return createPublicClient({ transport: http(rpcUrl) }) as PublicClient;
+export function createCitratePublicClient(rpcUrl: string, opts: { timeoutMs?: number } = {}): PublicClient {
+  return createPublicClient({ transport: http(rpcUrl, opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) }) as PublicClient;
 }
 
 /**

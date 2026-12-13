@@ -33,7 +33,7 @@ import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
-import { mountStarkMembershipFromEnv } from './attestor/stark-routes.js';
+import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
 import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
@@ -170,6 +170,8 @@ export interface CreateProviderOptions {
    * Redis-backed limiter when `redis` is provided, else per-process.
    */
   rateLimiter?: RateLimiter;
+  /** STARK attestor boot override (tests: a slow or hanging boot must not hold the server). */
+  starkBoot?: StarkBoot;
   /**
    * AUTH-HARDEN: failed-guess backoff override (tests). Defaults to a Redis-backed store when
    * `redis` is provided, else per-process.
@@ -644,7 +646,12 @@ export async function createProvider(
   // member commitment register and the attestor's Poseidon2-KoalaBear tree roots, posted by the
   // same attestor PQAccount. Off unless CITRATE_MEMBERSHIP_ATTESTOR=stark and the chain shows
   // MemberSBTv2 in MODE_STARK; answers 503 otherwise.
-  await mountStarkMembershipFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
+  // Never awaits the chain: the attestor boots in the background (503 stark_attestor_starting on its
+  // two routes until it is up), so the server listens and serves OIDC at once (identity 2026-12-13).
+  await mountStarkMembershipFromEnv(provider, process.env, {
+    ...(options.redis ? { redis: options.redis } : {}),
+    ...(options.starkBoot ? { boot: options.starkBoot } : {}),
+  });
   // Owner decision 2026-12-09: the paymaster sponsor refuses a membership mint for a member whose
   // KYC is expired; it asks GET /membership/kyc-status (service secret, the same KYC person gate
   // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
