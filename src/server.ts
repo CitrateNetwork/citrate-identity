@@ -34,6 +34,7 @@ import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
+import { mountStarterClaimFromEnv } from './faucet/starter-routes.js';
 import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
 import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
@@ -668,6 +669,12 @@ export async function createProvider(
   // KYC is expired; it asks GET /membership/kyc-status (service secret, the same KYC person gate
   // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
   await mountMembershipKycStatusFromEnv(provider, process.env);
+
+  // Owner decision D1 (2026-12-14): starter SALT for testing the network (/faucet/starter), one
+  // claim per verified person, sent from the faucet's own PQAccount as a sponsored UserOp. Off
+  // unless FAUCET_STARTER=on with every limit set; answers 503 otherwise. Never awaits the chain:
+  // the boot checks run in the background.
+  mountStarterClaimFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
 
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
