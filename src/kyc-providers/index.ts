@@ -21,6 +21,7 @@ import { InhouseKycProvider, type InhouseKycProviderConfig } from './inhouse.js'
 import { MockKycProvider, type MockKycProviderConfig } from './mock.js';
 import type { KycProvider } from './types.js';
 import { masterKeyFromEnv } from '../kyc-crypto.js';
+import { KycPqEscrow, PgPqEscrowStore, PQ_ESCROW_FLAG } from '../kyc-pq-escrow.js';
 import { KycCaseStore } from '../kyc-cases-pg.js';
 import { startRetentionScheduler } from '../kyc-retention.js';
 import { KycAuditLog, setKycAuditLog } from '../kyc-audit-pg.js';
@@ -124,6 +125,15 @@ export async function initKycProviderFromEnv(
     // Master key is validated here (fail-closed if unset/wrong length).
     const masterKey = masterKeyFromEnv(env);
     const store = await KycCaseStore.connect(databaseUrl);
+    // L9-WP17: post-quantum escrow of case DEKs, behind KYC_PQ_ESCROW=1 (off until the owner's
+    // offline recovery key exists); on with no valid key refuses to boot.
+    let pqEscrow: KycPqEscrow | undefined;
+    if (env[PQ_ESCROW_FLAG]?.trim() === '1') {
+      const { Pool } = await import('pg');
+      const escrowStore = new PgPqEscrowStore(new Pool({ connectionString: databaseUrl }));
+      await escrowStore.ensureSchema();
+      pqEscrow = KycPqEscrow.fromEnv(env, escrowStore);
+    }
     // Boot the retention/destruction sweep (VERI-S1-WP4). Unref'd timer — never
     // keeps the process alive on its own; sweeps tier-2 biometrics + tier-1 expiry.
     startRetentionScheduler(store);
@@ -147,6 +157,7 @@ export async function initKycProviderFromEnv(
       webhookSecret,
       captureBaseUrl,
       ...(env.KYC_RETENTION_DAYS ? { retentionDays: Number(env.KYC_RETENTION_DAYS) } : {}),
+      ...(pqEscrow ? { pqEscrow } : {}),
     };
   }
 
