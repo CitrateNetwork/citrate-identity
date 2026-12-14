@@ -442,7 +442,7 @@ describe('a receipt read the bundler answers without a receipt', () => {
     await w.svc.processDue();
     expect(w.transport.sent).toHaveLength(2);
     expect(w.transport.sent[1]?.nonce).toBe(w.transport.sent[0]?.nonce);
-    expect((await w.svc.status('alice')).status).toBe('submitted');
+    expect((await w.svc.status('alice'))?.status).toBe('submitted');
   });
 
   it('dropped again and again ends at the per-person send cap, each time after a longer wait', async () => {

@@ -35,7 +35,7 @@ import { getAddress, isAddressEqual, keccak256, toHex, type Address, type Hex } 
 import type { KycCase } from '../kyc-cases-pg.js';
 import type { PqAccountBindingStore } from '../pq-account/service.js';
 import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
-import type { UserOpTransport } from '../sbt/chain.js';
+import { readReceipt, type UserOpTransport } from '../sbt/chain.js';
 import { checkKycPerson } from '../sbt/eligibility.js';
 import { AmountOutOfBounds, LaneUsed, MAX_AMOUNT_WEI, SponsorBusy, buildStarterOp, laneSequence, starterLaneKey, submitStarterOp } from './starter-op.js';
 import type { ClaimPatch, ClaimRow, StarterClaimStore } from './starter-store-pg.js';
@@ -319,14 +319,18 @@ export class StarterClaimService {
 
   /**
    * Settles a claim from the receipts of its recorded operations, once its lane has moved.
-   * Returns the settled row, or null when the claim cannot be settled yet.
+   * Returns the settled row, or null when the claim cannot be settled yet. Only a receipt settles:
+   * a recorded operation the bundler answers for without a receipt (waiting, held, dropped, or no
+   * record of it) says nothing about the claim, and the next recorded operation is read. Nothing
+   * is ever sent from here.
    */
   private async settle(row: ClaimRow, hashes: Hex[]): Promise<ClaimRow | null> {
     for (const h of hashes) {
-      const rc = await this.deps.transport.receipt(h);
-      if (rc?.success) return this.finish(row, { status: 'sent', userOpHash: h, txHash: rc.txHash, reason: undefined });
+      const rc = await readReceipt(this.deps.transport, h);
+      if (rc.kind !== 'included') continue;
+      if (rc.success) return this.finish(row, { status: 'sent', userOpHash: h, txHash: rc.txHash, reason: undefined });
       // Executed and reverted: the lane is spent and nothing was paid. Closed for review, never resent.
-      if (rc) return this.finish(row, { status: 'refused', userOpHash: h, txHash: rc.txHash, reason: 'reverted' });
+      return this.finish(row, { status: 'refused', userOpHash: h, txHash: rc.txHash, reason: 'reverted' });
     }
     return null;
   }
