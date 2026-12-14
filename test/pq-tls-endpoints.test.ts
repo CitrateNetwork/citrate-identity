@@ -256,3 +256,76 @@ describe("the treasury signer's transport (pq-tls.mjs) holds the same rule", () 
     }
   });
 });
+
+describe('review follow-up: a caller who asks for longer is given it; the scheme is judged as parsed', () => {
+  const read = (...parts: string[]) => readFileSync(join(ROOT, ...parts), 'utf8');
+
+  it("the chain client's whole-call bound is never shorter than the caller's timeout", () => {
+    const d = (pqTls as unknown as { pqHttpDeadlineMs: (t?: number, base?: number) => number }).pqHttpDeadlineMs;
+    expect(d(undefined)).toBe(pqTls.DEFAULT_DEADLINE_MS);
+    expect(d(5_000)).toBe(pqTls.DEFAULT_DEADLINE_MS);
+    expect(d(pqTls.DEFAULT_DEADLINE_MS)).toBe(pqTls.DEFAULT_DEADLINE_MS);
+    expect(d(60_000)).toBe(60_000);
+    expect(d(Number.NaN)).toBe(pqTls.DEFAULT_DEADLINE_MS);
+    expect(d(-1)).toBe(pqTls.DEFAULT_DEADLINE_MS);
+    // The attestor's boot client asks for 60 s and builds its client through pqHttp.
+    expect(read('src', 'attestor', 'stark-routes.ts')).toContain('export const BOOT_RPC_TIMEOUT_MS = 60_000;');
+  });
+
+  it('a chain client built with a longer timeout is not cut off at the shorter default bound', async () => {
+    // A 400 ms default bound and an endpoint that answers after 900 ms.
+    const { createServer } = await import('node:https');
+    const srv = createServer({ cert: pem.cert, key: pem.key, ecdhCurve: 'X25519MLKEM768', minVersion: 'TLSv1.3' }, (req, res) => {
+      req.resume();
+      req.on('end', () =>
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"jsonrpc":"2.0","id":1,"result":"0x9d0c"}');
+        }, 900),
+      );
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const url = `https://localhost:${(srv.address() as { port: number }).port}`;
+    type Opts = { timeoutMs?: number; ca?: string; baseDeadlineMs?: number };
+    const pqHttp = pqTls.pqHttp as unknown as (u: string, o: Opts) => ReturnType<typeof pqTls.pqHttp>;
+    const call = (o: Opts) =>
+      pqHttp(url, o)({ retryCount: 0 }).request({ method: 'eth_chainId' }) as Promise<unknown>;
+    try {
+      // The caller asked for 3 s: the answer at 900 ms arrives.
+      await expect(call({ timeoutMs: 3_000, ca: pem.cert, baseDeadlineMs: 400 })).resolves.toBe('0x9d0c');
+      // No longer timeout asked for: the default bound still ends the call.
+      await expect(call({ ca: pem.cert, baseDeadlineMs: 400 })).rejects.toThrow();
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it('the signer picks the transport for its status hop from the parsed scheme, whatever its case', async () => {
+    const mod = (await import(pathToFileURL(join(ROOT, 'services', 'treasury-signer', 'pq-tls.mjs')).href)) as {
+      pqFetch: typeof fetch;
+      fetchFor: (url: string) => typeof fetch;
+    };
+    for (const u of ['https://id.example', 'HTTPS://id.example', 'Https://id.example/base', ' https://id.example']) {
+      expect(mod.fetchFor(u), u).toBe(mod.pqFetch);
+    }
+    for (const u of ['http://127.0.0.1:8080', 'HTTP://identity:8080', 'http://identity:8080/x']) {
+      expect(mod.fetchFor(u), u).toBe(globalThis.fetch);
+    }
+    expect(() => mod.fetchFor('not a url')).toThrow();
+    expect(() => mod.fetchFor('ftp://id.example')).toThrow();
+    // An upper-case scheme to a classical-only endpoint is refused, and nothing is served.
+    const before = classical.requests();
+    const upper = classical.url.replace(/^https:/, 'HTTPS:');
+    await expect(mod.fetchFor(upper)(upper, { signal: AbortSignal.timeout(3_000) })).rejects.toMatchObject({ name: 'PqTlsError' });
+    expect(classical.requests()).toBe(before);
+    const signer = read('services', 'treasury-signer', 'server.mjs');
+    expect(signer).toContain('const statusFetch = fetchFor(KYC_STATUS.base);');
+    expect(signer).not.toMatch(/startsWith\("https:?"\)/);
+  });
+
+  it('pq-tls.mjs names the test file that holds it to src/pq-tls.ts', () => {
+    const named = /test\/[a-z0-9-]+\.test\.ts/.exec(read('services', 'treasury-signer', 'pq-tls.mjs'))?.[0];
+    expect(named).toBe('test/pq-tls-endpoints.test.ts');
+  });
+});
