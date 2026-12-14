@@ -121,7 +121,7 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startSigner(seedState?: unknown): Promise<void> {
+async function startSigner(seedState?: unknown, extraEnv: Record<string, string> = {}): Promise<void> {
   dir = mkdtempSync(join(tmpdir(), "signer-genesis-"));
   const stateFile = join(dir, "state.json");
   if (seedState) writeFileSync(stateFile, JSON.stringify(seedState));
@@ -136,6 +136,7 @@ async function startSigner(seedState?: unknown): Promise<void> {
       MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: SBT,
       TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: key,
       TREASURY_STATE_FILE: stateFile, PORT: String(port),
+      ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -349,6 +350,67 @@ describe("treasury signer: expectedGenesis pin (fail closed)", { timeout: 30_000
     const line = signerOut.split("\n").find((l) => l.includes("grant refused")) ?? "";
     expect(line).not.toContain(TOKEN);
     expect(line).not.toContain("sub-1");
+  });
+});
+
+// The signer sends ordinary account transactions from one secp256k1 key. A network that
+// accepts value moves only from hybrid PQ accounts cannot include them, so the signer
+// answers 410 there instead of reading grant state or broadcasting.
+describe("treasury signer: a PQ-accounts-only network is refused", { timeout: 30_000 }, () => {
+  const TOK1B = "0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e";
+
+  it("/grant answers 410 not_available_on_this_network before any grant read or broadcast", async () => {
+    chain.genesis = () => TOK1B; chain.subBound = false; chain.bondExists = false; chain.balance = "0x0"; chain.acceptBroadcasts = true;
+    await startSigner();
+    const r = await postGrant(grantBody({ expectedGenesis: TOK1B }));
+    expect(r.status).toBe(410);
+    expect(r.json).toEqual({ error: "not_available_on_this_network" });
+    expect(legReads()).toEqual([]);
+    expect(broadcasts()).toEqual([]);
+  });
+
+  it("the refusal does not depend on what the caller pins (a different pin is still 410, not 412)", async () => {
+    chain.genesis = () => TOK1B; chain.acceptBroadcasts = true;
+    await startSigner();
+    const r = await postGrant(grantBody({ expectedGenesis: R1006 }));
+    expect(r.status).toBe(410);
+    expect(broadcasts()).toEqual([]);
+  });
+
+  it("a network that becomes PQ-accounts-only between legs sends nothing further", async () => {
+    // First lookup (the pre-leg pin) sees the old generation, the pre-broadcast re-check sees TOK1B.
+    chain.genesis = (n) => (n === 0 ? R1006 : TOK1B); chain.subBound = false; chain.acceptBroadcasts = true;
+    await startSigner();
+    const r = await postGrant(grantBody());
+    expect(r.status).toBe(410);
+    expect(broadcasts()).toEqual([]);
+  });
+
+  it("/health names the network: supported, pq-accounts-only, or unknown when the lookup fails", async () => {
+    await startSigner();
+    const health = async () => (await (await fetch(`${signerUrl}/health`)).json()) as { genesis: string | null; network: string };
+    expect((await health()).network).toBe("supported");
+    chain.genesis = () => TOK1B;
+    expect(await health()).toMatchObject({ genesis: TOK1B, network: "pq-accounts-only" });
+    chain.genesis = () => "error";
+    expect(await health()).toMatchObject({ genesis: null, network: "unknown" });
+  });
+
+  it("TREASURY_PQ_ONLY_GENESES adds a network without a release; a malformed entry refuses the start", async () => {
+    await startSigner(undefined, { TREASURY_PQ_ONLY_GENESES: ` ${R1006.toUpperCase().replace("0X", "0x")} ` });
+    const r = await postGrant(grantBody());
+    expect(r.status).toBe(410);
+    expect(legReads()).toEqual([]);
+    await stopSigner();
+    await expect(startSigner(undefined, { TREASURY_PQ_ONLY_GENESES: "0x1234" })).rejects.toThrow(/signer did not start/);
+    expect(signerOut).toMatch(/TREASURY_PQ_ONLY_GENESES/);
+  });
+
+  it("an ordinary network is unchanged: the grant legs still run", async () => {
+    await startSigner();
+    const r = await postGrant(grantBody());
+    expect(r.status).toBe(200);
+    expect(legReads().length).toBeGreaterThan(0);
   });
 });
 

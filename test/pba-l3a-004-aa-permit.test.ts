@@ -50,7 +50,7 @@ beforeAll(async () => {
   probe.close();
   baseUrl = `http://127.0.0.1:${port}`;
   provider = await createProvider(baseUrl, { googleEnabled: false });
-  mountAaRoutes(provider, { config, rpcUrl: 'http://127.0.0.1:9' });
+  mountAaRoutes(provider, { config, rpcUrl: 'http://127.0.0.1:9', stack: 'kernel' });
   server = createServer(provider.callback());
   await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
 });
@@ -258,7 +258,7 @@ describe('PBA-L3a-004 initData ownership rules (unit)', () => {
     probe.close();
     const url = `http://127.0.0.1:${port}`;
     const p2 = await createProvider(url, { googleEnabled: false });
-    mountAaRoutes(p2, { config: { ...config, ecdsaValidator: undefined, webauthnValidator: undefined }, rpcUrl: 'http://127.0.0.1:9' });
+    mountAaRoutes(p2, { config: { ...config, ecdsaValidator: undefined, webauthnValidator: undefined }, rpcUrl: 'http://127.0.0.1:9', stack: 'kernel' });
     const s2 = createServer(p2.callback());
     await new Promise<void>((r) => s2.listen(port, '127.0.0.1', r));
     try {
@@ -285,7 +285,7 @@ describe('PBA-L3a-004 one configured validator kind is enough', () => {
     probe.close();
     const url = `http://127.0.0.1:${port}`;
     const p3 = await createProvider(url, { googleEnabled: false });
-    mountAaRoutes(p3, { config: { ...config, webauthnValidator: undefined }, rpcUrl: 'http://127.0.0.1:9' });
+    mountAaRoutes(p3, { config: { ...config, webauthnValidator: undefined }, rpcUrl: 'http://127.0.0.1:9', stack: 'kernel' });
     const s3 = createServer(p3.callback());
     await new Promise<void>((r) => s3.listen(port, '127.0.0.1', r));
     try {
@@ -338,7 +338,7 @@ describe('PBA-L3a-004 verifier nit: the permit budget is shared across instances
       probe.close();
       const url = `http://127.0.0.1:${port}`;
       const p = await createProvider(url, { googleEnabled: false });
-      mountAaRoutes(p, { config, rpcUrl: 'http://127.0.0.1:9', redis } as never);
+      mountAaRoutes(p, { config, rpcUrl: 'http://127.0.0.1:9', redis, stack: 'kernel' } as never);
       const s = createServer(p.callback());
       await new Promise<void>((r) => s.listen(port, '127.0.0.1', r));
       const client = await p.Client.find('citrate-radar');

@@ -508,6 +508,20 @@ describe("POST /kyc-attest: auth, pin and fail-closed", { timeout: 30_000 }, () 
     expect(broadcasts()).toBe(0);
   });
 
+  it("a PQ-accounts-only network is refused (410) before any lookup or broadcast, whatever the caller pins", async () => {
+    const TOK1B = "0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e";
+    chain.genesis = () => TOK1B;
+    await startSigner();
+    for (const expectedGenesis of [TOK1B, R1007]) {
+      const r = await attest({ expectedGenesis });
+      expect(r.status).toBe(410);
+      expect(r.json.error).toBe("not_available_on_this_network");
+    }
+    expect(kyc.seen).toEqual([]);
+    expect(chainReads()).toEqual([]);
+    expect(broadcasts()).toBe(0);
+  });
+
   it("refuses a missing expectedGenesis (422) and a different generation (412) before any lookup", async () => {
     await startSigner();
     const body = attestBody(); delete (body as Record<string, unknown>).expectedGenesis;
