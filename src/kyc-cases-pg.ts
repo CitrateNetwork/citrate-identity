@@ -448,6 +448,23 @@ export class KycCaseStore {
     await this.pool.query(`INSERT INTO kyc_adult_checks (case_id, result, checked_at) VALUES ($1, $2, $3)`, [caseId, result, now]);
   }
 
+  async clearAdultCheck(caseId: string): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+  }
+
+  /**
+   * Take an undecided-again case back to capture: the decision, its time and the screening
+   * result are removed and the case is `pending`. Only for a case waiting for review, inside
+   * the unit that changes its capture (see `kyc-capture.ts`); the retention window is kept.
+   */
+  async clearDecision(caseId: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE kyc_cases SET status = 'pending', decision = NULL, decision_at = NULL, screening_result = NULL, updated_at = $2
+       WHERE case_id = $1`,
+      [caseId, Date.now()],
+    );
+  }
+
   async getAdultCheck(caseId: string): Promise<'adult' | 'minor' | 'unknown' | null> {
     const r = await this.pool.query(`SELECT result FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     const row = r.rows[0] as { result: string } | undefined;

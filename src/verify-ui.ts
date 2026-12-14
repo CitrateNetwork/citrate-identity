@@ -28,7 +28,12 @@
 import { COUNTRIES, US_STATES, renderOptions } from './verify-geo.js';
 import { citrateLoaderSvg, CITRATE_LOADER_SCRIPT } from './verify-loader.js';
 
-export function renderCaptureUI(): string {
+/**
+ * @param nonce the nonce of this response's script policy (see `capturePageHeaders`); the one
+ *   inline script carries it. Omitted only when the page is rendered outside a response.
+ */
+export function renderCaptureUI(nonce?: string): string {
+  const scriptOpen = nonce && /^[A-Za-z0-9_-]+$/.test(nonce) ? `<script nonce="${nonce}">` : '<script>';
   return `<!doctype html>
 <html lang="en" data-theme="light"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -47,7 +52,7 @@ export function renderCaptureUI(): string {
   --font-mono:'Geist Mono',ui-monospace,"SF Mono",Menlo,monospace;
   --canvas:#f1eee6; --surface:#faf8f3; --surface-2:#ffffff; --surface-sunk:#ecebe4;
   --border:#dbdcd5; --border-strong:#c3c4be;
-  --text-1:#0e0f0c; --text-2:#555851; --text-3:#8a8c84;
+  --text-1:#0e0f0c; --text-2:#555851; --text-3:#666960;
   --accent:#8ecc09; --accent-fg:#112005; --accent-tint:#e8f3c6;
   --success:#4f8a05; --danger:#a72414;
   --header-bg:#0f2a1a; --header-fg:#f1eee6; --header-fg-2:#9db8a6; --header-border:rgba(205,231,214,.14);
@@ -92,6 +97,7 @@ a { color:var(--success); }
 video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#0002; margin-top:.5rem; }
 .muted { color:var(--text-3); font-size:.82rem; }
 .err { color:var(--danger); } .ok { color:var(--success); }
+#alert { font-size:.82rem; font-weight:500; }
 .steps { display:flex; gap:.35rem; font-family:var(--font-mono); font-size:10px; letter-spacing:.06em; text-transform:uppercase; margin:1rem 0 .25rem; }
 .steps span { flex:1; text-align:center; padding:.4rem .25rem; border-radius:var(--r-1); background:var(--surface-sunk); color:var(--text-3); }
 .steps span.active { background:var(--accent); color:var(--accent-fg); }
@@ -129,6 +135,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 <p class="lede">We use this only to confirm your identity and that you're a real person, and to respond if lawfully subpoenaed. Your ID and face are <strong>encrypted on this device before upload</strong>. You take each photo yourself and can retake it before it is sent. Your face photo is deleted right after the match.</p>
 <div class="steps"><span id="s1" class="active">1 · Consent</span><span id="s2">2 · Document</span><span id="s3">3 · Face</span></div>
 <div id="status" class="muted" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="alert" class="err" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
 <div id="step-consent" class="card">
   <h2 id="h-consent" tabindex="-1">Step 1: Consent and details</h2>
@@ -226,15 +233,22 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
   </div>
 </div>
 
-<script>
+${scriptOpen}
 ${CITRATE_LOADER_SCRIPT}
 (() => {
   const qs = (id) => document.getElementById(id);
   const session = new URLSearchParams(location.search).get('session');
-  // One live region for every state change. Errors are announced at once (role=alert).
+  // Two live regions, both in the page from the start (a region whose role changes later is
+  // not announced reliably): progress goes to the polite one, errors to the alert one. Only
+  // one has text at a time. The same error twice in a row is still a change of text, so it
+  // is announced again.
+  let alertFlip = false;
   const setStatus = (msg, cls) => {
-    const s = qs('status'); s.textContent = msg || ''; s.className = cls || 'muted';
-    s.setAttribute('role', cls === 'err' ? 'alert' : 'status');
+    const s = qs('status'), a = qs('alert'), isErr = cls === 'err';
+    s.textContent = isErr ? '' : (msg || ''); s.className = isErr ? 'muted' : (cls || 'muted');
+    if (!isErr || !msg) { a.textContent = ''; return; }
+    alertFlip = a.textContent === msg ? !alertFlip : false;
+    a.textContent = alertFlip ? msg + '\u00a0' : msg;
   };
   const show = (id, on) => qs(id).classList.toggle('hidden', !on);
   const focusOn = (id) => { const el = qs(id); if (el && el.focus) el.focus(); };
@@ -277,6 +291,7 @@ ${CITRATE_LOADER_SCRIPT}
     if (e.status === 401) return EXPIRED;
     if (e.status === 403) return 'This link only works in the browser that started the verification. Open it there, or scan the phone code it shows.';
     if (e.status === 409) return 'This verification is closed, so its photos can no longer be changed.';
+    if (e.status === 503) return 'The photo could not be saved just now.' + kept + ' Try again in a moment.';
     if (e.status === 429) return 'Too many photos were sent for this step. Wait a while, then try again.' + kept;
     if (e.status === 400 || e.status === 413) return 'That photo is too large to send. Retake it or choose a smaller file.';
     return 'The upload failed.' + kept + ' Try again in a moment.';
@@ -345,7 +360,7 @@ ${CITRATE_LOADER_SCRIPT}
 
   // ---- Step 2: ID photo. The person presses the shutter, reviews, then keeps or retakes. ----
   // frontBlob/backBlob: photos the person accepted. idPending: the photo under review.
-  let frontBlob = null, backBlob = null, idPending = null;
+  let frontBlob = null, backBlob = null, idPending = null, idTaking = false;
   let idStream = null, idRAF = 0, idSide = 'front', docBusy = false, uploadMode = false;
   const upUrl = { front: null, back: null };
 
@@ -434,14 +449,16 @@ ${CITRATE_LOADER_SCRIPT}
   }
   function takeIdPhoto() {
     const v = qs('id-cam');
-    if (!idStream || !v.videoWidth || idPending || docBusy) return;
+    if (!idStream || !v.videoWidth || idPending || idTaking || docBusy) return;
+    idTaking = true; // set before the photo is encoded: a second press does nothing
     const sharp = frameSharpness(v) > SHARP;
     stopGuide();
     const c = qs('id-canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
     c.getContext('2d').drawImage(v, 0, 0);
     c.toBlob((blob) => {
-      wipeCanvas('id-canvas');
+      wipeCanvas('id-canvas'); idTaking = false;
       if (!blob) { setStatus('The photo could not be taken. Press Take photo again.', 'err'); guideLoop(); return; }
+      dropIdPending(); // never two previews: an earlier one is released first
       idPending = { blob, url: URL.createObjectURL(blob) };
       const img = qs('id-review-img'); img.src = idPending.url;
       img.alt = 'The photo you just took of the ' + (idSide === 'front' ? 'front' : 'back') + ' of your ID';
@@ -496,7 +513,7 @@ ${CITRATE_LOADER_SCRIPT}
   // ---- Step 3: face photo. Same rule: the person presses the shutter, reviews, keeps or retakes. ----
   // The page does not judge liveness. The presentation-attack and face-match checks run on
   // the server against the uploaded photo.
-  let liveStream = null, livePending = null, liveBusy = false;
+  let liveStream = null, livePending = null, liveBusy = false, liveTaking = false;
   function stopLiveCamera() { if (liveStream) liveStream.getTracks().forEach((t) => t.stop()); liveStream = null; qs('cam').srcObject = null; }
   function dropLivePending() {
     if (livePending) URL.revokeObjectURL(livePending.url);
@@ -526,12 +543,14 @@ ${CITRATE_LOADER_SCRIPT}
   }
   function takeLivePhoto() {
     const v = qs('cam');
-    if (!liveStream || !v.videoWidth || livePending || liveBusy) return;
+    if (!liveStream || !v.videoWidth || livePending || liveTaking || liveBusy) return;
+    liveTaking = true;
     const c = qs('shot'); c.width = v.videoWidth; c.height = v.videoHeight;
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
     c.toBlob((blob) => {
-      wipeCanvas('shot');
+      wipeCanvas('shot'); liveTaking = false;
       if (!blob) { setStatus('The photo could not be taken. Press Take photo again.', 'err'); return; }
+      dropLivePending();
       livePending = { blob, url: URL.createObjectURL(blob) };
       const img = qs('live-review-img'); img.src = livePending.url; img.alt = 'The photo you just took of your face';
       show('cam', false); show('live-review-img', true); show('live-actions', false); show('live-review', true);
