@@ -177,8 +177,12 @@ class Page {
   }
 
   boot(): void {
-    const script = /<script>([\s\S]*)<\/script>/.exec(this.html)?.[1];
-    if (!script) throw new Error('no inline script in the served page');
+    // The page has one inline script. Cut it out by position (this reads our own page; it
+    // is not HTML filtering).
+    const open = this.html.indexOf('<script>');
+    const close = this.html.lastIndexOf('</script>');
+    if (open < 0 || close < open) throw new Error('no inline script in the served page');
+    const script = this.html.slice(open + '<script>'.length, close);
     const page = this;
     const document = { getElementById: (id: string) => this.els.get(id) ?? null };
     const location = { search: '?session=tok-1', href: '', reload: () => undefined };
