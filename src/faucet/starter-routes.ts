@@ -53,8 +53,9 @@ import { mldsaSupported } from '../pq-recovery/crypto.js';
 import type { RedisLike } from '../redis.js';
 import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
-import { checkRpcUrl, jsonRpc, rpcUserOpTransport, viemSbtChain } from '../sbt/chain.js';
+import { checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
+import { networkFees, serviceOpTransport } from '../sbt/sponsored-op.js';
 import { MAX_AMOUNT_WEI, MAX_CLAIMS_PER_DAY_CEILING, StarterClaimService, type StarterChain, type StarterClaimConfig } from './starter-claim.js';
 import { PgStarterClaimStore } from './starter-store-pg.js';
 
@@ -64,8 +65,8 @@ type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 export const STARTER_PATH = '/faucet/starter';
 export const CLAIM_REQUESTS_PER_USER_PER_HOUR = 6;
 export const STATUS_REQUESTS_PER_USER_PER_HOUR = 120;
-/** The gate's header carrying a deployed account's creation proof (citrate-bundler gate). */
-export const CREATION_HEADER = 'x-citrate-pq-account-creation';
+
+export { CREATION_HEADER, withCreationProof } from '../sbt/sponsored-op.js';
 
 export type CallerResolver = (provider: Provider, ctx: Ctx) => Promise<{ accountId: string; clientId: string } | null>;
 
@@ -181,12 +182,6 @@ export function pauseSwitch(e: Pick<StarterEnv, 'paused' | 'pauseFile'>, exists:
   return () => e.paused || (e.pauseFile !== undefined && exists(e.pauseFile));
 }
 
-/** A fetch that adds the faucet account's creation proof for the bundler gate. */
-export function withCreationProof(factoryData: Hex, base: typeof fetch = fetch): typeof fetch {
-  return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-    base(input, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), [CREATION_HEADER]: factoryData } })) as typeof fetch;
-}
-
 async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: StarterClaimService; workerIntervalSec: number }> {
   const pq = parsePqAccountEnv(env);
   const db = env.DATABASE_URL?.trim();
@@ -226,11 +221,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     getCode: async (a) => ((await client.getCode({ address: a })) ?? '0x') as Hex,
     getBalance: (a) => client.getBalance({ address: a }),
     getNonce: (sender, k) => sbtChain.getNonce(sender, k),
-    async fees() {
-      // The network's gas price for both fields, as the member app does (citrate-core pq_member_account).
-      const p = await client.getGasPrice();
-      return { maxFeePerGas: p, maxPriorityFeePerGas: p };
-    },
+    fees: () => networkFees(client),
   };
   const config: StarterClaimConfig = {
     chainId: pq.chainId,
@@ -257,11 +248,12 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     accounts: await PgPqAccountBindingStore.connect(db),
     store,
     chain,
-    transport: rpcUserOpTransport({
-      bundler: jsonRpc(m.bundlerUrl, { fetchImpl: withCreationProof(m.faucetFactoryData) }),
-      sponsor: jsonRpc(m.sponsorUrl),
+    transport: serviceOpTransport({
+      bundlerUrl: m.bundlerUrl,
+      sponsorUrl: m.sponsorUrl,
       entryPoint: m.entryPoint,
       chainId: pq.chainId,
+      senderFactoryData: m.faucetFactoryData,
     }),
     key,
     audit,
