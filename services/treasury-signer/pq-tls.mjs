@@ -1,7 +1,7 @@
 // Outbound HTTPS with the hybrid post-quantum key exchange REQUIRED, for the treasury signer.
 //
 // The same policy as the identity service's src/pq-tls.ts (this service ships as its own image
-// and cannot import it; test/pq-tls-treasury-signer.test.ts holds the two to the same behaviour):
+// and cannot import it; test/pq-tls-endpoints.test.ts holds the two to the same behaviour):
 //   - https: node:https, TLS 1.3 only, offering ONLY the X25519MLKEM768 group. An endpoint that
 //     does not offer it fails the handshake; the call rejects, with no classical retry and no
 //     setting that enables one.
@@ -137,3 +137,16 @@ export function createPqFetch(opts = {}) {
 }
 
 export const pqFetch = createPqFetch();
+
+/**
+ * The fetch for a base URL this service was configured with, chosen on the PARSED scheme (a URL
+ * scheme is case-insensitive): https goes through the hybrid-required transport; http keeps the
+ * platform fetch (the caller's own configuration check decides which http hosts are allowed).
+ * Anything else, or a value that is not a URL, throws.
+ */
+export function fetchFor(url) {
+  const protocol = new URL(String(url).trim()).protocol;
+  if (protocol === "https:") return pqFetch;
+  if (protocol === "http:") return globalThis.fetch;
+  throw new PqTlsError(`unsupported URL scheme ${protocol}`);
+}

@@ -71,7 +71,7 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { timingSafeEqual, createHash } from "node:crypto";
-import { pqFetch, checkPqEndpointUrl } from "./pq-tls.mjs";
+import { pqFetch, checkPqEndpointUrl, fetchFor } from "./pq-tls.mjs";
 
 const need = (k) => { const v = process.env[k]; if (!v || !v.trim()) throw new Error(`${k} is required`); return v.trim(); };
 
@@ -461,7 +461,7 @@ async function requireStoredKycVerified(sub) {
   try {
     // https goes through the hybrid-required transport; plain http is only ever loopback or an
     // in-network service name (kycStatusConfig), which has no TLS to negotiate.
-    const statusFetch = KYC_STATUS.base.startsWith("https:") ? pqFetch : fetch;
+    const statusFetch = fetchFor(KYC_STATUS.base);
     res = await statusFetch(`${KYC_STATUS.base}/kyc/status?sub=${encodeURIComponent(sub)}`, {
       headers: { authorization: `Bearer ${KYC_STATUS.secret}`, accept: "application/json" },
       redirect: "error", signal: AbortSignal.timeout(KYC_STATUS_TIMEOUT_MS),

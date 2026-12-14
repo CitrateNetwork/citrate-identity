@@ -236,11 +236,28 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
 export const pqFetch: typeof fetch = createPqFetch();
 
 /**
- * viem `http` transport over {@link pqFetch}: the one transport factory for the chain RPC. A URL
- * the transport would refuse (plain http to a non-local host) throws here, when the client is
- * built, not at the first call.
+ * The whole-call bound for a chain client: never shorter than the timeout its caller asked for
+ * (the attestor's boot client asks for 60 s), and never shorter than the default bound.
  */
-export function pqHttp(rpcUrl: string, opts: { timeoutMs?: number; fetchFn?: typeof fetch } = {}): HttpTransport {
+export function pqHttpDeadlineMs(timeoutMs?: number, baseMs: number = DEFAULT_DEADLINE_MS): number {
+  return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > baseMs ? timeoutMs : baseMs;
+}
+
+/**
+ * viem `http` transport over the hybrid-required fetch: the one transport factory for the chain
+ * RPC. A URL the transport would refuse (plain http to a non-local host) throws here, when the
+ * client is built, not at the first call. `timeoutMs` is the caller's own timeout (viem ends the
+ * call there); the transport's whole-call bound is at least as long ({@link pqHttpDeadlineMs}).
+ * `ca` is an extra CA for a devnet or test endpoint; `baseDeadlineMs` replaces the default bound
+ * (tests).
+ */
+export function pqHttp(
+  rpcUrl: string,
+  opts: { timeoutMs?: number; fetchFn?: typeof fetch; ca?: string; baseDeadlineMs?: number } = {},
+): HttpTransport {
   checkPqEndpointUrl(rpcUrl, 'the chain RPC URL');
-  return http(rpcUrl, { fetchFn: opts.fetchFn ?? pqFetch, ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
+  const deadlineMs = pqHttpDeadlineMs(opts.timeoutMs, opts.baseDeadlineMs);
+  const plain = opts.ca === undefined && deadlineMs === DEFAULT_DEADLINE_MS;
+  const fetchFn = opts.fetchFn ?? (plain ? pqFetch : createPqFetch({ deadlineMs, ...(opts.ca ? { ca: opts.ca } : {}) }));
+  return http(rpcUrl, { fetchFn, ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
 }
