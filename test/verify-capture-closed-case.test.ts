@@ -310,6 +310,13 @@ describe('one readable capture per step and the cap, under concurrency', () => {
   });
 });
 
+/** The opening tags of the page's script elements, cut out by position (this reads our own page). */
+function scriptOpenTags(html: string): string[] {
+  const out: string[] = [];
+  for (let i = html.indexOf('<script'); i >= 0; i = html.indexOf('<script', i + 1)) out.push(html.slice(i, html.indexOf('>', i) + 1));
+  return out;
+}
+
 describe('response headers of the capture page', () => {
   it('sends a policy that names the page script by nonce, forbids framing and sends no referrer', async () => {
     const r = await fetch(`${baseUrl}/verify?session=x`);
@@ -337,7 +344,7 @@ describe('response headers of the capture page', () => {
     expect(r.headers.get('cache-control')).toBe('no-store');
 
     // Every script element of the page carries that nonce; none is unmarked.
-    const scripts = html.match(/<script\b[^>]*>/g) ?? [];
+    const scripts = scriptOpenTags(html);
     expect(scripts.length).toBeGreaterThan(0);
     for (const tag of scripts) expect(tag).toBe(`<script nonce="${nonce}">`);
     // No inline event handler attribute (the policy would block it).

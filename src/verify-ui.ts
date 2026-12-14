@@ -33,7 +33,7 @@ import { citrateLoaderSvg, CITRATE_LOADER_SCRIPT } from './verify-loader.js';
  *   inline script carries it. Omitted only when the page is rendered outside a response.
  */
 export function renderCaptureUI(nonce?: string): string {
-  const scriptOpen = nonce && /^[A-Za-z0-9_-]+$/.test(nonce) ? `<script nonce="${nonce}">` : '<script>';
+  const nonceAttr = nonce && /^[A-Za-z0-9_-]+$/.test(nonce) ? ` nonce="${nonce}"` : '';
   return `<!doctype html>
 <html lang="en" data-theme="light"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -233,7 +233,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
   </div>
 </div>
 
-${scriptOpen}
+<script${nonceAttr}>
 ${CITRATE_LOADER_SCRIPT}
 (() => {
   const qs = (id) => document.getElementById(id);

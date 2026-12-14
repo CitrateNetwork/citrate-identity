@@ -340,6 +340,13 @@ describe('capture page: controls and copy', () => {
   });
 });
 
+/** The opening tags of the page's script elements, cut out by position (this reads our own page). */
+function scriptOpenTags(html: string): string[] {
+  const out: string[] = [];
+  for (let i = html.indexOf('<script'); i >= 0; i = html.indexOf('<script', i + 1)) out.push(html.slice(i, html.indexOf('>', i) + 1));
+  return out;
+}
+
 /** WCAG 2 contrast ratio of two #rrggbb colours. */
 function contrast(a: string, b: string): number {
   const lum = (hex: string) => {
@@ -449,9 +456,9 @@ describe('capture page: one photo per press', () => {
   });
 
   it('the page script carries the response nonce when one is given, and only then', () => {
-    expect(renderCaptureUI('abcDEF123_-xyz').match(/<script\b[^>]*>/g)).toEqual(['<script nonce="abcDEF123_-xyz">']);
-    expect(renderCaptureUI().match(/<script\b[^>]*>/g)).toEqual(['<script>']);
-    expect(renderCaptureUI('"><x').match(/<script\b[^>]*>/g)).toEqual(['<script>']);
+    expect(scriptOpenTags(renderCaptureUI('abcDEF123_-xyz'))).toEqual(['<script nonce="abcDEF123_-xyz">']);
+    expect(scriptOpenTags(renderCaptureUI())).toEqual(['<script>']);
+    expect(scriptOpenTags(renderCaptureUI('"><x'))).toEqual(['<script>']);
   });
 });
 
