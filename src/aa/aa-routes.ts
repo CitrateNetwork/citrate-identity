@@ -44,6 +44,7 @@ import { getUserStore, getWebAuthnStore } from '../auth/stores.js';
 import { createRateLimiter, type RateLimiter } from '../auth/rate-limit.js';
 import { isRevokedByEpoch, tokenAuthSec } from '../auth/account-epoch.js';
 import type { RedisLike } from '../redis.js';
+import { isRecognisedNonProduction } from '../production-env.js';
 
 /**
  * PBA-L3a-004: longest permit lifetime the authority signs. One hour (the
@@ -136,13 +137,19 @@ export type AaStack = 'kernel' | 'pq';
  * Parses CITRATE_AA_STACK (default pq). An unknown value throws, and so does `kernel` in
  * production: the boot refuses instead of serving a wallet stack the network cannot run.
  */
-export function parseAaStack(raw: string | undefined, nodeEnv: string | undefined = process.env.NODE_ENV): AaStack {
+export function parseAaStack(
+  raw: string | undefined,
+  env: { NODE_ENV?: string | undefined; CITRATE_ENV?: string | undefined } = process.env,
+): AaStack {
   const v = (raw ?? 'pq').trim();
   if (v !== 'kernel' && v !== 'pq') throw new Error(`CITRATE_AA_STACK must be kernel or pq (got "${v}")`);
-  if (v === 'kernel' && nodeEnv === 'production') {
+  // The shared rule (production-env.ts): kernel only where the environment names itself as a
+  // recognised non-production one. NODE_ENV or CITRATE_ENV = production, an unset NODE_ENV and
+  // a misspelt one are all refused.
+  if (v === 'kernel' && !isRecognisedNonProduction(env)) {
     throw new Error(
-      'CITRATE_AA_STACK=kernel is refused in production: the classical Kernel wallet stack is not available on this network ' +
-        '(new wallets are hybrid PQAccounts; set CITRATE_AA_STACK=pq or leave it unset)',
+      'CITRATE_AA_STACK=kernel is refused outside a named test or development environment: the classical Kernel wallet stack ' +
+        'is not available on this network (new wallets are hybrid PQAccounts; set CITRATE_AA_STACK=pq or leave it unset)',
     );
   }
   return v;

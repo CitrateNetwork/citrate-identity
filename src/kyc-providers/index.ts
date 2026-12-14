@@ -25,6 +25,7 @@ import { KycCaseStore } from '../kyc-cases-pg.js';
 import { startRetentionScheduler } from '../kyc-retention.js';
 import { KycAuditLog, setKycAuditLog } from '../kyc-audit-pg.js';
 import { initSanctionsFromEnv } from '../kyc-sanctions.js';
+import { isProductionEnv } from '../production-env.js';
 
 export * from './types.js';
 export { KYC_LEVELS, type KycLevel, isKycLevel } from './level-hints.js';
@@ -99,7 +100,7 @@ export async function initKycProviderFromEnv(
     return undefined;
   }
   const isProduction =
-    env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+    isProductionEnv(env);
 
   const factoryEnv: KycProviderFactoryEnv = {
     provider: name,

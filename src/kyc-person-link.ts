@@ -31,6 +31,7 @@
 import { MAX_PLAUSIBLE_AGE, ageOn, resolveBirthDate } from './kyc-adult.js';
 import { normaliseIdNumber, type DedupAttributes, type DedupGate, type DedupRefusal } from './kyc-dedup.js';
 import { openField } from './kyc-crypto.js';
+import { isRecognisedNonProduction } from './production-env.js';
 
 /** What was read off the document (analyzer output, or a reviewer's reading). */
 export interface DocumentReading {
@@ -77,22 +78,8 @@ export class ReviewerReadingConfigError extends Error {
   }
 }
 
-/** The only NODE_ENV values under which the reviewer-reading opt-in is accepted. */
-const NON_PRODUCTION_NODE_ENVS: ReadonlySet<string> = new Set(['test', 'development']);
-/** The only CITRATE_ENV values (besides unset) under which it is accepted. */
-const NON_PRODUCTION_CITRATE_ENVS: ReadonlySet<string> = new Set(['', 'test', 'development']);
-
-/**
- * True only when the environment NAMES itself as a recognised non-production one: NODE_ENV is
- * exactly `test` or `development` (case and surrounding space ignored), and CITRATE_ENV is
- * unset or one of the same. Anything else is production: an unset or empty NODE_ENV, a
- * misspelt or unknown value, `staging`, and of course `production`.
- */
-export function isRecognisedNonProduction(env: NodeJS.ProcessEnv): boolean {
-  const node = (env.NODE_ENV ?? '').trim().toLowerCase();
-  const citrate = (env.CITRATE_ENV ?? '').trim().toLowerCase();
-  return NON_PRODUCTION_NODE_ENVS.has(node) && NON_PRODUCTION_CITRATE_ENVS.has(citrate);
-}
+// The non-production rule (an allow-list: unset or unknown means production) is shared.
+export { isRecognisedNonProduction } from './production-env.js';
 
 /**
  * Whether a reviewer-entered document reading is accepted. Off by default. On only with the

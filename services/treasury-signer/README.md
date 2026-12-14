@@ -45,6 +45,11 @@ hash of the signer's own RPC; the TOK1B soak genesis is compiled in, and
 read, identity lookup or broadcast, and `GET /health` reports `"network":"pq-accounts-only"`.
 Membership on that network is minted through the member's PQAccount, not through this service.
 
+The signer serves only the generations listed in `TREASURY_SUPPORTED_GENESES` (block-0 hashes,
+comma separated). Unset or empty serves none: a new generation answers `410
+not_available_on_this_network` until its hash is added on purpose. `GET /health` reports
+`network` as `supported`, `pq-accounts-only`, `not-listed` or `unknown`.
+
 ## HTTP contract (membership team's Phase-D appendix)
 One endpoint does the `onlyOwner` legs of a membership grant, idempotent by
 `orderId` and by on-chain state; the service hashes the raw `sub` itself and
