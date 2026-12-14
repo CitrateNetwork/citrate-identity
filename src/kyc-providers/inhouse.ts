@@ -183,18 +183,44 @@ export class InhouseKycProvider implements KycProvider {
   }
 
   /**
-   * Translate a verified decision webhook into a {@link KycEvent} and record the
-   * decision on the case (status + retention window). Caller MUST have called
+   * Translate a verified decision webhook into a {@link KycEvent}. Caller MUST have called
    * {@link verifyWebhook} first.
+   *
+   * The case store is the record of a decision; the engine and an adjudication write it, under
+   * the case lock, before they send this event. So here, under the same lock and reading the
+   * case again:
+   *   - a case that already holds a final state (verified, rejected, revoked, deleted) is never
+   *     written: its decision and its dates (`verifiedAt`, `expiresAt`) stay exactly as they
+   *     are, however often an event is delivered and in whatever order events arrive;
+   *   - the returned event reports that stored state, so a late or repeated event cannot move
+   *     the entitlement path away from what the store says;
+   *   - only a case still waiting (`created` / `pending`) takes its state from the event.
    */
   async parseWebhookEvent(rawBody: Buffer): Promise<KycEvent> {
     const d = JSON.parse(rawBody.toString('utf8')) as DecisionEvent;
     const occurredAt = d.occurredAt ?? Date.now();
-    const c = await this.store.getCase(d.caseId);
+    const store = this.store;
 
-    if (c) {
+    type Seen = { externalUserId?: string; kind: KycEventKind; occurredAt: number };
+    const seen = await store.withCaseLock<Seen | undefined>(d.caseId, async (q) => {
+      const s = store.on(q);
+      const c = await s.getCase(d.caseId);
+      if (!c) return { commit: false, value: undefined };
+      const final = c.tombstonedAt !== undefined || c.status === 'verified' || c.status === 'rejected' || c.status === 'revoked';
+      if (final) {
+        const verified = c.status === 'verified' && c.tombstonedAt === undefined;
+        return {
+          commit: false,
+          value: {
+            externalUserId: c.externalUserId,
+            kind: verified ? 'verified' : 'rejected',
+            // The event's own time when it agrees with the store; the stored time otherwise.
+            occurredAt: verified ? (d.kind === 'verified' ? occurredAt : (c.verifiedAt ?? occurredAt)) : occurredAt,
+          },
+        };
+      }
       if (d.kind === 'verified') {
-        await this.store.setDecision(c.caseId, {
+        await s.setDecision(c.caseId, {
           decision: 'verified',
           screeningResult: d.screeningResult,
           verifiedAt: occurredAt,
@@ -202,25 +228,27 @@ export class InhouseKycProvider implements KycProvider {
           retentionUntil: occurredAt + this.retentionMs,
         });
       } else if (d.kind === 'rejected') {
-        await this.store.setDecision(c.caseId, {
+        await s.setDecision(c.caseId, {
           decision: 'rejected',
           screeningResult: d.screeningResult,
           retentionUntil: occurredAt + this.retentionMs,
         });
       } else if (d.kind === 'pending') {
-        await this.store.setStatus(c.caseId, 'pending');
+        if (c.status !== 'pending') await s.setStatus(c.caseId, 'pending');
       } else if (d.kind === 'reset') {
-        await this.store.setStatus(c.caseId, 'created');
+        if (c.status !== 'created') await s.setStatus(c.caseId, 'created');
       }
-    }
+      return { commit: true, value: { externalUserId: c.externalUserId, kind: d.kind, occurredAt } };
+    });
 
+    const kind = seen?.kind ?? d.kind;
     // Passed through only when well-formed and only on a verification.
-    const checks = d.kind === 'verified' ? parseKycChecks(d.checks) : undefined;
+    const checks = kind === 'verified' ? parseKycChecks(d.checks) : undefined;
     return {
-      externalUserId: d.externalUserId ?? c?.externalUserId,
+      externalUserId: d.externalUserId ?? seen?.externalUserId,
       applicantId: d.caseId,
-      kind: d.kind,
-      occurredAt,
+      kind,
+      occurredAt: seen?.occurredAt ?? occurredAt,
       ...(checks ? { checks } : {}),
       raw: d,
     };

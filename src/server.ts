@@ -21,6 +21,7 @@ import {
 import { initKycProviderFromEnv } from './kyc-providers/index.js';
 import { mountVerifyRoutes } from './verify-routes.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
+import { reviewerReadingMode } from './kyc-person-link.js';
 import { mountAdminKycRoutes } from './admin-kyc-routes.js';
 import { mountLogoutRoutes } from './logout-routes.js';
 import { mountAccountRoute } from './account-routes.js';
@@ -585,6 +586,17 @@ export async function createProvider(
       // eslint-disable-next-line no-console
       console.error(`[kyc] one-person gate refused to start: ${e instanceof Error ? e.message : 'unusable key'}`);
     });
+  }
+
+  // A reviewer-entered document reading (KYC_REVIEWER_READING=on) is refused in production and
+  // stays off; a refused or malformed setting is reported here so it is seen at boot.
+  if (process.env.KYC_PROVIDER?.trim() === 'inhouse') {
+    try {
+      reviewerReadingMode(process.env);
+    } catch (e: unknown) {
+      // eslint-disable-next-line no-console
+      console.error(`[kyc] ${e instanceof Error ? e.message : 'KYC_REVIEWER_READING refused'}; reviewer-entered readings stay off`);
+    }
   }
 
   // VERI-S4: admin/compliance dashboard routes (/admin/kyc/*), gated by the

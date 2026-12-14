@@ -87,6 +87,9 @@ const NOT_PASSED: Record<string, string> = {
   // Tests and local development only: turns the one-person gate off. Production refuses it at
   // boot of the gate, and compose must never pass it, so the production container never has it.
   KYC_DEDUP_GATE: 'non-production opt-out; refused in production, never passed',
+  // The opt-in for a reviewer-entered document reading. Production refuses it, and compose must
+  // never pass it, so the production container never has it.
+  KYC_REVIEWER_READING: 'non-production opt-in; refused in production, never passed',
 };
 
 /**
@@ -202,6 +205,12 @@ describe('the key folder', () => {
   it('never passes the non-production opt-out of the one-person gate', () => {
     expect(composeValue('KYC_DEDUP_GATE')).toBeUndefined();
     expect(compose).not.toMatch(/KYC_DEDUP_GATE/);
+  });
+
+  it('never passes the non-production opt-in for a reviewer-entered document reading', () => {
+    expect(composeValue('KYC_REVIEWER_READING')).toBeUndefined();
+    expect(compose).not.toMatch(/KYC_REVIEWER_READING/);
+    expect(namesReadBySrc().has('KYC_REVIEWER_READING')).toBe(true);
   });
 
   it('is mounted read-only at /etc/citrate-identity', () => {
