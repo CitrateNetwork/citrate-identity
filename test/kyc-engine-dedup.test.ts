@@ -6,6 +6,7 @@ import { newDek, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-cry
 import { loadSanctionsList } from '../src/kyc-screening.js';
 import { VerificationEngine, type DocumentAnalyzer, type LivenessAnalyzer } from '../src/kyc-engine.js';
 import { DedupGate, DedupIndex, type DedupKeySource } from '../src/kyc-dedup.js';
+import { linkCaseToPerson } from '../src/kyc-person-link.js';
 
 /**
  * TOK1B I1-2 (2/2): the engine verifies a case only when the one-person gate admits it.
@@ -153,16 +154,24 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     expect((await store.listEvidence(id)).find((e) => e.kind === 'liveness')?.ciphertext).toBeUndefined();
   });
 
-  it('RED (review TOK-REV-3 2): re-running an admitted case verifies again without a new person', async () => {
+  // A case that holds a final decision is never decided again by an engine run: the run writes
+  // nothing. What the one-person path answers for an already bound case is asserted on the path
+  // itself (the same call the engine and a hand approval make).
+  const onePersonPath = (id: string, reading?: Extracted) => linkCaseToPerson(new DedupGate({ index, keySource }), id, reading, {}, Date.now());
+
+  it('RED (review TOK-REV-3 2): re-running an admitted case writes nothing and makes no new person', async () => {
     const id = await captured(PERSON, PASSPORT);
     const first = (await engine().runCase(id))!;
     expect(first.decision).toBe('verified');
+    expect(first.recorded).toBe(true);
     const person = await index.personForCase(id);
+    const before = await store.getCase(id);
     await recapture(id); // the first run destroyed the biometric, as it must
     const again = (await engine().runCase(id))!;
-    expect(again.decision).toBe('verified');
-    expect(again.dedup?.outcome).toBe('already-bound');
+    expect(again.recorded).toBe(false);
+    expect(await store.getCase(id)).toEqual(before);
     expect(await index.personForCase(id)).toBe(person);
+    expect((await onePersonPath(id, PASSPORT)).outcome).toBe('already-bound');
   });
 
   it('a re-run of an admitted case whose person was revoked is held', async () => {
@@ -171,8 +180,8 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     await index.markRevoked((await index.personForCase(id))!, Date.now());
     await recapture(id);
     const again = (await engine().runCase(id))!;
-    expect(again.decision).toBe('needs-review');
-    expect(again.dedup?.reason).toBe('person-revoked');
+    expect(again.recorded).toBe(false);
+    expect(await onePersonPath(id, PASSPORT)).toEqual({ outcome: 'refused', reason: 'person-revoked' });
   });
 
   it('review TOK-REV-3 3: the gate is not consulted when the case would not verify anyway', async () => {
@@ -213,9 +222,11 @@ describe('VerificationEngine + one-person gate (TOK1B I1-2)', () => {
     const id = await captured(PERSON, PASSPORT);
     expect((await engine().runCase(id))!.decision).toBe('verified');
     await recapture(id);
-    docs.set(id, { name: 'Other Testperson', dob: '1970-01-01', docNumber: 'OT0000009', issuingCountry: 'FRA' });
+    const other = { name: 'Other Testperson', dob: '1970-01-01', docNumber: 'OT0000009', issuingCountry: 'FRA' };
+    docs.set(id, other);
     const again = (await engine().runCase(id))!;
-    expect(again.decision).toBe('needs-review');
-    expect(again.dedup?.reason).toBe('conflicting-records');
+    expect(again.recorded).toBe(false);
+    expect((await store.getCase(id))?.status).toBe('verified');
+    expect(await onePersonPath(id, other)).toEqual({ outcome: 'refused', reason: 'conflicting-records' });
   });
 });

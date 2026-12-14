@@ -1,3 +1,4 @@
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { describe, expect, it, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { randomBytes } from 'node:crypto';
@@ -6,6 +7,12 @@ import { KycAuditLog } from '../src/kyc-audit-pg.js';
 import { newDek, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
 import { adjudicateCase, approveUnlock, deleteUser, dsarExport, listCases, requestUnlock } from '../src/admin-kyc-actions.js';
 import { InhouseKycProvider } from '../src/kyc-providers/inhouse.js';
+
+/**
+ * The explicit non-production opt-out of the one-person gate (KYC_DEDUP_GATE=off): these tests
+ * are about the actions and the audit log; the one-person step is kyc-adjudication-person.test.ts.
+ */
+const NO_GATE = { required: false } as const;
 
 /** VERI-S4 — admin/compliance actions + audit. */
 describe('admin KYC actions (VERI-S4)', () => {
@@ -27,13 +34,14 @@ describe('admin KYC actions (VERI-S4)', () => {
     const dek = newDek();
     const c = await store.createCase(sub, wrapDek(dek, master));
     await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ name, dob: '1815-12-10' }), dek));
-    await store.setDecision(c.caseId, { decision: 'needs-review', retentionUntil: Date.now() + 864e5 });
+    await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+    await recordEngineDecision(store, c.caseId);
     return c.caseId;
   }
 
   it('adjudicateCase(verified) records the decision + emits a webhook the provider accepts', async () => {
     const caseId = await seedCase('sub-adj');
-    const r = await adjudicateCase(store, audit, { actor: 'admin-1', caseId, decision: 'verified', reason: 'manual review OK', webhookSecret: 'wh' });
+    const r = await adjudicateCase(store, audit, { actor: 'admin-1', caseId, decision: 'verified', reason: 'manual review OK', webhookSecret: 'wh', onePerson: NO_GATE });
     expect(r.ok).toBe(true);
     expect((await store.getCase(caseId))?.status).toBe('verified');
     // audited
@@ -101,7 +109,7 @@ describe('admin KYC actions (VERI-S4)', () => {
 
   it('every action leaves the audit chain intact', async () => {
     const caseId = await seedCase('sub-chain');
-    await adjudicateCase(store, audit, { actor: 'a', caseId, decision: 'verified', reason: 'x', webhookSecret: 'wh' });
+    await adjudicateCase(store, audit, { actor: 'a', caseId, decision: 'verified', reason: 'x', webhookSecret: 'wh', onePerson: NO_GATE });
     await deleteUser(store, audit, { actor: 'a', sub: 'sub-chain' });
     const v = await audit.verifyChain();
     expect(v.ok).toBe(true);

@@ -21,10 +21,11 @@
 
 import { createHmac } from 'node:crypto';
 
-import type { KycCaseStore } from './kyc-cases-pg.js';
+import { captureEvidenceIds, type FaceMatch, type KycCaseStore } from './kyc-cases-pg.js';
 import { openBytes, openField } from './kyc-crypto.js';
 import type { SanctionsScreener, ScreeningResult } from './kyc-screening.js';
-import type { DedupAttributes, DedupGate, DedupRefusal } from './kyc-dedup.js';
+import type { DedupGate } from './kyc-dedup.js';
+import { linkCaseToPerson, type DocumentReading, type HolderInputs, type OnePersonOutcome } from './kyc-person-link.js';
 import { sendKycReviewNeededEmail } from './kyc-mailer.js';
 import { adultCheck, type AdultResult } from './kyc-adult.js';
 
@@ -37,16 +38,7 @@ export interface LivenessResult {
 }
 export interface DocumentResult {
   authentic: boolean;
-  extracted?: {
-    name?: string;
-    dob?: string;
-    docNumber?: string;
-    nationality?: string;
-    /** Issuing state of the document (MRZ issuing state). Binds the document number. */
-    issuingCountry?: string;
-    /** A national identity number read from the document, with its issuing country. */
-    nationalId?: { country: string; number: string };
-  };
+  extracted?: DocumentReading;
   reason?: string;
   requiresReview?: boolean;
 }
@@ -70,13 +62,19 @@ export interface EngineResult {
   liveness?: LivenessResult;
   document?: DocumentResult;
   biometricsDestroyed: number;
+  /**
+   * False when this run wrote NOTHING: while the analyzers ran, the case was decided elsewhere
+   * (or deleted), or its capture evidence changed. The stored state stands; `decision` is what
+   * this run would have recorded and is not on the case. The caller does not deliver it.
+   */
+  recorded: boolean;
   /** TOK1B X-1 adult check on the document date of birth. Only `adult` can verify. */
   adult: AdultResult;
   /**
    * One-person check (TOK1B I1-2), present when a dedup gate is configured. Never carries
    * attributes; `personId` is internal and is not returned here.
    */
-  dedup?: { outcome: 'new-person' | 'renewal' | 'refused' | 'already-bound'; reason?: DedupRefusal | 'dedup-unavailable' };
+  dedup?: OnePersonOutcome;
   /** Signed decision event for POST /kyc/webhook (the unchanged entitlement path). */
   signedWebhook: { body: Buffer; headers: Record<string, string> };
 }
@@ -105,28 +103,7 @@ export interface VerificationEngineDeps {
 }
 
 /** Holder inputs for the SBT path. Absent today (the in-app prover is ID-S3). */
-export interface RunCaseOptions {
-  holderCommitment?: string;
-  continuityProof?: string;
-}
-
-/**
- * Dedup attributes come ONLY from what the document analyzer read off the document, never
- * from the applicant's self-declared identity: binding self-declared values would let an
- * applicant pre-claim someone else's name and date of birth and block that person.
- */
-function dedupAttributesOf(document: DocumentResult | undefined): DedupAttributes[] {
-  const x = document?.extracted;
-  if (!x) return [];
-  return [
-    {
-      name: x.name,
-      dob: x.dob,
-      nationalId: x.nationalId,
-      document: x.docNumber && x.issuingCountry ? { country: x.issuingCountry, number: x.docNumber } : undefined,
-    },
-  ];
-}
+export type RunCaseOptions = HolderInputs;
 
 const DECISION_TO_KIND: Record<EngineDecision, 'verified' | 'rejected' | 'pending'> = {
   verified: 'verified',
@@ -146,41 +123,6 @@ export class VerificationEngine {
       // still propagates (the case stays pending for review, as before).
       await this.deps.store.destroyBiometricsForCase(caseId, now).catch(() => 0);
       throw err;
-    }
-  }
-
-  /**
-   * TOK1B I1-2. Never throws: a gate failure (secret store, index) is a refusal
-   * (`dedup-unavailable`). Idempotent per case: a case already bound to a person is admitted
-   * again for that person (or refused if the person was revoked), never re-checked against
-   * its own binding.
-   */
-  private async onePersonCheck(
-    gate: DedupGate,
-    caseId: string,
-    document: DocumentResult | undefined,
-    opts: RunCaseOptions,
-    now: number,
-  ): Promise<NonNullable<EngineResult['dedup']>> {
-    try {
-      const bound = await gate.caseBinding(caseId);
-      let v = await gate.check({
-        documents: dedupAttributesOf(document),
-        newCommitment: opts.holderCommitment,
-        continuityProof: opts.continuityProof,
-      });
-      if (bound) {
-        if (bound.status !== 'live') return { outcome: 'refused', reason: 'person-revoked' };
-        // The documents of this run must lead to the bound person and to no one else.
-        return v.personId === bound.personId && (v.reason === 'duplicate-person' || v.outcome !== 'refused')
-          ? { outcome: 'already-bound' }
-          : { outcome: 'refused', reason: 'conflicting-records' };
-      }
-      // Bind only a would-be `verified`. The primary key decides a race with a concurrent case.
-      if (v.outcome !== 'refused') v = await gate.commit(v, now, caseId);
-      return { outcome: v.outcome, reason: v.reason };
-    } catch {
-      return { outcome: 'refused', reason: 'dedup-unavailable' };
     }
   }
 
@@ -244,33 +186,65 @@ export class VerificationEngine {
     const adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
     // Generic on purpose: reasons reach server logs; the result is in `adult` and stored.
     if (adult !== 'adult') reasons.push('adult check not passed');
-    await store.setAdultCheck(caseId, adult, now);
 
     // --- Combine → decision ---
     let decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });
 
     // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
+    // Everything this run writes is ONE transaction under the case lock (the same lock an
+    // adjudication, the backfill and the decision webhook take): the adult result, the person
+    // binding, the destruction of the face capture, the decision and the record of what was
+    // decided on. A `verified` is never recorded without its person, and two units for one case
+    // never interleave.
+    //
+    // The analyzers ran before the lock. Under it the case and its evidence are read AGAIN, and
+    // the run writes only if the case is still waiting for a decision and its capture evidence is
+    // exactly what the analyzers saw. Otherwise it writes nothing: a decision made meanwhile
+    // stands, and a capture that changed meanwhile is decided by the run that follows it.
     let dedup: EngineResult['dedup'];
-    if (decision === 'verified' && this.deps.dedup) {
-      dedup = await this.onePersonCheck(this.deps.dedup, caseId, document, opts, now);
-      if (dedup.outcome === 'refused') {
-        decision = 'needs-review';
-        // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
-        reasons.push('one-person check refused');
+    const gate = this.deps.dedup;
+    const analysed = captureEvidenceIds(evidence);
+    const faceMatch: FaceMatch = liveness && docEv ? (liveness.pass ? 'pass' : 'fail') : 'none';
+    const unit = await store.withCaseLock<{ recorded: boolean; destroyed: number }>(caseId, async (q) => {
+      const s = store.on(q);
+      const cur = await s.getCase(caseId);
+      const stored = captureEvidenceIds(await s.listEvidence(caseId));
+      // Still waiting for THIS run: not final, not deleted, and no decision recorded since the
+      // run read the case (a second run started for the same capture writes nothing).
+      const waiting =
+        !!cur && !cur.tombstonedAt && (cur.status === 'created' || cur.status === 'pending') && cur.decisionAt === c.decisionAt;
+      const sameEvidence = stored.length === analysed.length && stored.every((id, i) => id === analysed[i]);
+      if (!waiting || !sameEvidence) return { commit: false, value: { recorded: false, destroyed: 0 } };
+
+      await s.setAdultCheck(caseId, adult, now);
+      if (decision === 'verified' && gate) {
+        dedup = await linkCaseToPerson(gate.on(q), caseId, document?.extracted, opts, now);
+        if (dedup.outcome === 'refused') {
+          decision = 'needs-review';
+          // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
+          reasons.push('one-person check refused');
+        }
       }
-    }
 
-    // --- Destroy the biometric immediately (BIPA) ---
-    const biometricsDestroyed = await store.destroyBiometricsForCase(caseId, now);
+      // --- Destroy the biometric immediately (BIPA) ---
+      const destroyed = await s.destroyBiometricsForCase(caseId, now);
 
-    // --- Record decision on the case + build the entitlement-path webhook ---
-    await store.setDecision(caseId, {
-      decision,
-      screeningResult: screening.result,
-      ...(decision === 'verified'
-        ? { verifiedAt: now, expiresAt: now + 365 * 24 * 60 * 60 * 1000, retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }
-        : { retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }),
+      // --- Record decision on the case + build the entitlement-path webhook ---
+      await s.setDecision(caseId, {
+        decision,
+        screeningResult: screening.result,
+        ...(decision === 'verified'
+          ? { verifiedAt: now, expiresAt: now + 365 * 24 * 60 * 60 * 1000, retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }
+          : { retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }),
+      });
+      // What this decision was made on: a later hand approval is accepted only while it still
+      // describes what is stored.
+      await s.setDecisionEvidence(caseId, { evidenceIds: analysed, documentId: docEv?.evidenceId, faceMatch }, now);
+      return { commit: true, value: { recorded: true, destroyed } };
     });
+    const biometricsDestroyed = unit.destroyed;
+    const recorded = unit.recorded;
+    if (!recorded) reasons.push('not recorded: the case changed during the run');
 
     // A `needs-review` case is TERMINAL until a human acts, and nothing used to
     // surface that: it could sit indefinitely with the applicant blocked and no
@@ -280,7 +254,7 @@ export class VerificationEngine {
     // is a notification, and a mail outage must never fail or delay an
     // adjudication. `sendKycReviewNeededEmail` already swallows its own errors;
     // the extra catch covers a synchronous throw before the promise exists.
-    if (DECISION_TO_KIND[decision] === 'pending') {
+    if (recorded && DECISION_TO_KIND[decision] === 'pending') {
       void sendKycReviewNeededEmail({ caseId, reasons }).catch(() => {});
     }
 
@@ -292,7 +266,7 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, adult, dedup, signedWebhook };
+    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, recorded, adult, dedup, signedWebhook };
   }
 
   private decide(x: {
