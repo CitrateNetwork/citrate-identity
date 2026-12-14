@@ -147,9 +147,9 @@ describe('VerificationEngine adult check (TOK1B X-1)', () => {
     await audit.ensureSchema();
     const id = await captured();
     await engine(docWith('2009-06-01')).runCase(id, NOW);
-    const r = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'verified', reason: 'x', webhookSecret: 'wh' });
+    const r = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'verified', reason: 'x', webhookSecret: 'wh', onePerson: { required: true } });
     expect(r).toEqual({ ok: false, error: 'adult_check_minor: re-run the engine after correcting the document reading' });
-    const rej = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'rejected', reason: 'x', webhookSecret: 'wh' });
+    const rej = await adjudicateCase(store, audit, { actor: 'admin-1', caseId: id, decision: 'rejected', reason: 'x', webhookSecret: 'wh', onePerson: { required: false } });
     expect(rej.ok).toBe(true);
   });
 

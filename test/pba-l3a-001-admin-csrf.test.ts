@@ -8,6 +8,7 @@
  * SIWE admin login — plus the tripwire: EVERY admin state-changing route rejects
  * a cross-site / wrong-content-type / token-less POST.
  */
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
@@ -59,6 +60,9 @@ beforeAll(async () => {
   setKycProvider(new InhouseKycProvider({ mode: 'sandbox', store, masterKey: master, sessionSecret: 's', webhookSecret: 'wh', captureBaseUrl: `${baseUrl}/verify` }));
   setKycAuditLog(audit);
   process.env.KYC_ADMIN_SUBS = admin.address;
+  // This file tests the CSRF guard, not the one-person step (kyc-adjudication-person.test.ts):
+  // the explicit non-production opt-out keeps a verified adjudication free of the dedup gate.
+  process.env.KYC_DEDUP_GATE = 'off';
   server = createServer(oidc.callback());
   await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
   await siweLogin(baseUrl, admin, jar);
@@ -68,12 +72,14 @@ afterAll(async () => {
   setKycProvider(undefined);
   setKycAuditLog(undefined);
   delete process.env.KYC_ADMIN_SUBS;
+  delete process.env.KYC_DEDUP_GATE;
   await new Promise<void>((r) => server.close(() => r()));
 });
 
 async function pendingCase(): Promise<string> {
   const c = await store.createCase(`0xAttacker${randomBytes(4).toString('hex')}`, wrapDek(newDek(), master));
-  await store.setDecision(c.caseId, { decision: 'needs-review', retentionUntil: Date.now() + 864e5 });
+  await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+  await recordEngineDecision(store, c.caseId);
   return c.caseId;
 }
 

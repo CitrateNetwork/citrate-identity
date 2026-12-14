@@ -308,6 +308,13 @@ export function mountVerifyRoutes(provider: Provider): void {
               console.warn(`[kyc] engine returned null (no case/DEK) for ${caseId}`);
               return undefined;
             }
+            if (!r.recorded) {
+              // The case was decided elsewhere, or its capture changed, while the run was under
+              // way: nothing was written and nothing is delivered.
+              // eslint-disable-next-line no-console
+              console.warn(`[kyc] engine run for ${caseId} wrote nothing (the case changed during the run)`);
+              return undefined;
+            }
             // eslint-disable-next-line no-console
             console.log(`[kyc] engine decision for ${caseId}: ${r.decision}` + (r.reasons.length ? ` — ${r.reasons.join('; ')}` : ''));
             return deliverDecision(r.signedWebhook);
