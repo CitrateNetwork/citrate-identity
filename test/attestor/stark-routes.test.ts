@@ -166,7 +166,7 @@ describe('registry adapter outcomes', () => {
         async request({ method, params }: { method: string; params?: unknown[] }) {
           if (method === 'eth_chainId') return `0x${(o.chainId ?? 40204).toString(16)}`;
           if (method === 'eth_blockNumber') return '0x10';
-          if (method === 'eth_maxPriorityFeePerGas') return '0x1';
+          if (method === 'eth_gasPrice') return '0x3b9aca00';
           if (method === 'eth_getBlockByNumber') return { baseFeePerGas: '0x1', number: '0x10', hash: `0x${'11'.repeat(32)}`, timestamp: '0x1', transactions: [] };
           if (method === 'eth_call') {
             const [tx, block] = (params ?? []) as [{ to: string }, string | undefined];

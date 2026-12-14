@@ -15,6 +15,15 @@
  *   GET  /verify/dek            — return the case DEK (client seals artifacts with it).
  *   POST /verify/consent        — Step 1: BIPA/terms consent + sealed identity fields.
  *   POST /verify/evidence       — Step 2/3: an encrypted document / liveness artifact.
+ *                                 Data source: the client-sealed envelope in the request
+ *                                 body (the person pressed "Use this photo"). Storage:
+ *                                 Postgres `kyc_evidence.ciphertext`, one row per upload.
+ *                                 A RETAKE REPLACES: the earlier rows of the same capture
+ *                                 step have their ciphertext destroyed first (row kept,
+ *                                 `destroyed_at` stamped, `evidence.supersede` appended to
+ *                                 `kyc_audit`), so one readable photo per step exists at a
+ *                                 time. Refused for a closed case (409) and above the
+ *                                 hourly cap per step (429).
  *   POST /verify/complete       — mark capture done (decision is VERI-S3's engine).
  *   GET  /verify/status         — desktop polls: {status, captureComplete}.
  *   POST /verify/handoff        — mint a fresh phone-scoped token → QR-able mobile URL.
@@ -27,7 +36,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import QRCode from 'qrcode';
 
 import { getKycProvider } from './kyc-providers/index.js';
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   CAPTURE_BINDING_COOKIE,
   captureBindingHash,
@@ -35,6 +44,9 @@ import {
   type CaptureTokenClaims,
 } from './kyc-providers/inhouse.js';
 import { renderCaptureUI } from './verify-ui.js';
+import { getKycAuditLog } from './kyc-audit-pg.js';
+import { CaseBusyError } from './kyc-cases-pg.js';
+import { CAPTURE_COMPLETE, completeCapture, storeCapture, storeConsent, type CaptureRefusal } from './kyc-capture.js';
 import { buildVerificationEngine } from './kyc-inference-client.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
 import { getSanctionsScreener } from './kyc-sanctions.js';
@@ -60,12 +72,61 @@ const HANDOFF_TTL_SEC = 600;
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const s = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
   res.end(s);
 }
-function sendHtml(res: ServerResponse, status: number, html: string): void {
-  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-  res.end(html);
+
+/**
+ * The response policy of the capture page. Scripts run only with this response's nonce (the
+ * page has one inline script and loads none); nothing may frame the page; nothing is loaded
+ * from another origin. What the page itself needs stays allowed: its own style block and
+ * style attributes, previews of the photo just taken (`blob:`), its fonts, and calls to its
+ * own `/verify/*` routes. The camera is asked for by this origin only.
+ */
+export function capturePageHeaders(nonce: string): Record<string, string> {
+  const csp = [
+    "default-src 'none'",
+    `script-src 'nonce-${nonce}'`,
+    "style-src 'unsafe-inline'",
+    "img-src 'self' blob: data:",
+    "media-src 'self' blob:",
+    "font-src 'self'",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+  return {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-security-policy': csp,
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'permissions-policy': 'camera=(self), microphone=(), geolocation=()',
+  };
+}
+
+const REFUSALS: Record<CaptureRefusal, { status: number; reason?: string }> = {
+  case_not_found: { status: 404 },
+  case_closed: { status: 409, reason: 'this verification is closed, so it can no longer be changed' },
+  too_many_captures: { status: 429, reason: 'too many photos were sent for this step; wait a while, then try again' },
+};
+function sendRefusal(res: ServerResponse, error: CaptureRefusal): void {
+  const r = REFUSALS[error];
+  sendJson(res, r.status, { error, ...(r.reason ? { reason: r.reason } : {}) });
+}
+/** A unit that did not commit: nothing was stored or destroyed, and the same request can be sent again. */
+function sendNotSaved(res: ServerResponse, caseId: string, what: string, e: unknown): void {
+  if (!(e instanceof CaseBusyError)) {
+    // eslint-disable-next-line no-console
+    console.error(`[kyc] ${what} for ${caseId} was not saved:`, (e as Error).message);
+  }
+  sendJson(res, 503, { error: e instanceof CaseBusyError ? 'case_busy' : 'not_saved', reason: 'nothing was changed; try again in a moment' });
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
@@ -148,7 +209,9 @@ export function mountVerifyRoutes(provider: Provider): void {
 
     // GET /verify — serve the UI shell (JS reads ?session= and drives the API).
     if (ctx.method === 'GET' && ctx.path === '/verify') {
-      sendHtml(ctx.res, 200, renderCaptureUI());
+      const nonce = randomBytes(18).toString('base64url');
+      ctx.res.writeHead(200, capturePageHeaders(nonce));
+      ctx.res.end(renderCaptureUI(nonce));
       return;
     }
 
@@ -171,7 +234,7 @@ export function mountVerifyRoutes(provider: Provider): void {
       const c = await ih.caseStore.getCase(claims.caseId);
       if (!c) return sendJson(ctx.res, 404, { error: 'case_not_found' });
       const evidence = await ih.caseStore.listEvidence(c.caseId);
-      const captureComplete = evidence.some((e) => e.kind === 'other' && e.tier === 3 && e.destroyAfter === undefined && e.ciphertext === 'capture-complete');
+      const captureComplete = evidence.some((e) => e.kind === 'other' && e.tier === 3 && e.destroyAfter === undefined && e.ciphertext === CAPTURE_COMPLETE);
       sendJson(ctx.res, 200, { status: c.status, decision: c.decision, captureComplete, steps: stepFlags(evidence, c.identityCt !== undefined) });
       return;
     }
@@ -183,7 +246,7 @@ export function mountVerifyRoutes(provider: Provider): void {
     const claims = authToken(ih, str(body['session']));
     if (!claims) return sendJson(ctx.res, 401, { error: 'invalid_or_expired_session' });
     if (!browserBound(claims, ctx.req)) return sendJson(ctx.res, 403, NOT_THIS_BROWSER);
-    const store = ih.caseStore;
+    const unit = { store: ih.caseStore, audit: getKycAuditLog(), caseId: claims.caseId, actor: claims.sub };
 
     // POST /verify/consent — { session, consent:{bipa,terms}, identityCt }
     if (ctx.path === '/verify/consent') {
@@ -193,14 +256,14 @@ export function mountVerifyRoutes(provider: Provider): void {
       }
       const identityCt = str(body['identityCt']);
       if (!identityCt) return sendJson(ctx.res, 400, { error: 'identity_required' });
-      await store.setIdentityCiphertext(claims.caseId, identityCt);
-      // Record the consent as a retained tier-3 evidence row (legal record, not PII).
-      await store.addEvidence({
-        caseId: claims.caseId,
-        kind: 'other',
-        tier: 3,
-        ciphertext: JSON.stringify({ consent: 'bipa+terms', at: Date.now(), ua: str(ctx.headers['user-agent']) ?? null }),
-      });
+      // The consent is a retained tier-3 evidence row (legal record, not PII).
+      const consentRecord = JSON.stringify({ consent: 'bipa+terms', at: Date.now(), ua: str(ctx.headers['user-agent']) ?? null });
+      try {
+        const r = await storeConsent(unit, { identityCt, consentRecord });
+        if (!r.ok) return sendRefusal(ctx.res, r.error);
+      } catch (e) {
+        return sendNotSaved(ctx.res, claims.caseId, 'consent', e);
+      }
       return sendJson(ctx.res, 200, { ok: true, step: 'consent' });
     }
 
@@ -212,23 +275,30 @@ export function mountVerifyRoutes(provider: Provider): void {
       if (kind !== 'document' && kind !== 'document-back' && kind !== 'liveness' && kind !== 'selfie') {
         return sendJson(ctx.res, 400, { error: 'unsupported_kind' });
       }
-      // Liveness/selfie = Tier-2 biometric → destroy right after the match (BIPA); the
-      // engine sets the exact instant, but seed a short backstop window now.
-      const isBiometric = kind === 'liveness' || kind === 'selfie';
-      await store.addEvidence({
-        caseId: claims.caseId,
-        kind,
-        tier: isBiometric ? 2 : 3,
-        ciphertext,
-        ...(isBiometric ? { destroyAfter: Date.now() + 24 * 60 * 60 * 1000 } : {}),
-      });
-      return sendJson(ctx.res, 200, { ok: true, kind });
+      // One unit under the case lock: closed cases are refused, the cap is counted, the
+      // earlier capture of the step is destroyed, the audit rows are written and the new
+      // capture is stored, together or not at all (see kyc-capture.ts).
+      try {
+        const r = await storeCapture(unit, { kind, ciphertext });
+        if (!r.ok) return sendRefusal(ctx.res, r.error);
+        return sendJson(ctx.res, 200, { ok: true, kind, replaced: r.replaced, ...(r.decisionCleared ? { decisionCleared: true } : {}) });
+      } catch (e) {
+        return sendNotSaved(ctx.res, claims.caseId, 'capture', e);
+      }
     }
 
     // POST /verify/complete — capture finished; decision is the S3 engine's job.
     if (ctx.path === '/verify/complete') {
-      await store.setStatus(claims.caseId, 'pending');
-      await store.addEvidence({ caseId: claims.caseId, kind: 'other', tier: 3, ciphertext: 'capture-complete' });
+      // Only an undecided capture is completed; a closed case is refused and a case that
+      // already holds a decision is left exactly as it is (see kyc-capture.ts).
+      let done: Awaited<ReturnType<typeof completeCapture>>;
+      try {
+        done = await completeCapture(unit);
+      } catch (e) {
+        return sendNotSaved(ctx.res, claims.caseId, 'completion', e);
+      }
+      if (!done.ok) return sendRefusal(ctx.res, done.error);
+      if (!done.decide) return sendJson(ctx.res, 200, { ok: true, status: 'pending', alreadySubmitted: true });
       // Auto-verify: when the inference service is configured, run the engine (which
       // calls it), then deliver the decision to the entitlement path. Fire-and-forget so
       // the request returns fast; the /verify finalize poll picks up the decision. On any
@@ -254,6 +324,13 @@ export function mountVerifyRoutes(provider: Provider): void {
             if (!r) {
               // eslint-disable-next-line no-console
               console.warn(`[kyc] engine returned null (no case/DEK) for ${caseId}`);
+              return undefined;
+            }
+            if (!r.recorded) {
+              // The case was decided elsewhere, or its capture changed, while the run was under
+              // way: nothing was written and nothing is delivered.
+              // eslint-disable-next-line no-console
+              console.warn(`[kyc] engine run for ${caseId} wrote nothing (the case changed during the run)`);
               return undefined;
             }
             // eslint-disable-next-line no-console

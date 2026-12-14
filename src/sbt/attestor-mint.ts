@@ -73,8 +73,6 @@ export interface AttestorMintConfig {
   signerIndex: number;
   /** UserOps per hour this service submits; at most the registry's mint cap per epoch. */
   maxMintsPerHour: number;
-  /** Gas margin in percent over the bundler estimate. */
-  gasMarginPct?: number;
   /** A submitted op without a receipt after this long is re-evaluated and may be resent. */
   resubmitAfterMs?: number;
   leaseMs?: number;

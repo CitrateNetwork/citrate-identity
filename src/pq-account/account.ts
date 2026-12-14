@@ -31,6 +31,7 @@ import {
   isHex,
   keccak256,
   recoverAddress,
+  stringToBytes,
   toBytes,
   toHex,
   type Address,
@@ -128,12 +129,21 @@ export function createAccountData(cfg: PqConfigV2, userSalt: Hex): Hex {
   return encodeFunctionData({ abi: FACTORY_ABI, functionName: 'createAccount', args: [cfg as never, userSalt] });
 }
 
-/** The hash the account signs (ERC-1271) to bind itself to identity subject `sub`. */
+/**
+ * The hash the account signs (ERC-1271) to bind itself to identity subject `sub`:
+ * keccak(abi.encode(BIND_TAG, keccak(sub), account, chainId, configHash, uint64 expiresAt)).
+ *
+ * `sub` is hashed as its exact UTF-8 text, whatever it looks like: an opaque id, an email-backed
+ * id, or the 42-character address of a member who signs in with a wallet. The member app
+ * (citrate-core `lanes/l0/pq_account_binding.rs`) hashes the same text; the vectors both sides
+ * pin are in `test/pq-account/binding-subject.test.ts`. The hash is checked once, at bind time,
+ * and is not stored: a binding row carries the subject itself.
+ */
 export function bindingHash(sub: string, account: Address, chainId: number, configHash: Hex, expiresAt: bigint): Hex {
   return keccak256(
     encodeAbiParameters(
       [{ type: 'bytes32' }, { type: 'bytes32' }, { type: 'address' }, { type: 'uint256' }, { type: 'bytes32' }, { type: 'uint64' }],
-      [BIND_TAG, keccak256(toBytes(sub)), getAddress(account), BigInt(chainId), configHash, expiresAt],
+      [BIND_TAG, keccak256(stringToBytes(sub)), getAddress(account), BigInt(chainId), configHash, expiresAt],
     ),
   );
 }
