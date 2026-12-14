@@ -14,33 +14,26 @@
  * is checked against the compiled ceiling and the caller's bound before anything is sponsored or
  * signed.
  *
- * The estimate carries a non-zero verification gas limit and a non-zero filler signature: with
- * zeros the bundler's simulation fails and the pre-verification gas is under-priced (the two
- * faults found on the 2026-12-13 devnet run and fixed in citrate-core#1737).
+ * The operation itself is built by `../sbt/sponsored-op.ts`, the one builder every identity
+ * service account shares (the attestor uses the same one): creation proof, estimate shape, gas
+ * margins, sponsor pinning, the sponsor's "not yet" answer, hybrid signature.
  *
  * Data sources (Rule 7): EntryPoint.getNonce and eth_gasPrice on the TOK1B chain; the sponsor's
  * pm_getPaymasterStubData / pm_getPaymasterData; the bundler's eth_estimateUserOperationGas and
  * eth_sendUserOperation (`../sbt/chain.ts`).
  */
-import { encodeFunctionData, getAddress, hexToBytes, keccak256, toHex, type Address, type Hex } from 'viem';
+import { encodeFunctionData, getAddress, keccak256, toHex, type Address, type Hex } from 'viem';
 
-import { signAttestorUserOp, type AttestorKeyBackend } from '../sbt/attestor-key.js';
-import { pinnedSponsor } from '../sbt/attestor-op.js';
-import { RpcError, type SponsorFields, type UserOpTransport } from '../sbt/chain.js';
-import { ACCOUNT_EXECUTE_ABI, encodeHybridSignature, toRpc, userOpHash, type UserOp } from '../sbt/userop.js';
+import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
+import type { UserOpTransport } from '../sbt/chain.js';
+import { buildServiceOp, submitServiceOp, type BuiltServiceOp } from '../sbt/sponsored-op.js';
+import { ACCOUNT_EXECUTE_ABI } from '../sbt/userop.js';
 
-/** Verification gas declared on the estimate only (the bundler's default for a missing field). */
-export const ESTIMATE_VERIFICATION_GAS = 10_000_000n;
-/** Calldata gas a zero byte of the sponsor's stub is under-counted by (16 for a real byte, 4 for zero). */
-const ZERO_BYTE_GAS_GAP = 12n;
-const VERIFICATION_MARGIN_PCT = 30n;
-const CALL_MARGIN_PCT = 20n;
-const PRE_VERIFICATION_MARGIN_PCT = 10n;
+export { ESTIMATE_VERIFICATION_GAS, SPONSOR_LIMITED_CODE, SponsorBusy, fillerHybridSignature } from '../sbt/sponsored-op.js';
+
 const SEQUENCE_MASK = (1n << 64n) - 1n;
 /** Compiled ceiling on one claim: 1,000 SALT. No operation is ever built above it. */
 export const MAX_AMOUNT_WEI = 1_000n * 10n ** 18n;
-/** The sponsor's JSON-RPC code for a request it will not take yet (citrate-bundler sponsor). */
-export const SPONSOR_LIMITED_CODE = -32005;
 
 /** Thrown instead of signing when the person's lane has already carried an operation. */
 export class LaneUsed extends Error {
@@ -56,20 +49,6 @@ export class AmountOutOfBounds extends Error {
     super('the amount of this claim is outside the allowed bound');
     this.name = 'AmountOutOfBounds';
   }
-}
-
-/** The sponsor is limiting the faucet account for now. Nothing was signed. */
-export class SponsorBusy extends Error {
-  constructor(readonly retryAfterMs?: number) {
-    super('the sponsor is limiting requests for now');
-    this.name = 'SponsorBusy';
-  }
-}
-
-function sponsorBusy(e: unknown): unknown {
-  if (!(e instanceof RpcError) || e.code !== SPONSOR_LIMITED_CODE) return e;
-  const sec = (e.data as { retryAfterSec?: unknown } | undefined)?.retryAfterSec;
-  return new SponsorBusy(typeof sec === 'number' && Number.isFinite(sec) && sec > 0 ? Math.ceil(sec * 1000) : undefined);
 }
 
 /**
@@ -91,19 +70,6 @@ export function starterCallData(member: Address, amountWei: bigint): Hex {
   if (amountWei > MAX_AMOUNT_WEI) throw new AmountOutOfBounds();
   return encodeFunctionData({ abi: ACCOUNT_EXECUTE_ABI, functionName: 'execute', args: [getAddress(member), amountWei, '0x'] });
 }
-
-/** A signature of the right shape with non-zero filler bytes, for the estimate and the stub only. It never validates. */
-export function fillerHybridSignature(index: number, mldsaPk: Hex): Hex {
-  return encodeHybridSignature(index, mldsaPk, toHex(new Uint8Array(3309).fill(1)), toHex(new Uint8Array(65).fill(1)));
-}
-
-function zeroBytes(data: Hex): bigint {
-  let n = 0n;
-  for (const b of hexToBytes(data)) if (b === 0) n += 1n;
-  return n;
-}
-
-const withMargin = (v: bigint, pct: bigint): bigint => v + (v * pct) / 100n;
 
 export interface StarterOpConfig {
   chainId: number;
@@ -130,10 +96,7 @@ export interface StarterOpDeps {
 }
 
 /** A signed starter operation, ready for the bundler, with the hash the bundler will report for it. */
-export interface BuiltStarterOp {
-  op: Record<string, unknown>;
-  hash: Hex;
-}
+export type BuiltStarterOp = BuiltServiceOp;
 
 /**
  * Builds, sponsors and signs the starter transfer for `personId` on sequence 0 of the person's
@@ -147,45 +110,28 @@ export async function buildStarterOp(deps: StarterOpDeps, personId: string, memb
   const callData = starterCallData(member, amountWei);
   const nonce = await chain.getNonce(config.faucet, starterLaneKey(personId));
   if (laneSequence(nonce) !== 0n) throw new LaneUsed();
-  const pk = toHex(key.mldsaPublicKey);
-  const ctx = { pqAccount: { factoryData: config.faucetFactoryData } };
-  const fees = await chain.fees();
-  const op: UserOp = {
-    sender: getAddress(config.faucet),
+  return buildServiceOp(
+    {
+      config: {
+        chainId: config.chainId,
+        entryPoint: config.entryPoint,
+        sender: config.faucet,
+        senderFactoryData: config.faucetFactoryData,
+        paymaster: config.paymaster,
+        signerIndex: config.signerIndex,
+      },
+      chain,
+      transport,
+      key,
+    },
     nonce,
     callData,
-    callGasLimit: 0n,
-    verificationGasLimit: ESTIMATE_VERIFICATION_GAS,
-    preVerificationGas: 0n,
-    maxFeePerGas: fees.maxFeePerGas,
-    maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-    signature: fillerHybridSignature(config.signerIndex, pk),
-  };
-  const sponsored = async (call: () => Promise<SponsorFields>): Promise<SponsorFields> => {
-    try {
-      return pinnedSponsor(config.paymaster, await call());
-    } catch (e) {
-      throw sponsorBusy(e);
-    }
-  };
-  const stub = await sponsored(() => transport.sponsorStub(toRpc(op), ctx));
-  Object.assign(op, stub);
-  const est = await transport.estimate(toRpc(op));
-  op.callGasLimit = withMargin(est.callGasLimit, CALL_MARGIN_PCT);
-  op.verificationGasLimit = withMargin(est.verificationGasLimit, VERIFICATION_MARGIN_PCT);
-  op.preVerificationGas = withMargin(est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData), PRE_VERIFICATION_MARGIN_PCT);
-  Object.assign(op, await sponsored(() => transport.sponsorSign(toRpc(op), ctx)));
-
-  const hash = userOpHash(op, config.entryPoint, config.chainId);
-  const sig = await signAttestorUserOp(key, hash);
-  op.signature = encodeHybridSignature(config.signerIndex, sig.mldsaPublicKey, sig.mldsaSignature, sig.ecdsaSignature);
-  return { op: toRpc(op), hash };
+  );
 }
 
 /** Hands a built operation to the bundler; the bundler must report the hash it was built with. */
 export async function submitStarterOp(transport: Pick<UserOpTransport, 'send'>, built: BuiltStarterOp): Promise<void> {
-  const sent = await transport.send(built.op);
-  if (sent.toLowerCase() !== built.hash.toLowerCase()) throw new Error('the bundler reported another UserOp hash');
+  await submitServiceOp(transport, built);
 }
 
 /**

@@ -54,8 +54,9 @@ import { mldsaSupported } from '../pq-recovery/crypto.js';
 import type { RedisLike } from '../redis.js';
 import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
-import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, jsonRpc, rpcUserOpTransport, viemSbtChain } from '../sbt/chain.js';
+import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
+import { serviceOpTransport } from '../sbt/sponsored-op.js';
 import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
 import { PgAttestorOutbox } from './outbox-pg.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
@@ -355,7 +356,13 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
     },
     {
       client,
-      transport: rpcUserOpTransport({ bundler: jsonRpc(m.bundlerUrl), sponsor: jsonRpc(m.sponsorUrl), entryPoint: m.entryPoint, chainId: pq.chainId }),
+      transport: serviceOpTransport({
+        bundlerUrl: m.bundlerUrl,
+        sponsorUrl: m.sponsorUrl,
+        entryPoint: m.entryPoint,
+        chainId: pq.chainId,
+        senderFactoryData: m.attestorFactoryData,
+      }),
       key,
     },
   );
