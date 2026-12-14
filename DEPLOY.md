@@ -188,7 +188,8 @@ Names only; values live in the deploy books and 1Password, never here.
 | `SPONSOR_ATTESTOR_ACCOUNT` | set, and equal to `SBT_ATTESTOR_ACCOUNT`. Without it the attestor shares the general per-account hourly limit and its retries can use it up |
 | `SPONSOR_ATTESTOR_LIMIT_PER_HOUR` | the attestor's own hourly limit. A retried root post is counted again |
 | `SPONSOR_ATTESTOR_MAX_FEE_PER_GAS_WEI` | at or above the gas price the node answers (`eth_gasPrice`). Identity names that price for both fee fields; a ceiling below it refuses every attestor operation |
-| `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI` | covers one attestor operation at that ceiling (the sponsor's boot check states the minimum) and is not above `SPONSOR_DAILY_BUDGET_WEI` |
+| `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI` | must clear two floors, and the larger one decides: the sponsor's own boot minimum, and (10,000,000 + `SPONSOR_PM_VERIFICATION_GAS` + `SPONSOR_PM_POSTOP_GAS`) x the node's `eth_gasPrice`. The second floor exists because the sponsor prices the first (stub) request of every operation, and that request declares 10,000,000 verification gas for the estimate. A cap below it refuses every attestor operation. The paymaster's on-chain `maxCostPerOp` must clear it too. Not above `SPONSOR_DAILY_BUDGET_WEI` |
+| `SPONSOR_MAX_COST_PER_OP_WEI` | with the faucet on: the general cap must clear the same floor, (10,000,000 + the two paymaster gas settings) x the node's `eth_gasPrice`, for the faucet's operations |
 | `SPONSOR_ALLOW_RULES` | an `attestor-registry` rule (the registry's `commit` and `revoke`, senders = the attestor). The faucet's rule, when the faucet is on, is described in `citrate-bundler` |
 | `SPONSOR_PM_VERIFICATION_GAS` | any value in the sponsor's range (up to 2,000,000). Identity signs over the paymaster verification gas the sponsor answers up to 2,000,000, so the value a member's mint needs also serves identity's own operations |
 | `SPONSOR_PM_POSTOP_GAS` | at most 100,000 (the default is 0). Above that identity refuses to sign its own operations |
@@ -196,7 +197,8 @@ Names only; values live in the deploy books and 1Password, never here.
 **Checks after a change to any of these (read-only):**
 
 - `GET /health` on identity: `starkAttestor.state` is `ok`, and after the next registration
-  `lastPostAt` appears. `degraded` with `root_post_failed` names the sponsor's or the bundler's
+  `lastPostAt` appears. A cost cap below the floor above shows as `degraded` with
+  `root_post_failed` on every post. `degraded` with `root_post_failed` names the sponsor's or the bundler's
   answer; see [`docs/STARK_ATTESTOR_RUNBOOK.md`](docs/STARK_ATTESTOR_RUNBOOK.md).
 - The numbers the node, bundler, gate, sponsor and the member app must agree on for a mint
   (per-operation cap, bundle limit, block ceiling) are owned by `citrate-bundler` and
