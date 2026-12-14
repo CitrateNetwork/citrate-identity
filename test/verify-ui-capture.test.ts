@@ -438,6 +438,16 @@ describe('capture page: one photo per press', () => {
     expect(page.made).toHaveLength(before + 1);
   });
 
+  it('a rejected result does not offer to resend photos to the closed verification', () => {
+    const html = renderCaptureUI();
+    const at = html.indexOf("j.status === 'rejected'");
+    const branch = html.slice(at, html.indexOf('} else if', at));
+    expect(at).toBeGreaterThan(0);
+    expect(branch).toContain("show('fin-retry', false)");
+    expect(branch).toMatch(/start a new verification/);
+    expect(branch).not.toMatch(/Please try again with/);
+  });
+
   it('the page script carries the response nonce when one is given, and only then', () => {
     expect(renderCaptureUI('abcDEF123_-xyz').match(/<script\b[^>]*>/g)).toEqual(['<script nonce="abcDEF123_-xyz">']);
     expect(renderCaptureUI().match(/<script\b[^>]*>/g)).toEqual(['<script>']);

@@ -623,7 +623,10 @@ ${CITRATE_LOADER_SCRIPT}
           // Rare: a manual compliance decision. Keep it gentle and retryable.
           stop(); bar.style.width = '100%';
           qs('fin-title').textContent = "Let's try that again"; qs('fin-title').className = '';
-          qs('fin-sub').textContent = "We weren't able to confirm your identity from these photos. Please try again with a clear, well-lit photo of your ID and your face, or contact support if this keeps happening.";
+          // This verification is closed and its photos cannot be changed: the way forward is
+          // a new verification, so the reload button is not offered here.
+          qs('fin-sub').textContent = "We weren't able to confirm your identity from these photos. This verification is now closed. To try again, press Continue and start a new verification with a clear, well-lit photo of your ID and your face, or contact support if this keeps happening.";
+          show('fin-retry', false);
           qs('fin-actions').classList.remove('hidden');
         } else if (j.decision === 'needs-review' || polls >= 8) {
           // Could not auto-verify (for example a low-resolution ID photo). NOT a failure:
