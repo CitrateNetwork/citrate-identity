@@ -71,7 +71,8 @@ export function endpointsFromEnv(env: Record<string, string | undefined>): Probe
   const add = (host: string, port = 443) => {
     if (host && !out.some((e) => e.host === host && e.port === port)) out.push({ host, port });
   };
-  const region = (env.PQ_RECOVERY_KMS_REGION ?? env.AWS_REGION ?? '').trim();
+  // `||`: docker-compose passes an unset name as the empty string, which must not hide the fallback.
+  const region = (env.PQ_RECOVERY_KMS_REGION || env.AWS_REGION || '').trim();
   if (/^[a-z]{2}(-[a-z]+)+-\d$/.test(region)) {
     add(`sts.${region}.amazonaws.com`);
     add(`kms.${region}.amazonaws.com`);

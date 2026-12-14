@@ -112,12 +112,12 @@ describe('pqFetch', () => {
 describe('pq-tls-probe', () => {
   it('reports PASS only for an endpoint that negotiates the hybrid group when it is the only one offered', async () => {
     const port = (u: string) => Number(new URL(u).port);
-    // The probe checks the key exchange, not the certificate chain of a private test CA.
-    const ok = await probeHybridOnly('localhost', port(hybrid.url), 5_000, { rejectUnauthorized: false });
+    // The per-run test certificate is trusted by name; certificate checks stay on.
+    const ok = await probeHybridOnly('localhost', port(hybrid.url), 5_000, { ca: pem.cert });
     expect(ok).toMatchObject({ ok: true, group: HYBRID_PQ_GROUP, protocol: 'TLSv1.3' });
-    const no = await probeHybridOnly('localhost', port(classical.url), 5_000, { rejectUnauthorized: false });
+    const no = await probeHybridOnly('localhost', port(classical.url), 5_000, { ca: pem.cert });
     expect(no.ok).toBe(false);
-    expect((await probeHybridOnly('localhost', port(tls12.url), 5_000, { rejectUnauthorized: false })).ok).toBe(false);
+    expect((await probeHybridOnly('localhost', port(tls12.url), 5_000, { ca: pem.cert })).ok).toBe(false);
   });
 
   it('names the endpoints the service would call from the environment (hosts only)', () => {
@@ -136,6 +136,11 @@ describe('pq-tls-probe', () => {
       { host: 'bundler.citrate.ai', port: 443 },
     ]);
     expect(endpointsFromEnv({})).toEqual([]);
+    // Compose passes an unset name as the empty string: the fallback region still applies.
+    expect(endpointsFromEnv({ PQ_RECOVERY_KMS_REGION: '', AWS_REGION: 'us-east-2' })).toEqual([
+      { host: 'sts.us-east-2.amazonaws.com', port: 443 },
+      { host: 'kms.us-east-2.amazonaws.com', port: 443 },
+    ]);
     expect(parseTarget('kms.us-east-1.amazonaws.com')).toEqual({ host: 'kms.us-east-1.amazonaws.com', port: 443 });
     expect(parseTarget('localhost:8443')).toEqual({ host: 'localhost', port: 8443 });
     expect(parseTarget('https://x/')).toBeUndefined();
@@ -144,7 +149,7 @@ describe('pq-tls-probe', () => {
   it('exits 0 only when every endpoint passes, 1 when one is refused, 2 on nothing to probe', async () => {
     const port = (u: string) => String(new URL(u).port);
     const lines: string[] = [];
-    const probe = (h: string, p: number) => probeHybridOnly(h, p, 5_000, { rejectUnauthorized: false });
+    const probe = (h: string, p: number) => probeHybridOnly(h, p, 5_000, { ca: pem.cert });
     expect(await runProbe([`localhost:${port(hybrid.url)}`], {}, (l) => lines.push(l), probe)).toBe(0);
     expect(await runProbe([`localhost:${port(hybrid.url)}`, `localhost:${port(classical.url)}`], {}, (l) => lines.push(l), probe)).toBe(1);
     expect(await runProbe([], {}, (l) => lines.push(l), probe)).toBe(2);
