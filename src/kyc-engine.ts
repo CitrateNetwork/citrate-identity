@@ -186,26 +186,34 @@ export class VerificationEngine {
     let decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });
 
     // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
+    // The person binding and the decision are ONE transaction under the case lock (the same lock
+    // an adjudication and the backfill take), so a `verified` is never recorded without its
+    // person, and two units for one case never interleave.
     let dedup: EngineResult['dedup'];
-    if (decision === 'verified' && this.deps.dedup) {
-      dedup = await linkCaseToPerson(this.deps.dedup, caseId, document?.extracted, opts, now);
-      if (dedup.outcome === 'refused') {
-        decision = 'needs-review';
-        // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
-        reasons.push('one-person check refused');
+    const gate = this.deps.dedup;
+    const biometricsDestroyed = await store.withCaseLock(caseId, async (q) => {
+      const s = store.on(q);
+      if (decision === 'verified' && gate) {
+        dedup = await linkCaseToPerson(gate.on(q), caseId, document?.extracted, opts, now);
+        if (dedup.outcome === 'refused') {
+          decision = 'needs-review';
+          // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
+          reasons.push('one-person check refused');
+        }
       }
-    }
 
-    // --- Destroy the biometric immediately (BIPA) ---
-    const biometricsDestroyed = await store.destroyBiometricsForCase(caseId, now);
+      // --- Destroy the biometric immediately (BIPA) ---
+      const destroyed = await s.destroyBiometricsForCase(caseId, now);
 
-    // --- Record decision on the case + build the entitlement-path webhook ---
-    await store.setDecision(caseId, {
-      decision,
-      screeningResult: screening.result,
-      ...(decision === 'verified'
-        ? { verifiedAt: now, expiresAt: now + 365 * 24 * 60 * 60 * 1000, retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }
-        : { retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }),
+      // --- Record decision on the case + build the entitlement-path webhook ---
+      await s.setDecision(caseId, {
+        decision,
+        screeningResult: screening.result,
+        ...(decision === 'verified'
+          ? { verifiedAt: now, expiresAt: now + 365 * 24 * 60 * 60 * 1000, retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }
+          : { retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }),
+      });
+      return { commit: true, value: destroyed };
     });
 
     // A `needs-review` case is TERMINAL until a human acts, and nothing used to

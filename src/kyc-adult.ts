@@ -17,6 +17,11 @@ export const ADULT_AGE = 18;
  * westernmost time zone (UTC-12), so nobody counts as 18 before their local birthday.
  */
 export const ADULT_CHECK_MARGIN_MS = 12 * 3600_000;
+/**
+ * The oldest age a document date of birth is taken at face value for. A date that makes the
+ * applicant older than this is a misread (or a typo), so the result is `unknown`, never `adult`.
+ */
+export const MAX_PLAUSIBLE_AGE = 120;
 
 export interface BirthDate {
   y: number;
@@ -78,5 +83,6 @@ export function adultCheck(
   if (declared && ageOn(declared, at) < ADULT_AGE) return { result: 'minor' };
   const doc = resolveBirthDate(input.documentDob, now);
   if (!doc) return { result: 'unknown' };
+  if (ageOn(doc, at) > MAX_PLAUSIBLE_AGE) return { result: 'unknown' };
   return ageOn(doc, at) >= ADULT_AGE ? { result: 'adult', basis: 'document' } : { result: 'minor' };
 }

@@ -156,6 +156,32 @@ export interface DsarRequest {
   consumedAt?: number;
 }
 
+/** A pooled connection (`pg.PoolClient`): one session, handed back with `release`. */
+type Releasable = PgLike & { release(destroy?: boolean): void };
+
+/** True for a connection pool (`pg.Pool`): it hands out sessions; it is not one itself. */
+function isPool(p: PgLike): p is PgLike & { connect(): Promise<Releasable> } {
+  const o = p as { connect?: unknown; release?: unknown };
+  return typeof o.connect === 'function' && typeof o.release !== 'function' && 'totalCount' in (p as object);
+}
+
+/**
+ * One case-bound unit of work at a time per pool, in this process. The row lock taken inside
+ * the transaction is what serialises two processes (the server and an operator tool); this
+ * queue keeps one process from interleaving its own units, also on a store whose connection
+ * is a single shared session.
+ */
+const unitTails = new WeakMap<object, Promise<unknown>>();
+function serialised<T>(key: object, fn: () => Promise<T>): Promise<T> {
+  const prev = unitTails.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  unitTails.set(
+    key,
+    run.catch(() => undefined),
+  );
+  return run;
+}
+
 function num(v: unknown): number | undefined {
   if (v === null || v === undefined) return undefined;
   const n = typeof v === 'string' ? Number(v) : (v as number);
@@ -210,6 +236,43 @@ export class KycCaseStore {
     const store = new KycCaseStore(pool);
     await store.ensureSchema();
     return store;
+  }
+
+  /** This store over another connection: the session of a {@link withCaseLock} transaction. */
+  on(q: PgLike): KycCaseStore {
+    return new KycCaseStore(q);
+  }
+
+  /**
+   * Run `fn` as ONE transaction that holds the case's row lock, one unit at a time. Everything
+   * `fn` writes through the session it is given (`store.on(q)`, `audit.on(q)`, `gate.on(q)`) is
+   * committed together when it returns `commit: true`, and none of it otherwise (also when it
+   * throws). Two units for the same case never overlap: the second starts after the first has
+   * committed or rolled back, and so reads what the first left.
+   */
+  async withCaseLock<T>(caseId: string, fn: (q: PgLike) => Promise<{ commit: boolean; value: T }>): Promise<T> {
+    const pool = this.pool;
+    return serialised(pool, async () => {
+      const session = isPool(pool) ? await pool.connect() : undefined;
+      const q: PgLike = session ?? pool;
+      let broken = false;
+      try {
+        await q.query('BEGIN');
+        await q.query('SELECT case_id FROM kyc_cases WHERE case_id = $1 FOR UPDATE', [caseId]);
+        const r = await fn(q);
+        await q.query(r.commit ? 'COMMIT' : 'ROLLBACK');
+        return r.value;
+      } catch (e) {
+        try {
+          await q.query('ROLLBACK');
+        } catch {
+          broken = true; // the session is unusable: drop it instead of returning it to the pool
+        }
+        throw e;
+      } finally {
+        session?.release(broken);
+      }
+    });
   }
 
   async ensureSchema(): Promise<void> {

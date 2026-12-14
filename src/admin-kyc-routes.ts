@@ -9,8 +9,11 @@
  * Routes (all under /admin/kyc):
  *   GET  /cases?status=            list case metadata (no ciphertext)
  *   GET  /case?caseId=             one case's metadata + evidence metadata (audited)
- *   POST /adjudicate               {caseId, decision, reason, documentReading?} approve/reject a review
- *                                  (verified: binds the one-person record, TOK1B I1-2)
+ *   POST /adjudicate               {caseId, decision, reason} approve/reject a review. `verified`
+ *                                  binds the one-person record from the analyzer's reading of the
+ *                                  stored document (TOK1B I1-2). `documentReading` (a reviewer's
+ *                                  reading) is refused unless KYC_REVIEWER_READING=on, which
+ *                                  production refuses. An admin cannot decide their own case.
  *   POST /unlock/request           {caseId, reason} dual-control step 1
  *   POST /unlock/approve           {unlockId} dual-control step 2 → decrypt once
  *   POST /delete                   {sub} delete/tombstone a user (D3)
@@ -31,7 +34,7 @@ import { getKycAuditLog } from './kyc-audit-pg.js';
 import { dedupGateMode, getDedupGate } from './kyc-dedup-key-file.js';
 import { inferenceAnalyzersFromEnv } from './kyc-inference-client.js';
 import { openBytes } from './kyc-crypto.js';
-import { documentReaderOf, parseDocumentReading } from './kyc-person-link.js';
+import { declaredDobReaderOf, documentReaderOf, parseReviewerReading, reviewerReadingMode, type DocumentReading } from './kyc-person-link.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import type { CaseStatus } from './kyc-cases-pg.js';
 import {
@@ -141,15 +144,24 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown> |
 }
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
 
+/** Whether a reviewer-entered reading is accepted here. A refused or malformed setting is off. */
+export function reviewerReadingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return reviewerReadingMode(env) === 'on';
+  } catch {
+    return false; // production with the opt-in set, or a malformed value: off (fail closed)
+  }
+}
+
 /**
  * The one-person inputs for a `verified` adjudication (TOK1B I1-2). The gate is required unless
  * explicitly off outside production (kyc-dedup-key-file.ts dedupGateMode); a required gate that
  * cannot be built is passed as absent, so the adjudication is refused (fail closed). The reading
- * is the reviewer's (`documentReading` in the body) or, failing that, the engine's document
- * analyzer over the stored document.
+ * is the engine's document analyzer over the stored document. A reviewer's reading is passed on
+ * with whether it is enabled (never in production); the action refuses it when it is not.
  */
 async function adjudicationOnePerson(
-  rawReading: unknown,
+  reviewerReading: DocumentReading | undefined,
   store: InhouseKycProvider['caseStore'],
   getDek: (caseId: string) => Promise<Buffer | null>,
 ): Promise<AdjudicationOnePerson> {
@@ -166,11 +178,12 @@ async function adjudicationOnePerson(
     gate = undefined;
   }
   const analyzer = inferenceAnalyzersFromEnv(process.env).document;
-  const reading = parseDocumentReading(rawReading);
   return {
     required,
     ...(gate ? { gate } : {}),
-    ...(reading ? { reading } : {}),
+    ...(reviewerReading ? { reviewerReading } : {}),
+    reviewerReadingEnabled: reviewerReadingEnabled(),
+    declaredDob: declaredDobReaderOf({ store, getDek }),
     ...(analyzer ? { readDocument: documentReaderOf({ store, getDek, analyzer, openBytes }) } : {}),
   };
 }
@@ -335,7 +348,7 @@ export function mountAdminKycRoutes(provider: Provider): void {
           `${ADMIN_COOKIE}=${adminBinding('cookie', sessionKey)}; Path=/admin/kyc; HttpOnly; Secure; SameSite=Strict; Max-Age=${ADMIN_COOKIE_MAX_AGE_SEC}`,
         ],
       });
-      ctx.res.end(renderAdminKycUI(adminBinding('csrf', sessionKey)));
+      ctx.res.end(renderAdminKycUI(adminBinding('csrf', sessionKey), { reviewerReading: reviewerReadingEnabled() }));
       return;
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/cases') {
@@ -373,14 +386,20 @@ export function mountAdminKycRoutes(provider: Provider): void {
           return sendJson(ctx.res, 400, { error: 'caseId + decision(verified|rejected) required' });
         }
         // TOK1B I1-2: a `verified` adjudication binds the case to its deduplicated person through
-        // the engine's one-person path, or is refused. Never logged: the reading is PII.
-        const onePerson = decision === 'verified' ? await adjudicationOnePerson(body['documentReading'], store, getDek) : undefined;
-        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret, ...(onePerson ? { onePerson } : {}) });
+        // the engine's one-person path, or is refused. Never logged: a reading is PII.
+        const parsed = parseReviewerReading(body['documentReading']);
+        if (parsed.kind === 'invalid') return sendJson(ctx.res, 400, { ok: false, error: 'invalid_document_reading' });
+        const onePerson =
+          decision === 'verified'
+            ? await adjudicationOnePerson(parsed.kind === 'reading' ? parsed.reading : undefined, store, getDek)
+            : { required: false };
+        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret, onePerson });
         if (r.ok) {
           // Deliver the decision to the unchanged /kyc/webhook entitlement path (D1)
-          // so a `verified` adjudication mints the baseline entitlement claim.
+          // so a `verified` adjudication mints the baseline entitlement claim. For a case that
+          // was already verified the event carries the original time, so nothing is renewed.
           const granted = await deliverDecision(r.signedWebhook);
-          return sendJson(ctx.res, 200, { ok: true, decision, entitlementDelivered: granted });
+          return sendJson(ctx.res, 200, { ok: true, decision, entitlementDelivered: granted, ...(r.alreadyVerified ? { alreadyVerified: true } : {}) });
         }
         return sendJson(ctx.res, 400, r);
       }

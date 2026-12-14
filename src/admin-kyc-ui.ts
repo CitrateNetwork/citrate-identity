@@ -9,11 +9,13 @@
  */
 
 /**
+ * @param opts.reviewerReading whether the server accepts a reviewer-entered document reading
+ *   (KYC_REVIEWER_READING=on, never in production). Only then does the console ask for one.
  * @param csrfToken session-bound token (PBA-L3a-001). Embedded in a meta tag and
  *   sent as `x-csrf-token` on every state-changing fetch; base64url, so safe in
  *   an attribute without escaping.
  */
-export function renderAdminKycUI(csrfToken: string): string {
+export function renderAdminKycUI(csrfToken: string, opts: { reviewerReading?: boolean } = {}): string {
   if (!/^[A-Za-z0-9_-]*$/.test(csrfToken)) throw new Error('renderAdminKycUI: csrf token must be base64url');
   return `<!doctype html>
 <html lang="en" data-theme="light"><head>
@@ -85,6 +87,19 @@ tbody tr:last-child td { border-bottom:0; }
   const rows = document.getElementById('rows'), foot = document.getElementById('foot');
   let filter = 'pending';
   const CSRF = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
+  const REVIEWER_READING = ${opts.reviewerReading === true ? 'true' : 'false'};
+  // What a refusal code means for the reviewer. Codes only: nothing here is case data.
+  const REFUSALS = {
+    document_unreadable_reverify_required: 'The document could not be read (name and date of birth). The member must verify again with a readable document. Nothing was changed.',
+    document_analyzer_unavailable: 'The document reader is not available, so this case cannot be approved now. Nothing was changed.',
+    no_document_captured: 'This case has no captured document. The member must verify again with a document. Nothing was changed.',
+    reviewer_reading_disabled: 'A typed document reading is not accepted here. Nothing was changed.',
+    self_adjudication_refused: 'You cannot decide your own case. Another admin has to.',
+    case_expired_reverify_required: 'This verification has expired. The member must verify again.',
+    case_revoked: 'This credential was revoked and cannot be approved again.',
+    one_person_gate_unavailable: 'The one-person check is not available, so nothing can be approved now.',
+    'one_person_check_refused:duplicate-person': 'Refused: this document already belongs to a verified member. A second record is never created here; the member can contest.',
+  };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = (t) => { try { return new Date(t).toLocaleString(); } catch { return String(t); } };
   const badge = (s) => '<span class="badge b-' + esc(s) + '">' + esc(s) + '</span>';
@@ -122,13 +137,17 @@ tbody tr:last-child td { border-bottom:0; }
       const post = (extra) => fetch('/admin/kyc/adjudicate', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify(Object.assign({ caseId, decision, reason }, extra)) });
       let r = await post({});
       let j = await r.json();
-      // TOK1B I1-2: the analyzer could not read the document. The reviewer reads name and date of
-      // birth OFF THE DOCUMENT (never what the applicant typed) and approves again. Not stored here.
-      if (!r.ok && decision === 'verified' && (j.error === 'document_reading_required' || j.error === 'adult_check_not_passed')) {
+      // TOK1B I1-2: a person is bound from the analyzer's reading of the stored document. When it
+      // cannot read name and date of birth the member verifies again with a readable document.
+      if (!r.ok && decision === 'verified' && REVIEWER_READING && (j.error === 'document_unreadable_reverify_required' || j.error === 'adult_check_not_passed')) {
+        // Outside production only: the reviewer reads all four fields OFF THE DOCUMENT. Not stored here.
         const name = prompt('Full name exactly as printed on the document:');
         const dob = name ? prompt('Date of birth on the document (YYYY-MM-DD):') : null;
-        if (name && dob) { r = await post({ documentReading: { name, dob } }); j = await r.json(); }
+        const docNumber = dob ? prompt('Document number:') : null;
+        const issuingCountry = docNumber ? prompt('Issuing state (3-letter code on the document):') : null;
+        if (name && dob && docNumber && issuingCountry) { r = await post({ documentReading: { name, dob, docNumber, issuingCountry } }); j = await r.json(); }
       }
+      if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); b.disabled = false; return; }
       if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
       load();
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }

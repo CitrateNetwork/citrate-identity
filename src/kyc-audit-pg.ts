@@ -70,9 +70,13 @@ function digest(prevHash: string, e: { actor: string; action: string; caseId?: s
 }
 
 let counter = 0;
+/**
+ * Fixed-width counter (36^4 > 1e6): rows written in the same millisecond sort by id in the
+ * order they were written, so the chain tail and the chain walk agree on which row is last.
+ */
 function auditId(at: number): string {
   counter = (counter + 1) % 1e6;
-  return `aud_${at.toString(36)}_${counter.toString(36)}`;
+  return `aud_${at.toString(36)}_${counter.toString(36).padStart(4, '0')}`;
 }
 
 export class KycAuditLog {
@@ -84,6 +88,11 @@ export class KycAuditLog {
     const log = new KycAuditLog(pool);
     await log.ensureSchema();
     return log;
+  }
+
+  /** This log over another connection, so a row is written in that connection's transaction. */
+  on(q: PgLike): KycAuditLog {
+    return new KycAuditLog(q);
   }
 
   async ensureSchema(): Promise<void> {

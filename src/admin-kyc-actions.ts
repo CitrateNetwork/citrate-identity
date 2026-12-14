@@ -17,7 +17,7 @@
  */
 
 import { createHmac } from 'node:crypto';
-import type { KycCaseStore, CaseStatus } from './kyc-cases-pg.js';
+import type { KycCase, KycCaseStore, CaseStatus } from './kyc-cases-pg.js';
 import type { KycAuditLog } from './kyc-audit-pg.js';
 import { openField } from './kyc-crypto.js';
 import { adultCheck } from './kyc-adult.js';
@@ -69,6 +69,17 @@ export async function listCases(store: KycCaseStore, status: CaseStatus | undefi
   }));
 }
 
+/** Where the document reading behind a person binding came from. Recorded in the audit row. */
+export type ReadingSource =
+  /** The document analyzer's authentic reading of the stored document. */
+  | 'analyzer'
+  /** A reviewer-entered reading (never in production), the analyzer having read nothing usable. */
+  | 'reviewer'
+  /** Both, checked together: the analyzer's reading decides and the reviewer's cannot replace it. */
+  | 'analyzer+reviewer'
+  /** No new reading: the case was already bound to its person with an adult result on record. */
+  | 'stored';
+
 /**
  * TOK1B I1-2 inputs for a `verified` adjudication. The membership gate refuses a verified case
  * with no deduplicated person (`no_person`) or no adult document reading (`not_adult`), so a
@@ -82,78 +93,227 @@ export interface AdjudicationOnePerson {
    */
   gate?: DedupGate;
   required: boolean;
-  /**
-   * What the reviewer read off the captured document (name and date of birth at least). Takes
-   * precedence over `readDocument`. Never the applicant's self-declared identity.
-   */
-  reading?: DocumentReading;
-  /** The document analyzer over the case's stored document (the engine's analyzer). */
+  /** The document analyzer over the case's stored document (the engine's analyzer). Authentic readings only. */
   readDocument?: (caseId: string) => Promise<DocumentReading | undefined>;
+  /** The date of birth the applicant declared, for the adult check only (a declared minor holds the case). */
+  declaredDob?: (caseId: string) => Promise<string | undefined>;
+  /**
+   * A reading typed by the reviewer. Used only when `reviewerReadingEnabled` (never in
+   * production: kyc-person-link.ts reviewerReadingMode); otherwise its presence refuses the
+   * request. It never replaces an authentic analyzer reading.
+   */
+  reviewerReading?: DocumentReading;
+  reviewerReadingEnabled?: boolean;
 }
 
 export type AdjudicationRefusal =
   | 'case_not_found'
   | 'case_tombstoned'
+  | 'case_revoked'
+  | 'case_expired_reverify_required'
+  | 'self_adjudication_refused'
   | 'adult_check_minor: re-run the engine after correcting the document reading'
+  | 'one_person_inputs_required'
   | 'one_person_gate_unavailable'
+  | 'reviewer_reading_disabled'
   | 'no_document_captured'
-  | 'document_reading_required'
+  | 'document_analyzer_unavailable'
+  /** The analyzer could not read name and date of birth: the member verifies again with a readable document. */
+  | 'document_unreadable_reverify_required'
   | 'adult_check_not_passed'
+  | 'one_person_refusal_on_record'
   | `one_person_check_refused:${string}`;
 
+const MINOR_REFUSAL = 'adult_check_minor: re-run the engine after correcting the document reading' as const;
+
+type BindRefusal = { ok: false; error: AdjudicationRefusal; readingSource?: ReadingSource };
+type BindResult = { ok: true; outcome: OnePersonOutcome['outcome']; readingSource: ReadingSource } | BindRefusal;
+
+/** What is read for a bind BEFORE the case lock is taken (a model call never runs under the lock). */
+interface PreparedReading {
+  analyzer?: DocumentReading;
+  declaredDob?: string;
+}
+
+const usable = (r: DocumentReading | undefined): r is DocumentReading => !!r?.name && !!r.dob;
+
+async function prepareReading(caseId: string, op: AdjudicationOnePerson): Promise<PreparedReading> {
+  const out: PreparedReading = {};
+  if (op.readDocument) {
+    try {
+      out.analyzer = await op.readDocument(caseId);
+    } catch {
+      out.analyzer = undefined; // an analyzer failure is "not read", never a pass
+    }
+  }
+  if (op.declaredDob) {
+    try {
+      out.declaredDob = await op.declaredDob(caseId);
+    } catch {
+      out.declaredDob = undefined;
+    }
+  }
+  return out;
+}
+
+/** Whether a one-person refusal was recorded for this case by an earlier adjudication. */
+async function onePersonRefusalOnRecord(audit: KycAuditLog, caseId: string): Promise<boolean> {
+  const rows = await audit.list({ caseId, limit: 1000 });
+  return rows.some(
+    (r) => r.action === 'case.adjudicate.refused' && String(r.detail?.['error'] ?? '').startsWith('one_person_check_refused:'),
+  );
+}
+
 /**
- * The one-person step of a `verified` case: record the document's adult reading and bind the
- * case to its deduplicated person through `linkCaseToPerson` (the engine's path). Run by an
- * adjudication BEFORE the decision is recorded, so a refusal leaves the case as it was, and by
- * the backfill (`kyc-person-backfill.ts`) for cases verified before this step existed.
- * Idempotent: a case already bound to a live person with an adult reading is left alone.
- * Returns the outcome (for the audit row) or a refusal code. Never logs.
+ * The one-person step of a `verified` case, INSIDE the case lock: decide the document reading,
+ * check the adult result, and bind the case to its deduplicated person through
+ * `linkCaseToPerson` (the engine's path). `s`, `audit` and `gate` are bound to the lock's
+ * transaction, so a refusal that the caller rolls back leaves nothing behind.
+ *
+ * What this guarantees:
+ *   - a person is bound from the analyzer's authentic reading of the stored document. A
+ *     reviewer-entered reading is used only where it is enabled (never in production), is
+ *     checked TOGETHER with the analyzer's reading when both exist, and on its own is refused
+ *     for a case that has a one-person refusal on record (that goes to the contest path, which
+ *     needs two reviewers: kyc-contest.ts);
+ *   - when the analyzer cannot read name and date of birth and no reviewer reading is in play,
+ *     the refusal is `document_unreadable_reverify_required`;
+ *   - idempotent: a case already bound to a live person with an adult result is left alone.
+ * Returns the outcome and the reading source (for the audit row) or a refusal code. Never logs.
  */
-export async function bindVerifiedCaseToPerson(
-  store: KycCaseStore,
+async function bindLocked(
+  s: KycCaseStore,
+  audit: KycAuditLog,
+  gate: DedupGate,
   caseId: string,
   op: AdjudicationOnePerson,
+  prepared: PreparedReading,
   now: number,
-): Promise<{ ok: true; outcome: OnePersonOutcome['outcome'] } | { ok: false; error: AdjudicationRefusal }> {
-  if (!op.gate) return { ok: false, error: 'one_person_gate_unavailable' };
-  const bound = await op.gate.caseBinding(caseId);
-  const storedAdult = await store.getAdultCheck(caseId);
-  // Idempotent: a case already bound to a live person with an adult reading needs nothing new.
-  if (bound && bound.status === 'live' && storedAdult === 'adult' && !op.reading) {
-    return { ok: true, outcome: 'already-bound' };
+): Promise<BindResult> {
+  const reviewer = op.reviewerReadingEnabled ? op.reviewerReading : undefined;
+  const bound = await gate.caseBinding(caseId);
+  const storedAdult = await s.getAdultCheck(caseId);
+  // Idempotent: a completed binding to a live person with an adult reading needs nothing new.
+  if (bound && bound.status === 'live' && storedAdult === 'adult' && !reviewer && (await gate.holdsNameDob(bound.personId))) {
+    return { ok: true, outcome: 'already-bound', readingSource: 'stored' };
   }
-  const evidence = await store.listEvidence(caseId);
+  const evidence = await s.listEvidence(caseId);
   if (!evidence.some((e) => (e.kind === 'document' || e.kind === 'document-back') && e.ciphertext)) {
     return { ok: false, error: 'no_document_captured' };
   }
-  let reading = op.reading;
-  if (!reading && op.readDocument) {
-    try {
-      reading = await op.readDocument(caseId);
-    } catch {
-      reading = undefined; // an analyzer failure is "not read", never a pass
-    }
+
+  const analyzer = usable(prepared.analyzer) ? prepared.analyzer : undefined;
+  let readings: DocumentReading[];
+  let readingSource: ReadingSource;
+  if (analyzer) {
+    readings = reviewer ? [analyzer, reviewer] : [analyzer];
+    readingSource = reviewer ? 'analyzer+reviewer' : 'analyzer';
+  } else if (reviewer) {
+    readingSource = 'reviewer';
+    if (await onePersonRefusalOnRecord(audit, caseId)) return { ok: false, error: 'one_person_refusal_on_record', readingSource };
+    readings = [reviewer];
+  } else {
+    return { ok: false, error: op.readDocument ? 'document_unreadable_reverify_required' : 'document_analyzer_unavailable' };
   }
-  if (!reading?.name || !reading.dob) return { ok: false, error: 'document_reading_required' };
-  const adult = adultCheck({ documentDob: reading.dob }, now).result;
-  if (adult === 'minor') {
-    await store.setAdultCheck(caseId, adult, now);
-    return { ok: false, error: 'adult_check_minor: re-run the engine after correcting the document reading' };
+
+  // Every reading in play must say adult; the applicant's declared date can only hold the case.
+  let adult: 'adult' | 'minor' | 'unknown' = 'adult';
+  for (const r of readings) {
+    const one = adultCheck({ documentDob: r.dob, declaredDob: prepared.declaredDob }, now).result;
+    if (one === 'minor') adult = 'minor';
+    else if (one === 'unknown' && adult !== 'minor') adult = 'unknown';
   }
-  if (adult !== 'adult') return { ok: false, error: 'adult_check_not_passed' };
-  const linked = await linkCaseToPerson(op.gate, caseId, reading, {}, now);
-  if (linked.outcome === 'refused') return { ok: false, error: `one_person_check_refused:${linked.reason ?? 'refused'}` };
-  await store.setAdultCheck(caseId, 'adult', now);
-  return { ok: true, outcome: linked.outcome };
+  if (adult === 'minor') return { ok: false, error: MINOR_REFUSAL, readingSource };
+  if (adult !== 'adult') {
+    return { ok: false, error: readingSource === 'analyzer' ? 'document_unreadable_reverify_required' : 'adult_check_not_passed', readingSource };
+  }
+
+  const linked = await linkCaseToPerson(gate, caseId, readings, {}, now);
+  if (linked.outcome === 'refused') {
+    return { ok: false, error: `one_person_check_refused:${linked.reason ?? 'refused'}`, readingSource };
+  }
+  await s.setAdultCheck(caseId, 'adult', now);
+  return { ok: true, outcome: linked.outcome, readingSource };
+}
+
+/**
+ * Bind a case that is ALREADY verified to its deduplicated person, changing nothing else: the
+ * backfill's unit (`kyc-person-backfill.ts`) for cases verified before every verified path ran
+ * the one-person step. One transaction under the case lock: the person, the link, the adult row
+ * and the audit row (`case.person.backfill`, actor = the operator) are written together or not
+ * at all. The case's decision, `verifiedAt` and `expiresAt` are never written. A refusal writes
+ * nothing at all (no adult row, no decision row).
+ *
+ * Re-checked under the lock, per case: still `verified`, not tombstoned, not expired, still its
+ * user's latest case, and `eligible` (the caller's preconditions) still holds.
+ */
+export async function bindVerifiedCaseToPerson(
+  store: KycCaseStore,
+  audit: KycAuditLog,
+  opts: {
+    actor: string;
+    caseId: string;
+    onePerson: AdjudicationOnePerson;
+    now?: number;
+    /** Further preconditions, read under the lock; a string is the refusal code. */
+    eligible?: (c: KycCase, s: KycCaseStore) => Promise<string | null>;
+  },
+): Promise<{ ok: true; outcome: OnePersonOutcome['outcome']; readingSource: ReadingSource } | { ok: false; error: string }> {
+  const now = opts.now ?? Date.now();
+  const op = opts.onePerson;
+  if (!op.gate) return { ok: false, error: 'one_person_gate_unavailable' };
+  const gate = op.gate;
+  // The backfill binds from the analyzer's reading only.
+  const analyzerOnly: AdjudicationOnePerson = { gate, required: true, readDocument: op.readDocument, declaredDob: op.declaredDob };
+  const prepared = await prepareReading(opts.caseId, analyzerOnly);
+  type Bound = { ok: true; outcome: OnePersonOutcome['outcome']; readingSource: ReadingSource } | { ok: false; error: string };
+  return store.withCaseLock<Bound>(opts.caseId, async (q) => {
+    const s = store.on(q);
+    const refuse = (error: string): { commit: boolean; value: Bound } => ({ commit: false, value: { ok: false, error } });
+    const c = await s.getCase(opts.caseId);
+    if (!c) return refuse('case_not_found');
+    if (c.tombstonedAt) return refuse('case_tombstoned');
+    if (c.status !== 'verified') return refuse('case_not_verified');
+    if (c.expiresAt !== undefined && c.expiresAt <= now) return refuse('case_expired_reverify_required');
+    if ((await s.getLatestCaseForUser(c.externalUserId))?.caseId !== c.caseId) return refuse('case_superseded');
+    const why = opts.eligible ? await opts.eligible(c, s) : null;
+    if (why) return refuse(why);
+    const r = await bindLocked(s, audit.on(q), gate.on(q), opts.caseId, analyzerOnly, prepared, now);
+    if (!r.ok) return refuse(r.error);
+    // Last write of the transaction: the audit row commits with the person or not at all.
+    await audit.on(q).record({
+      actor: opts.actor,
+      action: 'case.person.backfill',
+      caseId: opts.caseId,
+      detail: { person: r.outcome, readingSource: r.readingSource },
+    });
+    return { commit: true, value: r };
+  });
+}
+
+/** Two principals are the same subject (OIDC subjects; an address subject differs only by case). */
+function sameSubject(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
 /**
  * Admin adjudicates a case (approve/reject). Returns the signed webhook for the entitlement path.
  *
- * A `verified` adjudication with `onePerson` given (always, from the admin route) goes through the
- * one-person path first (`kyc-person-link.ts`, the engine's path): it records the document's adult
- * reading and binds the case to its deduplicated person, idempotently, and is refused when the gate
- * refuses (a second person record is never created by hand; ADR one-person-one-SBT section 2.3).
+ * What this guarantees:
+ *   - an admin never decides their own case;
+ *   - a `verified` adjudication goes through the one-person path first (`kyc-person-link.ts`,
+ *     the engine's path): it records the document's adult reading and binds the case to its
+ *     deduplicated person, idempotently, and is refused when the gate refuses (a second person
+ *     record is never created by hand; ADR one-person-one-SBT section 2.3). `onePerson` is
+ *     required: there is no way to ask for `verified` without it. Only the explicit
+ *     non-production opt-out of the gate (`required: false` and no gate) skips the step;
+ *   - the person, the link, the adult row, the decision and the audit row are ONE transaction
+ *     under the case lock, so two decisions on one case (or a decision and the backfill) never
+ *     interleave, and a failure leaves none of them;
+ *   - approving a case that is already verified binds its person if it has none and changes
+ *     nothing else: `verifiedAt` and `expiresAt` stay as they were (the webhook carries the
+ *     original time). An expired or revoked case is not approved again; the member re-verifies;
+ *   - the audit row names the reading source.
  */
 export async function adjudicateCase(
   store: KycCaseStore,
@@ -164,49 +324,118 @@ export async function adjudicateCase(
     decision: 'verified' | 'rejected';
     reason: string;
     webhookSecret: string;
-    onePerson?: AdjudicationOnePerson;
+    onePerson: AdjudicationOnePerson;
   },
-): Promise<{ ok: true; signedWebhook: { body: Buffer; headers: Record<string, string> } } | { ok: false; error: AdjudicationRefusal }> {
-  const c = await store.getCase(opts.caseId);
-  if (!c) return { ok: false, error: 'case_not_found' };
-  if (c.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
+): Promise<{ ok: true; alreadyVerified: boolean; signedWebhook: { body: Buffer; headers: Record<string, string> } } | { ok: false; error: AdjudicationRefusal }> {
+  const verify = opts.decision === 'verified';
+  const op = opts.onePerson as AdjudicationOnePerson | undefined;
+  const refused = async (error: AdjudicationRefusal, readingSource?: ReadingSource) => {
+    // PII-free: the refusal code and the reading source only.
+    await audit.record({
+      actor: opts.actor,
+      action: 'case.adjudicate.refused',
+      caseId: opts.caseId,
+      detail: { decision: opts.decision, error, ...(readingSource ? { readingSource } : {}) },
+    });
+    return { ok: false as const, error };
+  };
+
+  const c0 = await store.getCase(opts.caseId);
+  if (!c0) return { ok: false, error: 'case_not_found' };
+  if (c0.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
+  if (sameSubject(opts.actor, c0.externalUserId)) return refused('self_adjudication_refused');
+  // Runtime as well as type level: a caller that leaves the one-person inputs out is refused.
+  if (verify && !op) return refused('one_person_inputs_required');
   // TOK1B X-1: a stored minor cannot be approved by hand; an OCR misread is corrected and the
   // engine re-run, so the stored result always reflects the document.
-  if (opts.decision === 'verified' && (await store.getAdultCheck(opts.caseId)) === 'minor') {
-    return { ok: false, error: 'adult_check_minor: re-run the engine after correcting the document reading' };
+  if (verify && (await store.getAdultCheck(opts.caseId)) === 'minor') return { ok: false, error: MINOR_REFUSAL };
+
+  const gated = verify && !!op && (op.required || !!op.gate);
+  let prepared: PreparedReading = {};
+  if (gated && op) {
+    if (op.reviewerReading && !op.reviewerReadingEnabled) return refused('reviewer_reading_disabled');
+    if (!op.gate) return refused('one_person_gate_unavailable');
+    prepared = await prepareReading(opts.caseId, op);
   }
+
   const now = Date.now();
-  let person: OnePersonOutcome['outcome'] | undefined;
-  if (opts.decision === 'verified' && opts.onePerson && (opts.onePerson.required || opts.onePerson.gate)) {
-    const r = await bindVerifiedCaseToPerson(store, opts.caseId, opts.onePerson, now);
-    if (!r.ok) {
-      // PII-free: the refusal code only.
-      await audit.record({ actor: opts.actor, action: 'case.adjudicate.refused', caseId: opts.caseId, detail: { decision: opts.decision, error: r.error } });
-      return r;
+  type Done = { ok: true; alreadyVerified: boolean; occurredAt: number } | (BindRefusal & { wasVerified?: boolean });
+  const done = await store.withCaseLock<Done>(opts.caseId, async (q) => {
+    const s = store.on(q);
+    const a = audit.on(q);
+    const stop = (v: BindRefusal & { wasVerified?: boolean }): { commit: boolean; value: Done } => ({ commit: false, value: v });
+    // Read again under the lock: an earlier unit may have decided, deleted or bound the case.
+    const c = await s.getCase(opts.caseId);
+    if (!c) return stop({ ok: false, error: 'case_not_found' });
+    if (c.tombstonedAt) return stop({ ok: false, error: 'case_tombstoned' });
+    const wasVerified = c.status === 'verified';
+    let person: OnePersonOutcome['outcome'] | undefined;
+    let readingSource: ReadingSource | undefined;
+    if (verify) {
+      if (c.status === 'revoked') return stop({ ok: false, error: 'case_revoked' });
+      if (wasVerified && c.expiresAt !== undefined && c.expiresAt <= now) {
+        return stop({ ok: false, error: 'case_expired_reverify_required' });
+      }
+      if ((await s.getAdultCheck(opts.caseId)) === 'minor') return stop({ ok: false, error: MINOR_REFUSAL });
+      if (gated && op?.gate) {
+        const r = await bindLocked(s, a, op.gate.on(q), opts.caseId, op, prepared, now);
+        if (!r.ok) return stop({ ...r, wasVerified });
+        person = r.outcome;
+        readingSource = r.readingSource;
+      }
     }
-    person = r.outcome;
+    // A case that is already verified keeps its dates: approving it again only binds its person.
+    const alreadyVerified = verify && wasVerified;
+    if (!alreadyVerified) {
+      await s.setDecision(opts.caseId, {
+        decision: opts.decision,
+        screeningResult: c.screeningResult,
+        ...(verify
+          ? { verifiedAt: now, expiresAt: now + 365 * 864e5, retentionUntil: now + 365 * 864e5 }
+          : { retentionUntil: now + 365 * 864e5 }),
+      });
+    }
+    // BIPA: destroy the biometric once a decision is recorded (D3.2).
+    const biometricsDestroyed = await s.destroyBiometricsForCase(opts.caseId, now);
+    // Last write of the transaction: the audit row commits with the decision and the person.
+    await a.record({
+      actor: opts.actor,
+      action: 'case.adjudicate',
+      caseId: opts.caseId,
+      detail: {
+        decision: opts.decision,
+        reason: opts.reason,
+        biometricsDestroyed,
+        ...(person ? { person } : {}),
+        ...(readingSource ? { readingSource } : {}),
+        ...(alreadyVerified ? { alreadyVerified: true } : {}),
+      },
+    });
+    return { commit: true, value: { ok: true, alreadyVerified, occurredAt: alreadyVerified ? (c.verifiedAt ?? now) : now } };
+  });
+
+  if (!done.ok) {
+    // The transaction was rolled back; what follows is recorded on its own.
+    if (done.error === 'case_not_found' || done.error === 'case_tombstoned') return { ok: false, error: done.error };
+    // A minor reading of a case that is not verified is recorded, as the engine records it. A
+    // verified case never gets a new adult row from a refused approval.
+    if (done.error === MINOR_REFUSAL && done.readingSource && !done.wasVerified) {
+      await store.setAdultCheck(opts.caseId, 'minor', now);
+    }
+    return refused(done.error, done.readingSource);
   }
-  await store.setDecision(opts.caseId, {
-    decision: opts.decision,
-    screeningResult: c.screeningResult,
-    ...(opts.decision === 'verified'
-      ? { verifiedAt: now, expiresAt: now + 365 * 864e5, retentionUntil: now + 365 * 864e5 }
-      : { retentionUntil: now + 365 * 864e5 }),
-  });
-  // BIPA: destroy the biometric once a decision is recorded (D3.2).
-  const biometricsDestroyed = await store.destroyBiometricsForCase(opts.caseId, now);
-  await audit.record({
-    actor: opts.actor,
-    action: 'case.adjudicate',
-    caseId: opts.caseId,
-    detail: { decision: opts.decision, reason: opts.reason, biometricsDestroyed, ...(person ? { person } : {}) },
-  });
   const body = Buffer.from(
-    JSON.stringify({ caseId: opts.caseId, externalUserId: c.externalUserId, kind: opts.decision, occurredAt: now, screeningResult: c.screeningResult }),
+    JSON.stringify({
+      caseId: opts.caseId,
+      externalUserId: c0.externalUserId,
+      kind: opts.decision,
+      occurredAt: done.occurredAt,
+      screeningResult: c0.screeningResult,
+    }),
     'utf8',
   );
   const sig = createHmac('sha256', opts.webhookSecret).update(body).digest('hex');
-  return { ok: true, signedWebhook: { body, headers: { 'x-citrate-kyc-sig': sig } } };
+  return { ok: true, alreadyVerified: done.alreadyVerified, signedWebhook: { body, headers: { 'x-citrate-kyc-sig': sig } } };
 }
 
 /** Step 1 of dual control: an admin requests a subpoena/dispute unlock. */
