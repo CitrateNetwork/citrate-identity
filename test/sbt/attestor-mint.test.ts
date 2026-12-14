@@ -33,7 +33,8 @@ import {
   userOpHash,
   type UserOp,
 } from '../../src/sbt/userop.js';
-import { ATTESTOR, CHAIN_ID, ENTRY_POINT, FakeSbtChain, PAYMASTER, RecordingTransport, SBT, attestorKey } from './doubles.js';
+import { RpcError } from '../../src/sbt/chain.js';
+import { ATTESTOR, CHAIN_ID, ENTRY_POINT, FakeSbtChain, PAYMASTER, RecordingTransport, SBT, attestorKey, bundlerNoReceipt } from './doubles.js';
 
 const NOW = 1_900_000_000_000;
 const KEY = randomBytes(32);
@@ -357,6 +358,150 @@ describe('the sponsored UserOp the attestor account sends', () => {
     await member(w, 'alice', MEMBER_A, TAG_A);
     expect((await w.svc.request('alice')).status).toBe('pending');
     expect(w.transport.sent).toHaveLength(0);
+  });
+});
+
+describe('a receipt read the bundler answers without a receipt', () => {
+  const NEW_FEE = async () => ({ maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
+
+  it('no record is neither a failure nor a success: inside its window the mint waits and no failure is counted', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_unknown');
+    for (let i = 0; i < 3; i++) {
+      w.clock.t += 60_000;
+      await w.svc.processDue();
+    }
+    const r = await w.store.get('p_alice');
+    expect(r).toMatchObject({ status: 'submitted', attempts: 1, nextAttemptAt: w.clock.t + 30_000 });
+    expect(r?.reason).toBeUndefined();
+    expect(w.transport.receiptReads).toHaveLength(3);
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  it('no record, after the window: the chain decides, and with no token there a new operation is sent', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_unknown');
+    w.chain.fees = NEW_FEE;
+    w.clock.t += 11 * 60_000;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(2);
+    expect(w.transport.sent[1]?.nonce).toBe(w.transport.sent[0]?.nonce);
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'submitted', userOpHash: hashOf(w.transport.sent[1] as Record<string, unknown>) });
+  });
+
+  it('no record, after the window: a token already on chain settles the mint and nothing more is sent', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_unknown');
+    w.chain.land(attestorNullifier(TAG_A), MEMBER_A, keccak256('0x7478'));
+    w.clock.t += 11 * 60_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'minted', tokenId: '1' });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  it('a receipt that appears after no-record answers still settles the mint', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    const first = await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_unknown');
+    w.clock.t += 60_000;
+    await w.svc.processDue();
+    w.transport.receiptError = undefined;
+    const tx = keccak256('0x7478');
+    w.chain.land(attestorNullifier(TAG_A), MEMBER_A, tx);
+    w.transport.receipts.set((first.userOpHash as Hex).toLowerCase(), { success: true, txHash: tx });
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'minted', tokenId: '1', txHash: tx });
+    expect((await w.store.get('p_alice'))?.attempts).toBe(1);
+  });
+
+  it('dropped: the mint goes back to pending with a wait, then the chain decides and a new operation is sent', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_dropped');
+    w.chain.fees = NEW_FEE;
+    w.clock.t += 60_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'pending', reason: 'op_dropped' });
+    expect(w.transport.sent).toHaveLength(1); // no resend in the step that learned of it
+    const r = await w.store.get('p_alice');
+    expect(r?.attempts).toBe(1);
+    expect(r?.nextAttemptAt).toBe(w.clock.t + 60_000);
+    w.clock.t = (r?.nextAttemptAt as number) - 1;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(1);
+    w.clock.t += 2;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(2);
+    expect(w.transport.sent[1]?.nonce).toBe(w.transport.sent[0]?.nonce);
+    expect((await w.svc.status('alice'))?.status).toBe('submitted');
+  });
+
+  it('dropped again and again ends at the per-person send cap, each time after a longer wait', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_dropped');
+    const waits: number[] = [];
+    for (let i = 0; i < 2 * MAX_SUBMISSIONS_PER_PERSON + 2; i++) {
+      w.chain.fees = async () => ({ maxFeePerGas: BigInt(3_000_000_000 + i), maxPriorityFeePerGas: 1_000_000_000n });
+      const before = await w.store.get('p_alice');
+      w.clock.t = (before?.nextAttemptAt as number) + 1;
+      await w.svc.processDue();
+      const after = await w.store.get('p_alice');
+      if (after?.reason === 'op_dropped' && before?.status === 'submitted') waits.push((after.nextAttemptAt as number) - w.clock.t);
+    }
+    expect(w.transport.sent).toHaveLength(MAX_SUBMISSIONS_PER_PERSON);
+    expect(await w.svc.status('alice')).toMatchObject({ status: 'refused', reason: 'too_many_attempts' });
+    expect(waits).toEqual([60_000, 120_000, 240_000, 480_000, 960_000]);
+  });
+
+  it('held by the bundler after a refused send: it waits like an operation with no answer yet, then the chain decides', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('bundle_refused');
+    w.chain.fees = NEW_FEE;
+    w.clock.t += 60_000;
+    await w.svc.processDue();
+    const r = await w.store.get('p_alice');
+    expect(r).toMatchObject({ status: 'submitted', attempts: 1, nextAttemptAt: w.clock.t + 30_000 });
+    expect(r?.reason).toBeUndefined();
+    expect(w.transport.sent).toHaveLength(1);
+    w.clock.t += 10 * 60_000;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(2);
+    expect(w.transport.sent[1]?.nonce).toBe(w.transport.sent[0]?.nonce);
+  });
+
+  it('a word this service does not know is read as no record', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = bundlerNoReceipt('op_something_new');
+    w.clock.t += 60_000;
+    await w.svc.processDue();
+    expect(await w.store.get('p_alice')).toMatchObject({ status: 'submitted', attempts: 1 });
+    expect(w.transport.sent).toHaveLength(1);
+  });
+
+  it('any other bundler error on the read is still a failure of that step: counted, backed off, nothing sent', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A, TAG_A);
+    await w.svc.request('alice');
+    w.transport.receiptError = new RpcError(-32603, 'eth_getUserOperationReceipt: internal error: op_unknown');
+    w.clock.t += 11 * 60_000;
+    await w.svc.processDue();
+    expect(await w.store.get('p_alice')).toMatchObject({ status: 'submitted', attempts: 2, reason: 'transient: RpcError' });
+    expect(w.transport.sent).toHaveLength(1);
   });
 });
 
