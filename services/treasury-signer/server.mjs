@@ -53,6 +53,7 @@
  *          (vaultTxHash = the vault.grant that deploys+funds the MemberBond clone;
  *           fundTxHash  = the gas-only top-up to the member EOA for its activate tx.)
  *     401 auth · 403 cap · 409 orderId in-flight · 412 genesis mismatch · 422 validation/allowlist
+ *     410 not_available_on_this_network (the RPC's network accepts value moves only from PQ accounts)
  *     503 not ready / genesis lookup failed · 5xx broadcast
  *   POST /kyc-attest   (same bearer) — scoped KYC attestation, see handleKycAttest
  *     body { member, sub, chainId, contracts:{sbt}, expectedGenesis }   (nothing else)
@@ -257,8 +258,36 @@ async function ownGenesis(ctx) {
   if (typeof hash !== "string" || !GENESIS_RE.test(hash)) throw refuse(503, "genesis_lookup_failed", ctx);
   return hash.toLowerCase();
 }
+// ---- networks this signer cannot serve ---------------------------------------
+// Every leg here is an ordinary account transaction from one secp256k1 key (SBT mint,
+// vault.grant with value, gas top-up to a member address). A network whose rules accept
+// value moves only from hybrid PQ accounts includes none of them, so on such a network
+// both signing routes answer 410 not_available_on_this_network before any grant read or
+// broadcast. Keyed by block-0 hash (lower case): the chain id does not tell generations
+// apart. TREASURY_PQ_ONLY_GENESES adds hashes (comma separated) without a release; a
+// malformed entry refuses the start.
+const PQ_ACCOUNT_ONLY_GENESES = new Set([
+  "0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e", // TOK1B soak, 2026-12-11
+]);
+for (const g of (process.env.TREASURY_PQ_ONLY_GENESES ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+  if (!GENESIS_RE.test(g)) { console.error("citrate-treasury-signer: TREASURY_PQ_ONLY_GENESES holds a value that is not a 32-byte hex hash. Refusing to start."); process.exit(1); }
+  PQ_ACCOUNT_ONLY_GENESES.add(g.toLowerCase());
+}
+// ---- networks this signer serves: an allow-list --------------------------------
+// The signer serves ONLY the generations named in TREASURY_SUPPORTED_GENESES (block-0 hashes,
+// comma separated). Unset or empty serves none. So a new generation (the next reroll) is
+// refused, 410 not_available_on_this_network, until an operator adds its hash on purpose;
+// nothing is "supported" by default. A hash in the PQ-accounts-only set above is refused even
+// when it is listed. A malformed entry refuses the start.
+const SUPPORTED_GENESES = new Set();
+for (const g of (process.env.TREASURY_SUPPORTED_GENESES ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+  if (!GENESIS_RE.test(g)) { console.error("citrate-treasury-signer: TREASURY_SUPPORTED_GENESES holds a value that is not a 32-byte hex hash. Refusing to start."); process.exit(1); }
+  SUPPORTED_GENESES.add(g.toLowerCase());
+}
+const networkOf = (genesis) => (genesis == null ? "unknown" : PQ_ACCOUNT_ONLY_GENESES.has(genesis) ? "pq-accounts-only" : SUPPORTED_GENESES.has(genesis) ? "supported" : "not-listed");
 async function requireGenesis(expected, ctx) {
   const own = await ownGenesis(ctx);
+  if (PQ_ACCOUNT_ONLY_GENESES.has(own) || !SUPPORTED_GENESES.has(own)) throw refuse(410, "not_available_on_this_network", ctx);
   if (own !== expected) throw refuse(412, "genesis_mismatch", ctx);
   return own;
 }
@@ -574,7 +603,8 @@ const server = createServer(async (req, res) => {
       // before pointing core-membership at it. null when the lookup fails.
       let genesis = null;
       try { const h = (await publicClient.getBlock({ blockNumber: 0n })).hash; if (typeof h === "string" && GENESIS_RE.test(h)) genesis = h.toLowerCase(); } catch {}
-      return json(res, 200, { genesis, status: "ok", signer: account.address, day: state.day, spentToday: state.spentToday, dailyCap: String(DAILY_CAP), grantWei: String(GRANT_WEI), gasHeadroomWei: String(GAS_HEADROOM), vault: VAULT, sbt: SBT,
+      // `network`: only "supported" is served; "pq-accounts-only" and "not-listed" answer 410.
+      return json(res, 200, { genesis, network: networkOf(genesis), status: "ok", signer: account.address, day: state.day, spentToday: state.spentToday, dailyCap: String(DAILY_CAP), grantWei: String(GRANT_WEI), gasHeadroomWei: String(GAS_HEADROOM), vault: VAULT, sbt: SBT,
       // Bond-clone model: idempotency for the grant leg is the durable on-chain
       // BondExists check (bondOf(member) has code), so there is no weaker fallback
       // mode to surface — the SBT (isSubBound) and bond (code) guards are both durable.

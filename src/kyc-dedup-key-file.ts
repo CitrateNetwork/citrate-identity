@@ -21,6 +21,7 @@ import { isAbsolute } from 'node:path';
 
 import { DedupGate, DedupIndex, DedupKeyError, resolveDedupKeySource, type SecretResolver } from './kyc-dedup.js';
 import type { PgLike } from './kyc-cases-pg.js';
+import { isProductionEnv } from './production-env.js';
 
 const KEY_LEN = 32;
 const HEX_RE = /^(0x)?[0-9a-fA-F]{64}$/;
@@ -60,7 +61,7 @@ export class FileSecretResolver implements SecretResolver {
 export const DEDUP_GATE_OPT_OUT = 'KYC_DEDUP_GATE';
 
 function isProduction(env: NodeJS.ProcessEnv): boolean {
-  return env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+  return isProductionEnv(env);
 }
 
 /**
