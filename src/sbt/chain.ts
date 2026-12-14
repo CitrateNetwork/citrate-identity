@@ -140,6 +140,8 @@ export class RpcError extends Error {
   constructor(
     readonly code: number,
     message: string,
+    /** The `data` member of a JSON-RPC error answer, when the peer sent one. */
+    readonly data?: unknown,
   ) {
     super(message);
     this.name = 'RpcError';
@@ -173,8 +175,10 @@ export function jsonRpc(url: string, opts: { timeoutMs?: number; fetchImpl?: typ
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
     });
     if (!res.ok) throw new RpcError(-32000, `${method}: HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
-    if (body.error) throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`);
+    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
+    if (body.error) {
+      throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`, body.error.data);
+    }
     return body.result;
   };
 }

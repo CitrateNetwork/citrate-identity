@@ -139,7 +139,9 @@ services:
       SBT_MINT_WORKER_INTERVAL_SEC: ${SBT_MINT_WORKER_INTERVAL_SEC:-}
       # Starter SALT for testing the network (/faucet/starter). Off unless FAUCET_STARTER=on;
       # no limit has a default. The two key files sit in the read-only mount below; a pause
-      # file there pauses claims without a restart.
+      # file there pauses claims without a restart. The pause file's folder must be mounted
+      # into this container: the service refuses to start otherwise, and a pause file or
+      # folder it cannot read counts as paused.
       FAUCET_STARTER: ${FAUCET_STARTER:-}
       FAUCET_STARTER_ACCOUNT: ${FAUCET_STARTER_ACCOUNT:-}
       FAUCET_STARTER_FACTORY_DATA: ${FAUCET_STARTER_FACTORY_DATA:-}

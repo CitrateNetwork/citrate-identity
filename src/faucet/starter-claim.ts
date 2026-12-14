@@ -14,9 +14,18 @@
  * (`starter-op.ts`), so two operations for one person can never both execute; and no resend
  * once that lane has moved.
  *
- * Limits: a fixed amount per claim; claims per rolling 24 hours; a lifetime budget; a pause
- * switch read before every send. The faucet account's own balance is the hard bound. The daily
- * and lifetime gates are serialised inside one process; identity runs as one instance.
+ * Limits: a fixed amount per claim, checked again when the claim is sent and when the operation
+ * is built; sends per rolling 24 hours; a lifetime budget; a pause switch read before every
+ * send. The faucet account's own balance is the hard bound. The daily and lifetime gates and the
+ * place a send takes in them run in one database transaction under one lock, so they hold across
+ * service instances.
+ *
+ * The record comes first: the operation's hash and an audit row naming it are written before the
+ * operation is sent, and nothing is sent when either write fails. A claim settles from the
+ * receipt of any recorded hash, and only once the person's lane sequence has moved. A claim
+ * closed without a receipt is looked at again (hourly at first, then daily, for thirty days after
+ * its last send) and recorded as sent when its receipt appears. No claim changes state without
+ * its audit row.
  *
  * Audit: one hash-chained KYC audit row per transition, carrying only hashes and public values
  * (keccak of the person id, keccak of the member account, the UserOp and transaction hashes).
@@ -28,7 +37,7 @@ import type { PqAccountBindingStore } from '../pq-account/service.js';
 import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
 import type { UserOpTransport } from '../sbt/chain.js';
 import { checkKycPerson } from '../sbt/eligibility.js';
-import { LaneUsed, laneSequence, sendStarterOp, starterLaneKey } from './starter-op.js';
+import { AmountOutOfBounds, LaneUsed, MAX_AMOUNT_WEI, SponsorBusy, buildStarterOp, laneSequence, starterLaneKey, submitStarterOp } from './starter-op.js';
 import type { ClaimPatch, ClaimRow, StarterClaimStore } from './starter-store-pg.js';
 
 /** What the member's app shows. `eligible`, `paused` and `empty` exist only before a claim is recorded. */
@@ -118,8 +127,8 @@ export interface StarterClaimDeps {
   now?: () => number;
 }
 
-/** Compiled ceiling on one claim: 1,000 SALT. */
-export const MAX_AMOUNT_WEI = 1_000n * 10n ** 18n;
+/** Compiled ceiling on one claim: 1,000 SALT (`starter-op.ts`, where it is enforced on every operation). */
+export { MAX_AMOUNT_WEI };
 export const MAX_CLAIMS_PER_DAY_CEILING = 10_000;
 /** Sends per person before a claim that keeps failing is closed for review. */
 export const MAX_SUBMISSIONS_PER_PERSON = 5;
@@ -129,6 +138,13 @@ const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 6 * 3_600_000;
 const QUEUE_WAIT_MS = 15 * 60_000;
 const PAUSE_WAIT_MS = 60_000;
+/** A closed claim is looked at again this long after it closed, then once a day. */
+const RECHECK_FIRST_MS = 3_600_000;
+const RECHECK_EVERY_MS = DAY;
+/** How long after its last recorded send a closed claim is still looked at. */
+export const RECHECK_FOR_MS = 30 * DAY;
+/** Verification reasons (the `not_verified` state). The other member-side reasons are states of their own. */
+const VERIFICATION_REASONS: ReadonlySet<string> = new Set(['kyc_not_verified', 'kyc_expired', 'not_adult', 'no_person', 'person_revoked']);
 /** Refusals that a later, passing eligibility check reopens. */
 const ELIGIBILITY_REASONS: ReadonlySet<string> = new Set([
   'kyc_not_verified',
@@ -160,6 +176,14 @@ export class StarterClaimService {
   }
 
   private view(r: ClaimRow): StarterView {
+    if (r.status === 'refused' && ELIGIBILITY_REASONS.has(r.reason ?? '')) {
+      // Closed for something the member can put right: the member-side state, on the request
+      // that closed it as on every later read, never "refused".
+      const reason = r.reason as string;
+      const amountWei = this.deps.config.amountWei.toString();
+      if (VERIFICATION_REASONS.has(reason)) return { state: 'not_verified', amountWei, reason };
+      return { state: reason as StarterState, amountWei, ...(reason === 'no_account' ? {} : { account: getAddress(r.account) }) };
+    }
     const state: StarterState = r.status === 'sent' ? 'sent' : r.status === 'refused' ? 'refused' : 'pending';
     const reason = state === 'pending' && !r.reason && this.deps.paused() ? 'paused' : r.reason;
     return {
@@ -249,18 +273,22 @@ export class StarterClaimService {
       await this.audit('faucet.starter.requested', row);
     } else if (row.status === 'refused' && ELIGIBILITY_REASONS.has(row.reason ?? '')) {
       // Refused earlier for a member-side reason that no longer holds (eligibility passed just now).
+      await this.audit('faucet.starter.reopened', { ...row, status: 'pending', reason: undefined });
       await store.update(row.personId, { status: 'pending', nextAttemptAt: now, reason: undefined }, now);
       row = (await store.get(row.personId)) as ClaimRow;
-      await this.audit('faucet.starter.reopened', row);
     }
     return this.view(await this.process(who.personId));
   }
 
-  /** Processes every due claim (the worker loop). Returns how many were stepped. */
+  /** Processes every due claim, then looks again at closed ones (the worker loop). Returns how many were stepped. */
   async processDue(limit = 25): Promise<number> {
-    const ids = await this.deps.store.due(this.now(), limit);
+    const { store } = this.deps;
+    const now = this.now();
+    const ids = await store.due(now, limit);
     for (const id of ids) await this.process(id);
-    return ids.length;
+    const closed = await store.dueClosed(now, now - RECHECK_FOR_MS, limit);
+    for (const id of closed) await this.recheck(id);
+    return ids.length + closed.length;
   }
 
   /** One step for one person under a lease. Never throws for chain or bundler failures. */
@@ -277,10 +305,39 @@ export class StarterClaimService {
       return await this.step(leased);
     } catch (e) {
       const attempts = leased.attempts + 1;
-      const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(attempts - 1, 20));
-      const reason = e instanceof Error ? `transient: ${e.name}` : 'transient';
-      return this.finish(leased, { attempts, nextAttemptAt: now + wait, reason });
+      let wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(attempts - 1, 20));
+      let reason = e instanceof Error ? `transient: ${e.name}` : 'transient';
+      if (e instanceof SponsorBusy) {
+        // The sponsor is limiting the faucet account: its own reason, and the wait it named.
+        reason = 'sponsor_busy';
+        wait = Math.min(BACKOFF_MAX_MS, Math.max(wait, e.retryAfterMs ?? 0));
+      }
+      // Whatever was recorded before the failure (an operation hash) stays in the row.
+      return this.finish((await store.get(personId)) ?? leased, { attempts, nextAttemptAt: now + wait, reason });
     }
+  }
+
+  /**
+   * Settles a claim from the receipts of its recorded operations, once its lane has moved.
+   * Returns the settled row, or null when the claim cannot be settled yet.
+   */
+  private async settle(row: ClaimRow, hashes: Hex[]): Promise<ClaimRow | null> {
+    for (const h of hashes) {
+      const rc = await this.deps.transport.receipt(h);
+      if (rc?.success) return this.finish(row, { status: 'sent', userOpHash: h, txHash: rc.txHash, reason: undefined });
+      // Executed and reverted: the lane is spent and nothing was paid. Closed for review, never resent.
+      if (rc) return this.finish(row, { status: 'refused', userOpHash: h, txHash: rc.txHash, reason: 'reverted' });
+    }
+    return null;
+  }
+
+  private async laneMoved(row: ClaimRow): Promise<boolean> {
+    return laneSequence(await this.deps.chain.getNonce(this.deps.config.faucet, starterLaneKey(row.personId))) !== 0n;
+  }
+
+  /** Closes a claim; it is looked at again later in case one of its operations executes after all. */
+  private close(row: ClaimRow, reason: string): Promise<ClaimRow> {
+    return this.finish(row, { status: 'refused', reason, nextAttemptAt: this.now() + RECHECK_FIRST_MS });
   }
 
   private async step(row: ClaimRow): Promise<ClaimRow> {
@@ -288,20 +345,13 @@ export class StarterClaimService {
     const now = this.now();
     const member = getAddress(row.account);
 
-    // Every operation ever sent for this person: a receipt settles the claim either way.
-    const hashes = await store.submissionsFor(row.personId);
-    for (const h of hashes) {
-      const rc = await transport.receipt(h);
-      if (rc?.success) return this.finish(row, { status: 'sent', userOpHash: h, txHash: rc.txHash, reason: undefined });
-      // Executed and reverted: the lane is spent and nothing was paid. Closed for review, never resent.
-      if (rc) return this.finish(row, { status: 'refused', userOpHash: h, txHash: rc.txHash, reason: 'reverted' });
-    }
-    // The chain is authoritative: a lane past sequence 0 has carried this person's operation.
-    if (laneSequence(await chain.getNonce(config.faucet, starterLaneKey(row.personId))) !== 0n) {
+    // The chain is authoritative: a lane past sequence 0 has carried this person's operation, and
+    // only then is a receipt believed. Every hash ever recorded for the person can settle the claim.
+    if (await this.laneMoved(row)) {
+      const settled = await this.settle(row, await store.submissionsFor(row.personId));
+      if (settled) return settled;
       const since = row.submittedAt ?? row.createdAt;
-      if (now - since >= (config.unconfirmedAfterMs ?? 3_600_000)) {
-        return this.finish(row, { status: 'refused', reason: 'executed_unconfirmed' });
-      }
+      if (now - since >= (config.unconfirmedAfterMs ?? 3_600_000)) return this.close(row, 'executed_unconfirmed');
       return this.finish(row, { nextAttemptAt: now + BACKOFF_BASE_MS });
     }
     if (row.status === 'submitted' && now - (row.submittedAt ?? 0) < (config.resubmitAfterMs ?? 10 * 60_000)) {
@@ -311,48 +361,63 @@ export class StarterClaimService {
     if (this.deps.paused()) return this.finish(row, { nextAttemptAt: now + PAUSE_WAIT_MS, reason: 'paused' });
     try {
       const e = await this.eligibility(row.sub);
-      if (e.personId !== row.personId || !isAddressEqual(e.account, member)) {
-        return this.finish(row, { status: 'refused', reason: 'person_has_other_account' });
-      }
+      if (e.personId !== row.personId || !isAddressEqual(e.account, member)) return this.close(row, 'person_has_other_account');
     } catch (err) {
-      if (err instanceof NotEligible) return this.finish(row, { status: 'refused', reason: err.reason ?? err.state });
+      if (err instanceof NotEligible) return this.close(row, err.reason ?? err.state);
       throw err;
     }
-    if ((await store.countSubmissionsFor(row.personId)) >= MAX_SUBMISSIONS_PER_PERSON) {
-      return this.finish(row, { status: 'refused', reason: 'too_many_attempts' });
-    }
+    // The amount is the one recorded with the claim, and it is held to the bound again here: a
+    // row that names more than one claim pays is closed for review and nothing is signed for it.
+    const bound = config.amountWei < MAX_AMOUNT_WEI ? config.amountWei : MAX_AMOUNT_WEI;
+    if (row.amountWei <= 0n || row.amountWei > bound) return this.close(row, 'amount_out_of_bounds');
+    if ((await store.countSubmissionsFor(row.personId)) >= MAX_SUBMISSIONS_PER_PERSON) return this.close(row, 'too_many_attempts');
 
+    // Every send, a resend too, takes its place in the rolling day; the budget place is taken once.
     const held = await this.serial(async (): Promise<ClaimPatch | null> => {
-      if (row.reservedAt === undefined) {
-        if ((await store.countReservedSince(now - DAY)) >= config.maxPerDay) return { nextAttemptAt: now + QUEUE_WAIT_MS, reason: 'daily_limit' };
-        if ((await store.reservedTotalWei()) + row.amountWei > config.totalBudgetWei) {
-          return { nextAttemptAt: now + QUEUE_WAIT_MS, reason: 'faucet_empty' };
-        }
-      }
       if ((await chain.getBalance(config.faucet)) < row.amountWei) return { nextAttemptAt: now + QUEUE_WAIT_MS, reason: 'faucet_empty' };
-      // The place is taken before the send, so the next claim's gates already count this one.
-      if (row.reservedAt === undefined) await store.update(row.personId, { reservedAt: now }, now);
-      return null;
+      const why = await store.reserve(row.personId, now, { since: now - DAY, maxPerDay: config.maxPerDay, totalBudgetWei: config.totalBudgetWei });
+      return why ? { nextAttemptAt: now + QUEUE_WAIT_MS, reason: why } : null;
     });
     if (held) return this.finish(row, held);
 
-    let opHash: Hex;
+    let built;
     try {
-      opHash = await sendStarterOp({ config, chain, transport, key: this.deps.key }, row.personId, member, row.amountWei);
+      built = await buildStarterOp({ config: { ...config, maxAmountWei: bound }, chain, transport, key: this.deps.key }, row.personId, member, row.amountWei);
     } catch (e) {
       // The lane moved between the read above and the signature: nothing was signed; settle next step.
       if (e instanceof LaneUsed) return this.finish(row, { nextAttemptAt: now + BACKOFF_BASE_MS });
+      if (e instanceof AmountOutOfBounds) return this.close(row, 'amount_out_of_bounds');
       throw e;
     }
-    await store.recordSubmission(opHash, row.personId, now);
-    return this.finish(row, {
-      status: 'submitted',
-      userOpHash: opHash,
-      submittedAt: now,
-      attempts: row.attempts + 1,
-      nextAttemptAt: now + BACKOFF_BASE_MS,
-      reason: undefined,
-    });
+    // The record comes before the send: the hash, then the audit row naming it. When either write
+    // fails this step ends here and nothing is sent.
+    await store.recordSubmission(built.hash, row.personId, now);
+    await store.update(row.personId, { userOpHash: built.hash }, now);
+    await this.audit('faucet.starter.sending', { ...row, userOpHash: built.hash, txHash: undefined, reason: undefined });
+    await submitStarterOp(transport, built);
+    await store.markAccepted(built.hash, row.personId, now);
+    return this.finish(
+      row,
+      { status: 'submitted', userOpHash: built.hash, submittedAt: now, attempts: row.attempts + 1, nextAttemptAt: now + BACKOFF_BASE_MS, reason: undefined },
+      // The operation's audit row is already written; this second row is a courtesy.
+      false,
+    );
+  }
+
+  /** Another look at a closed claim: an operation recorded for it may have executed after it closed. */
+  private async recheck(personId: string): Promise<void> {
+    const { store, config } = this.deps;
+    const now = this.now();
+    const row = await store.lease(personId, now, config.leaseMs ?? 120_000, true);
+    if (!row) return;
+    try {
+      if ((await this.laneMoved(row)) && (await this.settle(row, await store.submissionsFor(personId)))) return;
+    } catch {
+      // A failed read or a failed audit append: the claim stays closed and is looked at again soon.
+      await store.update(personId, { leaseUntil: 0, nextAttemptAt: now + RECHECK_FIRST_MS }, now);
+      return;
+    }
+    await store.update(personId, { leaseUntil: 0, nextAttemptAt: now + RECHECK_EVERY_MS }, now);
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -361,18 +426,27 @@ export class StarterClaimService {
     return run;
   }
 
-  private async finish(row: ClaimRow, patch: ClaimPatch): Promise<ClaimRow> {
+  /**
+   * Writes a transition: the audit row first, then the state. A transition whose audit row
+   * cannot be written does not happen (the caller retries). `strict` false is only for a row
+   * whose operation already has its own audit row.
+   */
+  private async finish(row: ClaimRow, patch: ClaimPatch, strict = true): Promise<ClaimRow> {
     const now = this.now();
-    await this.deps.store.update(row.personId, { ...patch, leaseUntil: 0 }, now);
-    const next = (await this.deps.store.get(row.personId)) as ClaimRow;
-    if (next.status !== row.status || (patch.userOpHash && patch.userOpHash !== row.userOpHash)) {
-      // The state is already recorded; a failed audit append is reported, never silently lost.
-      await this.audit(`faucet.starter.${next.status}`, next).catch(() => {
-        // eslint-disable-next-line no-console
-        console.error('[faucet-starter] audit append failed');
-      });
+    const next: ClaimRow = { ...row, ...patch };
+    const closedAnew = next.status === 'refused' && patch.reason !== undefined && patch.reason !== row.reason;
+    if (next.status !== row.status || closedAnew || (patch.userOpHash && patch.userOpHash !== row.userOpHash)) {
+      const write = this.audit(`faucet.starter.${next.status}`, next);
+      if (strict) await write;
+      else {
+        await write.catch(() => {
+          // eslint-disable-next-line no-console
+          console.error('[faucet-starter] audit append failed');
+        });
+      }
     }
-    return next;
+    await this.deps.store.update(row.personId, { ...patch, leaseUntil: 0 }, now);
+    return (await this.deps.store.get(row.personId)) as ClaimRow;
   }
 
   private async audit(action: string, r: ClaimRow): Promise<void> {

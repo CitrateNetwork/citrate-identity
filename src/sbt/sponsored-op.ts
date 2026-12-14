@@ -4,8 +4,8 @@
  *
  * Identity sends operations from two of its own hybrid PQAccounts (1-of-1 ML-DSA-65 + secp256k1
  * co-signer): the attestor (`attestor-op.ts`: STARK member-tree root posts and the fallback
- * mint) and the starter faucet (`../faucet/starter-op.ts`). Both go through {@link sendServiceOp}
- * and {@link serviceOpTransport}, so the wire shape of the two cannot differ. The member app
+ * mint) and the starter faucet (`../faucet/starter-op.ts`). Both go through {@link buildServiceOp},
+ * {@link submitServiceOp} and {@link serviceOpTransport}, so the wire shape of the two cannot differ. The member app
  * builds the same shape for a member's account (citrate-core `pq_member_account`).
  *
  * What every such operation carries:
@@ -20,8 +20,14 @@
  *  - one fee: the node's gas price for both fee fields (`chain.ts` networkFees);
  *  - sponsor fields pinned to the block-0 paymaster within bounded paymaster gas
  *    ({@link pinnedSponsor}), checked on the stub and again on the signed answer;
+ *  - the sponsor's "not yet" answer on either sponsor call surfaces as {@link SponsorBusy},
+ *    with nothing signed;
  *  - a hybrid signature over the EntryPoint v0.7 hash, both halves verified locally before
  *    sending (`attestor-key.ts`); the bundler must echo the same hash.
+ *
+ * Building and sending are two steps ({@link buildServiceOp}, {@link submitServiceOp}), so a
+ * caller can record the operation's hash before the bundler sees the operation (the faucet's
+ * claim service does). {@link sendServiceOp} is the two in a row.
  *
  * Data sources (Rule 7): eth_gasPrice on the TOK1B chain; the sponsor's
  * pm_getPaymasterStubData / pm_getPaymasterData; the bundler's eth_estimateUserOperationGas,
@@ -31,7 +37,7 @@
 import { getAddress, hexToBytes, isAddressEqual, toHex, type Address, type Hex } from 'viem';
 
 import { signAttestorUserOp, type AttestorKeyBackend } from './attestor-key.js';
-import { jsonRpc, rpcUserOpTransport, type SponsorFields, type UserOpTransport } from './chain.js';
+import { RpcError, jsonRpc, rpcUserOpTransport, type SponsorFields, type UserOpTransport } from './chain.js';
 import { encodeHybridSignature, toRpc, userOpHash, type UserOp } from './userop.js';
 
 export { networkFees } from './chain.js';
@@ -50,6 +56,23 @@ export const ESTIMATE_VERIFICATION_GAS = 10_000_000n;
  */
 export const MAX_PM_VERIFICATION_GAS = 2_000_000n;
 export const MAX_PM_POSTOP_GAS = 100_000n;
+
+/** The sponsor's JSON-RPC code for a request it will not take yet (citrate-bundler sponsor). */
+export const SPONSOR_LIMITED_CODE = -32005;
+
+/** The sponsor is limiting the sending account for now. Nothing was signed. */
+export class SponsorBusy extends Error {
+  constructor(readonly retryAfterMs?: number) {
+    super('the sponsor is limiting requests for now');
+    this.name = 'SponsorBusy';
+  }
+}
+
+function sponsorBusy(e: unknown): unknown {
+  if (!(e instanceof RpcError) || e.code !== SPONSOR_LIMITED_CODE) return e;
+  const sec = (e.data as { retryAfterSec?: unknown } | undefined)?.retryAfterSec;
+  return new SponsorBusy(typeof sec === 'number' && Number.isFinite(sec) && sec > 0 ? Math.ceil(sec * 1000) : undefined);
+}
 
 /** ML-DSA-65 signature and secp256k1 signature lengths (FIPS 204; r || s || v). */
 const MLDSA65_SIGNATURE_BYTES = 3309;
@@ -137,12 +160,18 @@ export interface ServiceOpDeps {
   key: AttestorKeyBackend;
 }
 
+/** A signed operation, ready for the bundler, with the hash the bundler will report for it. */
+export interface BuiltServiceOp {
+  op: Record<string, unknown>;
+  hash: Hex;
+}
+
 /**
- * Builds, sponsors, signs and sends `callData` (an `execute(...)` of the service account) with
- * the full 2D `nonce` the caller read from its EntryPoint lane. Returns the local UserOp hash
- * (equal to the bundler's).
+ * Builds, sponsors and signs `callData` (an `execute(...)` of the service account) with the full
+ * 2D `nonce` the caller read from its EntryPoint lane. Sends nothing. Throws {@link SponsorBusy}
+ * when the sponsor is limiting the account.
  */
-export async function sendServiceOp(deps: ServiceOpDeps, nonce: bigint, callData: Hex): Promise<Hex> {
+export async function buildServiceOp(deps: ServiceOpDeps, nonce: bigint, callData: Hex): Promise<BuiltServiceOp> {
   const { chain, transport, key, config } = deps;
   const pk = toHex(key.mldsaPublicKey);
   const ctx = { pqAccount: { factoryData: config.senderFactoryData } };
@@ -158,18 +187,39 @@ export async function sendServiceOp(deps: ServiceOpDeps, nonce: bigint, callData
     maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
     signature: fillerHybridSignature(config.signerIndex, pk),
   };
-  const stub = pinnedSponsor(config.paymaster, await transport.sponsorStub(toRpc(op), ctx));
+  const sponsored = async (call: () => Promise<SponsorFields>): Promise<SponsorFields> => {
+    try {
+      return pinnedSponsor(config.paymaster, await call());
+    } catch (e) {
+      throw sponsorBusy(e);
+    }
+  };
+  const stub = await sponsored(() => transport.sponsorStub(toRpc(op), ctx));
   Object.assign(op, stub);
   const est = await transport.estimate(toRpc(op));
   op.callGasLimit = withMargin(est.callGasLimit, CALL_MARGIN_PCT);
   op.verificationGasLimit = withMargin(est.verificationGasLimit, VERIFICATION_MARGIN_PCT);
   op.preVerificationGas = withMargin(est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData), PRE_VERIFICATION_MARGIN_PCT);
-  Object.assign(op, pinnedSponsor(config.paymaster, await transport.sponsorSign(toRpc(op), ctx)));
+  Object.assign(op, await sponsored(() => transport.sponsorSign(toRpc(op), ctx)));
 
-  const h = userOpHash(op, config.entryPoint, config.chainId);
-  const sig = await signAttestorUserOp(key, h);
+  const hash = userOpHash(op, config.entryPoint, config.chainId);
+  const sig = await signAttestorUserOp(key, hash);
   op.signature = encodeHybridSignature(config.signerIndex, sig.mldsaPublicKey, sig.mldsaSignature, sig.ecdsaSignature);
-  const sent = await transport.send(toRpc(op));
-  if (sent.toLowerCase() !== h.toLowerCase()) throw new Error('the bundler reported another UserOp hash');
-  return h;
+  return { op: toRpc(op), hash };
+}
+
+/** Hands a built operation to the bundler; the bundler must report the hash it was built with. */
+export async function submitServiceOp(transport: Pick<UserOpTransport, 'send'>, built: BuiltServiceOp): Promise<void> {
+  const sent = await transport.send(built.op);
+  if (sent.toLowerCase() !== built.hash.toLowerCase()) throw new Error('the bundler reported another UserOp hash');
+}
+
+/**
+ * {@link buildServiceOp}, then {@link submitServiceOp}. Returns the local UserOp hash (equal to
+ * the bundler's).
+ */
+export async function sendServiceOp(deps: ServiceOpDeps, nonce: bigint, callData: Hex): Promise<Hex> {
+  const built = await buildServiceOp(deps, nonce, callData);
+  await submitServiceOp(deps.transport, built);
+  return built.hash;
 }

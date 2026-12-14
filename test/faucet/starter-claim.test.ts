@@ -193,11 +193,11 @@ describe('one claim: a sponsored transfer from the faucet account, settled from 
     w.chain.use(FAUCET, starterLaneKey('p_alice'));
     w.clock.t += 30_000;
     await w.svc.processDue();
-    expect(w.audit.map((a) => a.action)).toEqual(['faucet.starter.requested', 'faucet.starter.submitted', 'faucet.starter.sent']);
+    expect(w.audit.map((a) => a.action)).toEqual(['faucet.starter.requested', 'faucet.starter.sending', 'faucet.starter.submitted', 'faucet.starter.sent']);
     const text = JSON.stringify(w.audit);
     expect(text).not.toContain('alice');
     expect(text.toLowerCase()).not.toContain(MEMBER_A.toLowerCase());
-    expect(w.audit[2]?.detail).toMatchObject({
+    expect(w.audit[3]?.detail).toMatchObject({
       personRef: keccak256(toHex('p_alice')),
       accountRef: keccak256(MEMBER_A),
       amountWei: AMOUNT.toString(),
@@ -445,7 +445,9 @@ describe('failures: nothing is lost, nothing is paid twice', () => {
   it('a bundler that reports another hash is a failure, not a submission', async () => {
     w.transport.wrongHash = true;
     expect(await w.svc.request('alice')).toMatchObject({ state: 'pending', reason: 'transient: Error' });
-    expect(await w.store.submissionsFor('p_alice')).toHaveLength(0);
+    expect(await w.store.countSubmissionsFor('p_alice')).toBe(0);
+    // The hash was recorded before the send, so a receipt for it would still settle the claim.
+    expect(await w.store.submissionsFor('p_alice')).toHaveLength(1);
   });
 
   it('a sponsor naming another paymaster is refused before anything is signed', async () => {

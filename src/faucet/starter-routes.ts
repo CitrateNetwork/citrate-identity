@@ -15,19 +15,23 @@
  *
  * Mounted unconditionally; every call answers 503 unless FAUCET_STARTER=on, every input below is
  * set (none has a default amount or cap), and the chain agrees at boot: the faucet account is the
- * 1-of-1 hybrid PQAccount its factory calldata creates and the key files sign for. The boot runs
- * in the background and never delays the server (the 2026-12-13 lesson of the STARK attestor).
+ * hybrid PQAccount its factory calldata creates, it has exactly one signer pair (the one in the
+ * key files) and no guardian or recovery setting, its configuration on chain is still the one it
+ * was created with, and its keys are not a signer of the attestor account. The boot runs in the
+ * background and never delays the server (the 2026-12-13 lesson of the STARK attestor).
  *
  *   FAUCET_STARTER=on                     explicit opt-in
  *   FAUCET_STARTER_ACCOUNT                the faucet's PQAccount (never the attestor's)
  *   FAUCET_STARTER_FACTORY_DATA           its createAccount(cfg, userSalt) calldata
- *   FAUCET_STARTER_SIGNER_INDEX           the service's signer slot (default 0)
+ *   FAUCET_STARTER_SIGNER_INDEX           the service's signer slot (default 0; the boot accepts only 0, the one pair)
  *   FAUCET_STARTER_MLDSA_SEED_FILE, FAUCET_STARTER_SECP_KEY_FILE   key files (0400/0600), never env values
  *   FAUCET_STARTER_AMOUNT_WEI             required; what one claim pays (at most 1,000 SALT)
  *   FAUCET_STARTER_MAX_PER_DAY            required; claims per rolling 24 hours, 1..10000
  *   FAUCET_STARTER_TOTAL_BUDGET_WEI       required; the most the faucet ever pays
  *   FAUCET_STARTER_PAUSED                 "true" pauses (read at boot)
- *   FAUCET_STARTER_PAUSE_FILE             optional path; while the file exists, claims are paused (no restart)
+ *   FAUCET_STARTER_PAUSE_FILE             optional path; while anything exists at it, claims are paused (no
+ *                                         restart). Fails safe: a file or folder that cannot be read also
+ *                                         pauses, and the boot refuses a path whose folder is not readable
  *   FAUCET_STARTER_WORKER_INTERVAL_SEC    10..3600 (default 60)
  *   shared with the membership paths: CITRATE_SBT_ADDRESS, CITRATE_ENTRY_POINT, SBT_MINT_PAYMASTER,
  *   SBT_MINT_BUNDLER_URL, SBT_MINT_SPONSOR_URL, CITRATE_PQ_ACCOUNT_* and DATABASE_URL.
@@ -37,22 +41,25 @@
  * CITRATE_PQ_ACCOUNT_RPC_URL (eth_getCode, eth_getBalance, eth_gasPrice, MemberSBTv2.balanceOf,
  * EntryPoint.getNonce, the faucet account's signer set); the bundler and the ERC-7677 sponsor.
  */
-import { existsSync } from 'node:fs';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
-import { getAddress, isHex, type Address, type Hex } from 'viem';
+import { bytesToHex, decodeFunctionData, getAddress, isAddressEqual, isHex, keccak256, type Address, type Hex } from 'viem';
 
 import { AA_PERMIT_CLIENT_IDS, resolveCaller } from '../aa/aa-routes.js';
 import { createRateLimiter, type RateLimiter } from '../auth/rate-limit.js';
 import { getKycAuditLog } from '../kyc-audit-pg.js';
 import { KycCaseStore } from '../kyc-cases-pg.js';
 import { DedupIndex } from '../kyc-dedup.js';
+import { FACTORY_ABI } from '../pq-account/account.js';
 import { parsePqAccountEnv, verifyPqStackOnChain } from '../pq-account/routes.js';
 import { PgPqAccountBindingStore } from '../pq-account/service.js';
+import { MODE_HYBRID, localConfigHash, type PqConfigV2 } from '../pq-recovery/config-v2.js';
 import { mldsaSupported } from '../pq-recovery/crypto.js';
 import type { RedisLike } from '../redis.js';
 import { createCitratePublicClient } from '../siwe.js';
-import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
+import { loadFileAttestorBackend, type AttestorAccountView, type AttestorKeyBackend } from '../sbt/attestor-key.js';
 import { checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
 import { networkFees, serviceOpTransport } from '../sbt/sponsored-op.js';
@@ -65,7 +72,6 @@ type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 export const STARTER_PATH = '/faucet/starter';
 export const CLAIM_REQUESTS_PER_USER_PER_HOUR = 6;
 export const STATUS_REQUESTS_PER_USER_PER_HOUR = 120;
-
 export { CREATION_HEADER, withCreationProof } from '../sbt/sponsored-op.js';
 
 export type CallerResolver = (provider: Provider, ctx: Ctx) => Promise<{ accountId: string; clientId: string } | null>;
@@ -120,6 +126,8 @@ export interface StarterEnv {
   totalBudgetWei: bigint;
   paused: boolean;
   pauseFile?: string;
+  /** The attestor account, when one is configured: the faucet keys must not be a signer of it. */
+  attestorAccount?: Address;
   workerIntervalSec: number;
 }
 
@@ -145,6 +153,13 @@ export function parseStarterEnv(env: NodeJS.ProcessEnv): StarterEnv | null {
   if (attestor && attestor.toLowerCase() === faucet.toLowerCase()) {
     throw new Error('FAUCET_STARTER_ACCOUNT must not be the attestor account (separate keys, separate balance)');
   }
+  const seedFile = envRequired(env, 'FAUCET_STARTER_MLDSA_SEED_FILE');
+  const secpKeyFile = envRequired(env, 'FAUCET_STARTER_SECP_KEY_FILE');
+  if (seedFile === secpKeyFile) throw new Error('FAUCET_STARTER_MLDSA_SEED_FILE and FAUCET_STARTER_SECP_KEY_FILE must be two different files');
+  const attestorFiles = [env.SBT_ATTESTOR_MLDSA_SEED_FILE?.trim(), env.SBT_ATTESTOR_SECP_KEY_FILE?.trim()];
+  if (attestorFiles.includes(seedFile) || attestorFiles.includes(secpKeyFile)) {
+    throw new Error('the faucet key files must not be the attestor key files (separate keys)');
+  }
   const amountWei = wei(env, 'FAUCET_STARTER_AMOUNT_WEI');
   if (amountWei > MAX_AMOUNT_WEI) throw new Error('FAUCET_STARTER_AMOUNT_WEI is above the 1,000 SALT ceiling');
   const totalBudgetWei = wei(env, 'FAUCET_STARTER_TOTAL_BUDGET_WEI');
@@ -164,8 +179,8 @@ export function parseStarterEnv(env: NodeJS.ProcessEnv): StarterEnv | null {
     faucetFactoryData: factoryData,
     paymaster: envAddress(env, 'SBT_MINT_PAYMASTER'),
     signerIndex: envInt(env, 'FAUCET_STARTER_SIGNER_INDEX', 0, 0, 15),
-    seedFile: envRequired(env, 'FAUCET_STARTER_MLDSA_SEED_FILE'),
-    secpKeyFile: envRequired(env, 'FAUCET_STARTER_SECP_KEY_FILE'),
+    seedFile,
+    secpKeyFile,
     bundlerUrl: checkRpcUrl(envRequired(env, 'SBT_MINT_BUNDLER_URL'), 'SBT_MINT_BUNDLER_URL'),
     sponsorUrl: checkRpcUrl(envRequired(env, 'SBT_MINT_SPONSOR_URL'), 'SBT_MINT_SPONSOR_URL'),
     amountWei,
@@ -173,14 +188,144 @@ export function parseStarterEnv(env: NodeJS.ProcessEnv): StarterEnv | null {
     totalBudgetWei,
     paused: pausedRaw === 'true',
     ...(pauseFile ? { pauseFile } : {}),
+    ...(attestor ? { attestorAccount: getAddress(attestor) } : {}),
     workerIntervalSec: envInt(env, 'FAUCET_STARTER_WORKER_INTERVAL_SEC', 60, 10, 3600),
   };
 }
 
-/** The pause switch: the boot-time flag, or the pause file existing now. */
-export function pauseSwitch(e: Pick<StarterEnv, 'paused' | 'pauseFile'>, exists: (path: string) => boolean = existsSync): () => boolean {
-  return () => e.paused || (e.pauseFile !== undefined && exists(e.pauseFile));
+/** What the pause switch asks of the file system, and where it logs a change. */
+export interface PauseIo {
+  /** `fs.statSync`. */
+  stat(path: string): { isDirectory(): boolean };
+  /** Throws unless the folder can be listed and entered. */
+  access(path: string): void;
+  log(line: string): void;
 }
+
+const realPauseIo: PauseIo = {
+  stat: (p) => statSync(p),
+  access: (p) => accessSync(p, fsConstants.R_OK | fsConstants.X_OK),
+  // eslint-disable-next-line no-console
+  log: (l) => console.log(l),
+};
+
+/** Why the pause file pauses now, or null when its folder can be read and nothing is at its path. */
+function pauseFileState(path: string, io: PauseIo): 'present' | 'unreadable' | null {
+  const dir = dirname(path);
+  try {
+    if (!io.stat(dir).isDirectory()) return 'unreadable';
+    io.access(dir);
+  } catch {
+    return 'unreadable';
+  }
+  try {
+    io.stat(path);
+    return 'present';
+  } catch (e) {
+    return (e as { code?: unknown } | null)?.code === 'ENOENT' ? null : 'unreadable';
+  }
+}
+
+/**
+ * The pause switch: the boot-time flag, or the pause file, read on every call. It fails safe:
+ * claims run only while the file's folder can be read and nothing exists at the file's path.
+ * Anything at the path pauses, whatever it is or holds; a file or a folder that cannot be read
+ * pauses too. One line is logged each time the switch changes.
+ */
+export function pauseSwitch(e: Pick<StarterEnv, 'paused' | 'pauseFile'>, io: Partial<PauseIo> = {}): () => boolean {
+  const use: PauseIo = { ...realPauseIo, ...io };
+  let last: string | null = null;
+  return () => {
+    const why = e.paused ? 'flag' : e.pauseFile !== undefined ? pauseFileState(e.pauseFile, use) : null;
+    if (why !== last) {
+      if (why === null) use.log('[faucet-starter] pause switch: claims resumed');
+      else if (why === 'unreadable') use.log('[faucet-starter] pause switch: claims paused (the pause file or its folder cannot be read)');
+      else if (why === 'present') use.log('[faucet-starter] pause switch: claims paused (pause file present)');
+      last = why;
+    }
+    return why !== null;
+  };
+}
+
+/** Boot check: a configured pause file must sit in a folder the service can read. */
+export function checkPauseFolder(pauseFile: string | undefined, io: Partial<PauseIo> = {}): void {
+  if (pauseFile === undefined) return;
+  const use: PauseIo = { ...realPauseIo, ...io };
+  const dir = dirname(pauseFile);
+  let ok = false;
+  try {
+    ok = use.stat(dir).isDirectory();
+    use.access(dir);
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new Error('the folder of FAUCET_STARTER_PAUSE_FILE is not a readable folder in this container (mount it, or the pause file could never be seen)');
+}
+
+/**
+ * Boot check of the faucet account. Returns every problem found; empty means the account is the
+ * hybrid PQAccount its creation data describes, with exactly one signer pair (the one in the key
+ * files), no guardian and no recovery setting, unchanged on chain since it was created, and with
+ * keys that are not a signer of the attestor account.
+ */
+export function checkFaucetAccount(a: {
+  /** The account's signer set, threshold and mode, read from the chain. */
+  view: AttestorAccountView;
+  /** `PQAccount.currentConfigHash()`, read from the chain. */
+  currentConfigHash: Hex;
+  /** FAUCET_STARTER_FACTORY_DATA. */
+  factoryData: Hex;
+  key: AttestorKeyBackend;
+  signerIndex: number;
+  /** The attestor account's signer set, when an attestor account is configured. */
+  attestor?: AttestorAccountView;
+}): string[] {
+  const p: string[] = [];
+  const slot = keccak256(bytesToHex(a.key.mldsaPublicKey)).toLowerCase();
+  const { view } = a;
+  if (view.mode !== MODE_HYBRID) p.push('the faucet account is not HYBRID');
+  if (view.threshold !== 1) p.push('the faucet account threshold is not 1');
+  if (view.signers.length !== 1 || view.signerCosigners.length !== 1) p.push('the faucet account must have exactly one signer pair');
+  if (a.signerIndex !== 0) p.push('FAUCET_STARTER_SIGNER_INDEX must be 0 (the one signer pair)');
+  if (view.signers[a.signerIndex]?.toLowerCase() !== slot) p.push('the ML-DSA-65 key file is not the account signer');
+  const co = view.signerCosigners[a.signerIndex];
+  if (!co || !isAddressEqual(co, a.key.cosigner)) p.push('the secp256k1 key file is not that signer\'s co-signer');
+
+  let cfg: PqConfigV2 | undefined;
+  try {
+    cfg = (decodeFunctionData({ abi: FACTORY_ABI, data: a.factoryData }).args as unknown as [PqConfigV2, Hex])[0];
+  } catch {
+    p.push('FAUCET_STARTER_FACTORY_DATA is not createAccount(cfg, userSalt) calldata');
+  }
+  if (cfg) {
+    if (cfg.signers.length !== 1 || cfg.signerCosigners.length !== 1 || Number(cfg.threshold) !== 1 || Number(cfg.mode) !== MODE_HYBRID) {
+      p.push('the creation data must describe exactly one signer pair, threshold 1, HYBRID');
+    }
+    if (cfg.guardians.length !== 0 || cfg.guardianCosigners.length !== 0 || Number(cfg.guardianThreshold) !== 0 || Number(cfg.recoveryDelay) !== 0) {
+      p.push('the creation data carries a guardian or recovery setting; the faucet account must have none');
+    }
+    const created = localConfigHash({
+      ...cfg,
+      threshold: Number(cfg.threshold),
+      mode: Number(cfg.mode),
+      guardianThreshold: Number(cfg.guardianThreshold),
+      recoveryDelay: Number(cfg.recoveryDelay),
+    });
+    if (created.toLowerCase() !== a.currentConfigHash.toLowerCase()) {
+      p.push('the account configuration on chain is not the one in the creation data (it was changed after creation)');
+    }
+  }
+  if (a.attestor) {
+    const shared =
+      a.attestor.signers.some((s) => s.toLowerCase() === slot) || a.attestor.signerCosigners.some((c) => isAddressEqual(c, a.key.cosigner));
+    if (shared) p.push('the faucet key files are also a signer of the attestor account (separate keys)');
+  }
+  return p;
+}
+
+const CURRENT_CONFIG_HASH_ABI = [
+  { type: 'function', name: 'currentConfigHash', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes32' }] },
+] as const;
 
 async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: StarterClaimService; workerIntervalSec: number }> {
   const pq = parsePqAccountEnv(env);
@@ -189,6 +334,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
   if (!mldsaSupported()) throw new Error('this Node build has no ML-DSA-65 (needs Node >= 24.7)');
   const audit = getKycAuditLog();
   if (!audit) throw new Error('no KYC audit log (KYC_PROVIDER=inhouse boots it); refusing to pay unaudited');
+  checkPauseFolder(m.pauseFile);
   if (checkAttestorOrigin(pq.factory, pq.implementation, m.faucet, m.faucetFactoryData)) {
     throw new Error('FAUCET_STARTER_FACTORY_DATA is not the createAccount(cfg, userSalt) calldata of FAUCET_STARTER_ACCOUNT');
   }
@@ -205,9 +351,16 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
   } catch {
     throw new Error('the faucet key files could not be loaded (FAUCET_STARTER_MLDSA_SEED_FILE, FAUCET_STARTER_SECP_KEY_FILE: 32 bytes each, mode 0400 or 0600, owned by the service user)');
   }
-  if (checkAttestorAccount(await sbtChain.attestorAccount(m.faucet), key, m.signerIndex).length > 0) {
-    throw new Error('FAUCET_STARTER_ACCOUNT is not a 1-of-1 hybrid account of the faucet key files at FAUCET_STARTER_SIGNER_INDEX');
-  }
+  // The attestor account is read whenever one is configured; a failed read fails the boot.
+  const faucetProblems = checkFaucetAccount({
+    view: await sbtChain.attestorAccount(m.faucet),
+    currentConfigHash: await client.readContract({ address: m.faucet, abi: CURRENT_CONFIG_HASH_ABI, functionName: 'currentConfigHash' }),
+    factoryData: m.faucetFactoryData,
+    key,
+    signerIndex: m.signerIndex,
+    ...(m.attestorAccount ? { attestor: await sbtChain.attestorAccount(m.attestorAccount) } : {}),
+  });
+  if (faucetProblems.length > 0) throw new Error(`FAUCET_STARTER_ACCOUNT failed its boot check: ${faucetProblems.join('; ')}`);
 
   const { Pool } = await import('pg');
   const pool = new Pool({ connectionString: db });
@@ -223,6 +376,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     getNonce: (sender, k) => sbtChain.getNonce(sender, k),
     fees: () => networkFees(client),
   };
+  const paused = pauseSwitch(m);
   const config: StarterClaimConfig = {
     chainId: pq.chainId,
     entryPoint: m.entryPoint,
@@ -257,12 +411,12 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     }),
     key,
     audit,
-    paused: pauseSwitch(m),
+    paused,
   });
   // eslint-disable-next-line no-console
   console.log(
     `[faucet-starter] on: account ${getAddress(m.faucet)}, ${m.amountWei} wei per claim, ${m.maxPerDay} per day, budget ${m.totalBudgetWei} wei` +
-      (pauseSwitch(m)() ? ' (PAUSED)' : ''),
+      (paused() ? ' (PAUSED)' : ''),
   );
   return { service, workerIntervalSec: m.workerIntervalSec };
 }

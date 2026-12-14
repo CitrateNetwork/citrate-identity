@@ -157,7 +157,7 @@ describe('the attestor and the faucet build one shape', () => {
     const faucet = new RecordingTransport(hashOf);
     await sendStarterOp(
       {
-        config: { chainId: CHAIN_ID, entryPoint: ENTRY_POINT, faucet: ATTESTOR, faucetFactoryData: FACTORY_DATA, paymaster: PAYMASTER, signerIndex: 0 },
+        config: { chainId: CHAIN_ID, entryPoint: ENTRY_POINT, faucet: ATTESTOR, faucetFactoryData: FACTORY_DATA, paymaster: PAYMASTER, signerIndex: 0, maxAmountWei: 1n },
         chain: a.deps.chain,
         transport: faucet,
         key: a.key,
