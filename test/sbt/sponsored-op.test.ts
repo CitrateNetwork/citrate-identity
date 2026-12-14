@@ -15,7 +15,7 @@ import { REGISTRY_NONCE_KEY, userOpAttestorRegistry } from '../../src/attestor/r
 import { sendStarterOp, starterLaneKey } from '../../src/faucet/starter-op.js';
 import { SIGNATURE_PARAMS } from '../../src/pq-account/account.js';
 import { sendAttestorOp, type AttestorOpDeps } from '../../src/sbt/attestor-op.js';
-import { viemSbtChain, type UserOpTransport } from '../../src/sbt/chain.js';
+import { RpcError, viemSbtChain, type UserOpTransport } from '../../src/sbt/chain.js';
 import { userOpHash, type UserOp } from '../../src/sbt/userop.js';
 import { ATTESTOR, CHAIN_ID, ENTRY_POINT, PAYMASTER, RecordingTransport, attestorKey } from './doubles.js';
 
@@ -181,6 +181,83 @@ describe('the attestor and the faucet build one shape', () => {
   });
 });
 
+describe('building and sending are two steps', () => {
+  const config = { chainId: CHAIN_ID, entryPoint: ENTRY_POINT, sender: ATTESTOR, senderFactoryData: FACTORY_DATA, paymaster: PAYMASTER, signerIndex: 0 };
+
+  it('the build step sponsors and signs but sends nothing; the send step hands over exactly what was built', async () => {
+    const { buildServiceOp, submitServiceOp } = await import('../../src/sbt/sponsored-op.js');
+    const w = attestorWorld();
+    const built = await buildServiceOp({ config, chain: w.deps.chain, transport: w.transport, key: w.key }, REGISTRY_NONCE_KEY << 64n, CALL);
+    expect(w.transport.stubs).toHaveLength(1);
+    expect(w.transport.signs).toHaveLength(1);
+    expect(w.transport.sent).toHaveLength(0);
+    expect(built.hash).toBe(hashOf(built.op));
+    // A caller can record built.hash here, before the bundler sees the operation.
+    await submitServiceOp(w.transport, built);
+    expect(w.transport.sent).toEqual([built.op]);
+  });
+
+  it('the send step refuses a bundler that reports another hash', async () => {
+    const { buildServiceOp, submitServiceOp } = await import('../../src/sbt/sponsored-op.js');
+    const w = attestorWorld();
+    const built = await buildServiceOp({ config, chain: w.deps.chain, transport: w.transport, key: w.key }, 0n, CALL);
+    w.transport.wrongHash = true;
+    await expect(submitServiceOp(w.transport, built)).rejects.toThrow('another UserOp hash');
+  });
+
+  it('the sponsor saying "not yet" on either sponsor call is SponsorBusy for every sender, and nothing is signed or sent', async () => {
+    const { SponsorBusy } = await import('../../src/sbt/sponsored-op.js');
+    const faucetSide = await import('../../src/faucet/starter-op.js');
+    expect(faucetSide.SponsorBusy).toBe(SponsorBusy);
+    for (const failing of ['sponsorStub', 'sponsorSign'] as const) {
+      const w = attestorWorld();
+      let signed = 0;
+      const counting = new Proxy(w.key, {
+        get(t, p, r) {
+          if (p === 'signMldsa' || p === 'signEip191') signed++;
+          return Reflect.get(t, p, r);
+        },
+      });
+      w.transport[failing] = async () => {
+        throw new RpcError(-32005, 'limited', { retryAfterSec: 90 });
+      };
+      const err = await sendAttestorOp({ ...w.deps, key: counting }, CALL, REGISTRY_NONCE_KEY).catch((e: unknown) => e);
+      expect(err, failing).toBeInstanceOf(SponsorBusy);
+      expect((err as InstanceType<typeof SponsorBusy>).retryAfterMs).toBe(90_000);
+      expect(signed, failing).toBe(0);
+      expect(w.transport.sent).toHaveLength(0);
+    }
+    // Any other sponsor error passes through as it is.
+    const w = attestorWorld();
+    w.transport.sponsorStub = async () => {
+      throw new RpcError(-32000, 'refused');
+    };
+    await expect(sendAttestorOp(w.deps, CALL, REGISTRY_NONCE_KEY)).rejects.toBeInstanceOf(RpcError);
+  });
+});
+
+describe('what the sponsor is asked to price first', () => {
+  it('the stub request declares the estimate verification limit and no other account gas, at the node gas price', async () => {
+    const { ESTIMATE_VERIFICATION_GAS } = await import('../../src/sbt/sponsored-op.js');
+    const w = attestorWorld();
+    await sendAttestorOp(w.deps, CALL, REGISTRY_NONCE_KEY);
+    const stub = fromRpc(w.transport.stubs[0]?.op as Record<string, unknown>);
+    expect(stub.verificationGasLimit).toBe(ESTIMATE_VERIFICATION_GAS);
+    expect([stub.callGasLimit, stub.preVerificationGas]).toEqual([0n, 0n]);
+    expect(stub.maxFeePerGas).toBe(GAS_PRICE);
+  });
+
+  it('DEPLOY.md states the cost floor with the same figure the code declares', async () => {
+    const { ESTIMATE_VERIFICATION_GAS } = await import('../../src/sbt/sponsored-op.js');
+    const doc = readFileSync(fileURLToPath(new URL('../../DEPLOY.md', import.meta.url)), 'utf8');
+    const row = doc.split('\n').find((l) => l.startsWith('| `SPONSOR_ATTESTOR_MAX_COST_PER_OP_WEI`')) ?? '';
+    expect(row).toContain(`(${ESTIMATE_VERIFICATION_GAS.toLocaleString('en-US')} + \`SPONSOR_PM_VERIFICATION_GAS\` + \`SPONSOR_PM_POSTOP_GAS\`)`);
+    expect(row).toContain('`eth_gasPrice`');
+    const general = doc.split('\n').find((l) => l.startsWith('| `SPONSOR_MAX_COST_PER_OP_WEI`')) ?? '';
+    expect(general).toContain('same floor');
+  });
+});
+
 describe('fees: the node gas price for both fields', () => {
   it('the chain reader the attestor paths use asks eth_gasPrice only', async () => {
     const asked: string[] = [];
@@ -287,10 +364,37 @@ describe('one builder, one transport constructor', () => {
   const all = sources(SRC);
   const filesWith = (needle: string) => all.filter((s) => s.text.includes(needle)).map((s) => s.file).sort();
 
-  it('only the shared module asks the bundler for an estimate or sends a service operation', () => {
-    expect(filesWith('transport.estimate(')).toEqual(['sbt/sponsored-op.ts']);
-    expect(filesWith('transport.send(')).toEqual(['sbt/sponsored-op.ts']);
-    expect(filesWith('transport.sponsorStub(')).toEqual(['sbt/sponsored-op.ts']);
+  /** Whole-word occurrences, so a renamed receiver or a destructured member is still seen. */
+  const filesNaming = (identifier: string) =>
+    all
+      .filter((s) => s.text.split(/[^A-Za-z0-9_$]+/).includes(identifier))
+      .map((s) => s.file)
+      .sort();
+
+  it('only the shared module talks to the sponsor, hashes and signs a service operation', () => {
+    // No operation can be built without these; each is named in its defining module and
+    // in the shared builder, nowhere else (whatever the receiver is called).
+    expect(filesNaming('sponsorStub')).toEqual(['sbt/chain.ts', 'sbt/sponsored-op.ts']);
+    expect(filesNaming('sponsorSign')).toEqual(['sbt/chain.ts', 'sbt/sponsored-op.ts']);
+    expect(filesNaming('signAttestorUserOp')).toEqual(['sbt/attestor-key.ts', 'sbt/sponsored-op.ts']);
+    expect(filesWith('userOpHash(')).toEqual(['sbt/sponsored-op.ts', 'sbt/userop.ts']);
+    expect(filesNaming('encodeHybridSignature')).toEqual(['sbt/sponsored-op.ts', 'sbt/userop.ts']);
+  });
+
+  it('no other module that holds a transport estimates or sends on it, by call or by destructuring', () => {
+    const holders = all.filter((s) => s.text.includes('UserOpTransport') && s.file !== 'sbt/chain.ts' && s.file !== 'sbt/sponsored-op.ts');
+    expect(holders.map((s) => s.file).sort()).toEqual(['attestor/registry-userop.ts', 'faucet/starter-claim.ts', 'faucet/starter-op.ts', 'sbt/attestor-mint.ts', 'sbt/attestor-op.ts']);
+    for (const s of holders) {
+      for (const needle of ['.estimate(', '.send(', '{ send', ' send,', ' send }', '{ estimate', ' estimate,', ' estimate }', "['send']", "['estimate']"]) {
+        expect(s.text.includes(needle), `${s.file}: ${needle}`).toBe(false);
+      }
+    }
+  });
+
+  it('the faucet builds and sends through the shared steps', () => {
+    const starter = all.find((s) => s.file === 'faucet/starter-op.ts')?.text ?? '';
+    expect(starter).toContain('buildServiceOp(');
+    expect(starter).toContain('submitServiceOp(');
   });
 
   it('only the shared module builds a bundler and sponsor transport; all three services use it', () => {
