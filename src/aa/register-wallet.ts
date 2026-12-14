@@ -20,11 +20,11 @@ import {
   createWalletClient,
   defineChain,
   encodeFunctionData,
-  http,
   type Address,
   type Hex,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { pqHttp } from '../pq-tls.js';
 
 export const PAYMASTER_ABI = [
   {
@@ -109,7 +109,7 @@ export async function registerWalletIfNeeded(
     nativeCurrency: { name: 'SALT', symbol: 'SALT', decimals: 18 },
     rpcUrls: { default: { http: [deps.rpcUrl] } },
   });
-  const publicClient = createPublicClient({ chain, transport: http(deps.rpcUrl) });
+  const publicClient = createPublicClient({ chain, transport: pqHttp(deps.rpcUrl) });
 
   const [isRegistered, code] = await Promise.all([
     publicClient.readContract({
@@ -129,7 +129,7 @@ export async function registerWalletIfNeeded(
   if (plan.action === 'reject') throw new WalletNotDeployedError(wallet);
 
   const registrar = privateKeyToAccount(deps.registrarKey);
-  const walletClient = createWalletClient({ account: registrar, chain, transport: http(deps.rpcUrl) });
+  const walletClient = createWalletClient({ account: registrar, chain, transport: pqHttp(deps.rpcUrl) });
   const txHash = await walletClient.writeContract({
     address: deps.paymaster,
     abi: PAYMASTER_ABI,

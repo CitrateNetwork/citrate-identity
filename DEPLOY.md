@@ -167,3 +167,28 @@ https://auth.citrate.ai/jwks`, client_id, scopes. Their redirect URIs
 **Bottom line:** provision the droplet + DNS + firewall, fill `.env` (4 secrets +
 the issuer/origins), `docker compose up -d --build`, verify `/health` + discovery
 over HTTPS. Then the demos are unblocked. Ping the app team with the live issuer URL.
+
+## 9. Outbound TLS: the hybrid post-quantum group is required
+
+The server's own calls to the chain RPC (`CITRATE_RPC_URL`, `CITRATE_PQ_ACCOUNT_RPC_URL`,
+`CITRATE_AA_RPC_URL`, `PQ_RECOVERY_RPC_URL`), to the bundler and sponsor
+(`SBT_MINT_BUNDLER_URL`, `SBT_MINT_SPONSOR_URL`) and to AWS STS and KMS (the recovery guardian
+keys) go through `src/pq-tls.ts`: TLS 1.3 offering only the `X25519MLKEM768` group. An endpoint
+that does not offer it is refused; there is no classical fallback and no setting that enables
+one. Plain http is accepted only for a loopback, link-local or private address (a local devnet
+node, the AWS metadata endpoints).
+
+Before deploying a build that carries this, and after any change of region or endpoint, run the
+read-only probe where the service runs (handshake only; it sends no request and reads no
+credential):
+
+```bash
+docker compose exec identity node dist/pq-tls-probe.js
+# PASS    sts.<region>.amazonaws.com:443 TLSv1.3 X25519MLKEM768
+# ...
+# RESULT: PASS (n of n endpoints negotiate X25519MLKEM768 when it is the only group offered)
+```
+
+Exit 0 means every endpoint the environment names will work. Exit 1 names the endpoint that
+would be refused: do not deploy until it is fixed (for one of our own hosts, its TLS
+configuration; for a vendor endpoint, its region or address).

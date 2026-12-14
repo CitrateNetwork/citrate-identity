@@ -35,6 +35,7 @@
 import { createHash, createHmac, createPublicKey } from 'node:crypto';
 import { bytesToHex, getAddress, keccak256, recoverAddress, type Address, type Hex } from 'viem';
 
+import { pqFetch } from '../pq-tls.js';
 import { AwsCredentialError, RoleCredentialChain, refuseStaticKeys, type AwsCredentials } from './aws-credentials.js';
 import type { HybridGuardianBackend, HybridGuardianKeyPair } from './signer.js';
 import { MLDSA65_PUBLIC_KEY_BYTES } from './crypto.js';
@@ -182,7 +183,8 @@ export class AwsKmsGuardianBackend implements HybridGuardianBackend {
     opts: KmsBackendOptions = {},
   ) {
     refuseStaticKeys(env);
-    this.fetchImpl = opts.fetch ?? fetch;
+    // KMS is https only (loadKmsGuardianBackend): the hybrid TLS group is required (pq-tls.ts).
+    this.fetchImpl = opts.fetch ?? pqFetch;
     this.now = opts.now ?? (() => new Date());
     if (opts.credentials) {
       this.credentials = opts.credentials;

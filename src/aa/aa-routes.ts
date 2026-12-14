@@ -24,7 +24,6 @@ import {
   createPublicClient,
   decodeFunctionData,
   getAddress,
-  http,
   isAddress,
   keccak256,
   sha256,
@@ -33,6 +32,7 @@ import {
 } from 'viem';
 
 import { type AaConfig } from './config.js';
+import { pqHttp } from '../pq-tls.js';
 import { buildPermit } from './permit.js';
 import { registerWalletIfNeeded, WalletNotDeployedError } from './register-wallet.js';
 import { predictWalletAddress } from './predict.js';
@@ -174,7 +174,7 @@ export function mountAaRoutes(provider: Provider, options: AaRouteOptions): void
 
   // The chain client is shared across requests; cheap to construct.
   const chainClient = createPublicClient({
-    transport: http(rpcUrl),
+    transport: pqHttp(rpcUrl),
   });
 
   provider.use(async (ctx: Ctx, next: Next) => {

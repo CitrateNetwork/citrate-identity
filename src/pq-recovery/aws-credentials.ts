@@ -14,9 +14,14 @@
  * in the environment make the backend refuse to load (fail closed): a leaked static
  * key would outlive any rotation, a role credential expires within hours.
  *
+ * Transport: the STS call goes over TLS 1.3 offering only the hybrid X25519MLKEM768 group
+ * (pq-tls.ts); an endpoint without it is refused, there is no classical fallback.
+ *
  * No IAM, key policy or account setup happens here; that is an owner step.
  */
 import { readFile } from 'node:fs/promises';
+
+import { pqFetch } from '../pq-tls.js';
 
 export interface AwsCredentials {
   accessKeyId: string;
@@ -66,7 +71,9 @@ export class RoleCredentialChain {
     opts: CredentialSourceOptions = {},
   ) {
     refuseStaticKeys(env);
-    this.fetchImpl = opts.fetch ?? fetch;
+    // STS (https) must negotiate the hybrid TLS group; the instance and container metadata
+    // endpoints are link-local plain http by AWS design and pass through (pq-tls.ts).
+    this.fetchImpl = opts.fetch ?? pqFetch;
     this.now = opts.now ?? (() => Date.now());
     this.read = opts.readFile ?? ((p) => readFile(p, 'utf8'));
   }

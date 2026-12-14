@@ -16,6 +16,7 @@ import {
   type PublicClient,
 } from 'viem';
 
+import { pqFetch } from '../pq-tls.js';
 import type { AttestorAccountView } from './attestor-key.js';
 
 export const SBT_READ_ABI = [
@@ -156,7 +157,8 @@ export function checkRpcUrl(url: string, what: string): string {
 export type JsonRpc = (method: string, params: unknown[]) => Promise<unknown>;
 
 export function jsonRpc(url: string, opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): JsonRpc {
-  const f = opts.fetchImpl ?? fetch;
+  // Bundler and sponsor JSON-RPC: https must negotiate the hybrid TLS group (pq-tls.ts).
+  const f = opts.fetchImpl ?? pqFetch;
   let id = 0;
   return async (method, params) => {
     const res = await f(url, {
