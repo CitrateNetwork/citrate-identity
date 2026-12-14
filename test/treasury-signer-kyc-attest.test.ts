@@ -39,6 +39,8 @@ const SERVER = join(dirname(fileURLToPath(import.meta.url)), "..", "services", "
 
 const R1007 = "0x" + "a7".repeat(32);
 const R1006 = "0xa3651a272fe411948cbb4cf7cca4cee44be4248d32ab4376cea7636821c6cdd4";
+/** The generations the signer under test is told to serve (TREASURY_SUPPORTED_GENESES). */
+const SUPPORTED = `${R1007},${R1006}`;
 const VAULT = "0x1111111111111111111111111111111111111111";
 const SBT = "0x2222222222222222222222222222222222222222";
 const OTHER_SBT = "0x5555555555555555555555555555555555555555";
@@ -277,7 +279,7 @@ async function startSigner(env: Record<string, string | undefined> = {}): Promis
   signerOut = "";
   const base: Record<string, string | undefined> = {
     PATH: process.env.PATH ?? "",
-    CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204",
+    CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204", TREASURY_SUPPORTED_GENESES: SUPPORTED,
     MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: SBT,
     TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: generatePrivateKey(),
     TREASURY_STATE_FILE: join(dir, "state.json"), PORT: String(port),
@@ -508,6 +510,20 @@ describe("POST /kyc-attest: auth, pin and fail-closed", { timeout: 30_000 }, () 
     expect(broadcasts()).toBe(0);
   });
 
+  it("a PQ-accounts-only network is refused (410) before any lookup or broadcast, whatever the caller pins", async () => {
+    const TOK1B = "0xe369690404ecbcaeeeca7e9706ee0398e25c8d35e49c9752ff3fa94fdcdff82e";
+    chain.genesis = () => TOK1B;
+    await startSigner();
+    for (const expectedGenesis of [TOK1B, R1007]) {
+      const r = await attest({ expectedGenesis });
+      expect(r.status).toBe(410);
+      expect(r.json.error).toBe("not_available_on_this_network");
+    }
+    expect(kyc.seen).toEqual([]);
+    expect(chainReads()).toEqual([]);
+    expect(broadcasts()).toBe(0);
+  });
+
   it("refuses a missing expectedGenesis (422) and a different generation (412) before any lookup", async () => {
     await startSigner();
     const body = attestBody(); delete (body as Record<string, unknown>).expectedGenesis;
@@ -651,7 +667,7 @@ describe("POST /kyc-attest: idempotency, cap and audit", { timeout: 30_000 }, ()
     signerUrl = `http://127.0.0.1:${port}`; signerOut = "";
     signer = spawn(process.execPath, [SERVER], {
       env: {
-        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204",
+        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204", TREASURY_SUPPORTED_GENESES: SUPPORTED,
         MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: SBT,
         TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: generatePrivateKey(),
         TREASURY_STATE_FILE: join(dir, "state.json"), PORT: String(port),
@@ -777,7 +793,7 @@ describe("treasury signer: state file and cap refunds", { timeout: 60_000 }, () 
     let out = "";
     const p = spawn(process.execPath, [SERVER], {
       env: {
-        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204",
+        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204", TREASURY_SUPPORTED_GENESES: SUPPORTED,
         MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: SBT,
         TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: generatePrivateKey(),
         TREASURY_STATE_FILE: join(dir, "state.json"), PORT: String(await freePort()),

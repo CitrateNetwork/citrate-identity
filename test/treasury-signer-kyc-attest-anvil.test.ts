@@ -136,7 +136,7 @@ describe.skipIf(!HAVE_ANVIL)("POST /kyc-attest on anvil with the real CitrateMem
     signerUrl = `http://127.0.0.1:${sport}`;
     signer = spawn(process.execPath, [SERVER], {
       env: {
-        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204",
+        PATH: process.env.PATH ?? "", CITRATE_RPC_URL: rpcUrl, CITRATE_CHAIN_ID: "40204", TREASURY_SUPPORTED_GENESES: genesis,
         MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: sbt,
         TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: ownerKey,
         TREASURY_STATE_FILE: join(dir, "state.json"), PORT: String(sport),
