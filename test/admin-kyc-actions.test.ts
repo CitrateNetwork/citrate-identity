@@ -1,3 +1,4 @@
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { describe, expect, it, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { randomBytes } from 'node:crypto';
@@ -33,7 +34,8 @@ describe('admin KYC actions (VERI-S4)', () => {
     const dek = newDek();
     const c = await store.createCase(sub, wrapDek(dek, master));
     await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ name, dob: '1815-12-10' }), dek));
-    await store.setDecision(c.caseId, { decision: 'needs-review', retentionUntil: Date.now() + 864e5 });
+    await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+    await recordEngineDecision(store, c.caseId);
     return c.caseId;
   }
 

@@ -1,3 +1,4 @@
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { describe, expect, it, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { createHmac, randomBytes } from 'node:crypto';
@@ -91,13 +92,16 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
       await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from(c.caseId), dek) });
     }
     await store.addEvidence({ caseId: c.caseId, kind: 'other', tier: 3, ciphertext: 'consent' });
-    const screeningResult = opts.engine ? (opts.engine.screening ?? 'clear') : undefined;
+    // A case waiting for review was decided by the engine (screening on record); a case verified
+    // before the fix may have no engine result at all.
+    const screeningResult = opts.engine ? (opts.engine.screening ?? 'clear') : opts.status === 'verified' ? undefined : 'clear';
     if (opts.status === 'verified') {
       const verifiedAt = opts.verifiedAt ?? Date.now();
       const expiresAt = opts.expiresAt ?? verifiedAt + 365 * 864e5;
       await store.setDecision(c.caseId, { decision: 'verified', screeningResult, verifiedAt, expiresAt, retentionUntil: expiresAt });
     } else {
       await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult, retentionUntil: Date.now() + 864e5 });
+      await recordEngineDecision(store, c.caseId);
     }
     if (opts.engine) await store.setAdultCheck(c.caseId, opts.engine.adult, Date.now());
     if (opts.reads) analyzerReads.set(c.caseId, { authentic: true, extracted: opts.reads });
@@ -246,7 +250,7 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
     it('the config switch: off by default, on only outside production, refused in production', () => {
       expect(reviewerReadingMode({})).toBe('off');
       expect(reviewerReadingMode({ KYC_REVIEWER_READING: 'off' })).toBe('off');
-      expect(reviewerReadingMode({ KYC_REVIEWER_READING: ' ON ' })).toBe('on');
+      expect(reviewerReadingMode({ KYC_REVIEWER_READING: ' ON ', NODE_ENV: 'test' })).toBe('on');
       expect(() => reviewerReadingMode({ KYC_REVIEWER_READING: 'yes' })).toThrow(/accepts only/);
       expect(() => reviewerReadingMode({ KYC_REVIEWER_READING: 'on', NODE_ENV: 'production' })).toThrow(/refused in production/);
       expect(() => reviewerReadingMode({ KYC_REVIEWER_READING: 'on', CITRATE_ENV: 'production' })).toThrow(/refused in production/);
@@ -340,7 +344,8 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
     it('binding an already verified case keeps verifiedAt and expiresAt, and the webhook carries the original time', async () => {
       const verifiedAt = Date.now() - 200 * 864e5;
       const expiresAt = verifiedAt + 365 * 864e5;
-      const id = await pendingCase('sub-ada', { status: 'verified', reads: ADA, verifiedAt, expiresAt });
+      // Verified by hand before the fix: the engine ran (adult result and screening on record).
+      const id = await pendingCase('sub-ada', { status: 'verified', reads: ADA, verifiedAt, expiresAt, engine: { adult: 'unknown' } });
       const r = await approve(id);
       expect(r.ok).toBe(true);
       if (!r.ok) return;
@@ -418,8 +423,10 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
       expect(commit).toBeGreaterThan(begin);
       expect(log.filter((t) => t === 'BEGIN').length).toBe(1);
       expect(log).not.toContain('ROLLBACK');
-      // The case row lock is the first statement of the transaction.
-      expect(log[begin + 1]).toMatch(/^SELECT case_id FROM kyc_cases WHERE case_id = \$1 FOR UPDATE$/);
+      // The transaction sets its limits, then takes the case row lock before anything else.
+      expect(log[begin + 1]).toMatch(/^SET LOCAL lock_timeout = '\d+ms'$/);
+      expect(log[begin + 2]).toMatch(/^SET LOCAL statement_timeout = '\d+ms'$/);
+      expect(log[begin + 3]).toMatch(/^SELECT case_id FROM kyc_cases WHERE case_id = \$1 FOR UPDATE$/);
       // No write happens outside the transaction.
       expect(log.filter((t, i) => isWrite(t) && (i < begin || i > commit))).toEqual([]);
       const writes = log.slice(begin, commit).filter(isWrite).map((t) => /^(?:INSERT INTO|UPDATE|DELETE FROM) (\w+)/i.exec(t)![1]);
@@ -553,6 +560,7 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
         readDocument: readDocument(),
         declaredDob: declaredDobReaderOf({ store, getDek }),
         operator: 'admin-operator',
+        adminSubs: ['admin-operator'],
         expect,
         ...extra,
       });
@@ -587,6 +595,7 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
         candidates: 4,
         candidates_adult: { adult: 1, minor: 0, unknown: 2, none: 1 },
         candidates_eligible: 2,
+        candidates_self_approved: 0,
       });
       // The dry run wrote nothing.
       expect(await persons()).toBe(1);
@@ -716,6 +725,7 @@ describe('admin adjudication binds the one-person record (TOK1B I1-2)', () => {
         openBytes,
         analyzer,
         operator: 'admin-operator',
+        adminSubs: ['admin-operator'],
       };
       // Throws before any case is read (the expected count is wrong).
       const m1 = Buffer.from(master);

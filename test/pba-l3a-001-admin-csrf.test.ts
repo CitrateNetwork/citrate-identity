@@ -8,6 +8,7 @@
  * SIWE admin login — plus the tripwire: EVERY admin state-changing route rejects
  * a cross-site / wrong-content-type / token-less POST.
  */
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
@@ -77,7 +78,8 @@ afterAll(async () => {
 
 async function pendingCase(): Promise<string> {
   const c = await store.createCase(`0xAttacker${randomBytes(4).toString('hex')}`, wrapDek(newDek(), master));
-  await store.setDecision(c.caseId, { decision: 'needs-review', retentionUntil: Date.now() + 864e5 });
+  await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+  await recordEngineDecision(store, c.caseId);
   return c.caseId;
 }
 

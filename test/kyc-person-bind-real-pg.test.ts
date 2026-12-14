@@ -11,7 +11,9 @@
  *   - two cases presenting one document end as one person and one verified case.
  *
  * Run: TEST_DATABASE_URL=postgres://postgres:x@127.0.0.1:55432/postgres npx vitest run test/kyc-person-bind-real-pg.test.ts
+ * (files that use the scratch database share its tables: run them with --no-file-parallelism)
  */
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { KycCaseStore, type PgLike } from '../src/kyc-cases-pg.js';
@@ -31,6 +33,7 @@ const TABLES = [
   'kyc_unlock_requests',
   'kyc_dsar_requests',
   'kyc_adult_checks',
+  'kyc_decision_evidence',
   'kyc_audit',
   'kyc_dedup_persons',
   'kyc_dedup_tags',
@@ -109,6 +112,7 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
       await p1.store.setAdultCheck(c.caseId, 'unknown', t);
     } else {
       await p1.store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+      await recordEngineDecision(p1.store, c.caseId);
     }
     n++;
     reads.set(c.caseId, reading ?? { name: `Sample Person${n}`, dob: '1988-08-08', docNumber: `TT${String(n).padStart(7, '0')}`, issuingCountry: 'FRA' });

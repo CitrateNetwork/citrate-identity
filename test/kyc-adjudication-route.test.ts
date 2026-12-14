@@ -11,6 +11,8 @@
  *   - approving a case that is already verified changes neither `verifiedAt` nor `expiresAt`;
  *   - the console asks for a typed reading only where the server accepts one.
  */
+import { getWalletRegistry } from '../src/identity-registry.js';
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
@@ -84,7 +86,8 @@ async function pendingCase(sub = `0xMember${randomBytes(4).toString('hex')}`): P
   const dek = newDek();
   const c = await store.createCase(sub, wrapDek(dek, master));
   await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from('DOC'), dek) });
-  await store.setDecision(c.caseId, { decision: 'needs-review', retentionUntil: Date.now() + 864e5 });
+  await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+  await recordEngineDecision(store, c.caseId);
   return c.caseId;
 }
 
@@ -121,10 +124,12 @@ describe('POST /admin/kyc/adjudicate (route)', () => {
 
   it('the opt-in is never on in production, whatever the setting says', () => {
     expect(reviewerReadingEnabled({})).toBe(false);
-    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on' })).toBe(true);
+    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on', NODE_ENV: 'test' })).toBe(true);
+    // An environment that does not name itself as test or development is production.
+    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on' })).toBe(false);
     expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on', NODE_ENV: 'production' })).toBe(false);
-    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on', CITRATE_ENV: 'production' })).toBe(false);
-    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'true' })).toBe(false); // malformed: off
+    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'on', NODE_ENV: 'test', CITRATE_ENV: 'production' })).toBe(false);
+    expect(reviewerReadingEnabled({ KYC_REVIEWER_READING: 'true', NODE_ENV: 'test' })).toBe(false); // malformed: off
   });
 
   it('with the opt-in on (outside production) the reading passes that check and the gate still decides', async () => {
@@ -149,6 +154,23 @@ describe('POST /admin/kyc/adjudicate (route)', () => {
     }
     expect((await store.getCase(caseId))?.status).toBe('pending');
     expect(await audit.list({ caseId })).toEqual([]);
+  });
+
+  it('an admin cannot decide a case of an account their sign-in wallet is linked to', async () => {
+    process.env.KYC_DEDUP_GATE = 'off';
+    const account = '5b0c2f6e-1111-4222-8333-444455556666';
+    await getWalletRegistry().link(account, admin.address);
+    try {
+      const caseId = await pendingCase(account);
+      for (const decision of ['verified', 'rejected']) {
+        const r = await adjudicate({ caseId, decision, reason: 'x' });
+        expect(r.status).toBe(400);
+        expect(r.json).toEqual({ ok: false, error: 'self_adjudication_refused' });
+      }
+      expect((await store.getCase(caseId))?.status).toBe('pending');
+    } finally {
+      await getWalletRegistry().unlink(account, admin.address);
+    }
   });
 
   it('an admin cannot decide their own case', async () => {

@@ -1,3 +1,4 @@
+import { recordEngineDecision } from './helpers/kyc-engine-decided.js';
 import { describe, expect, it, beforeEach } from 'vitest';
 import { newDb } from 'pg-mem';
 import { randomBytes } from 'node:crypto';
@@ -115,6 +116,7 @@ describe('the person binding is serialised per case (forced interleave)', () => 
       await store.setAdultCheck(c.caseId, 'unknown', t);
     } else {
       await store.setDecision(c.caseId, { decision: 'needs-review', screeningResult: 'clear', retentionUntil: Date.now() + 864e5 });
+      await recordEngineDecision(store, c.caseId);
     }
     reads.set(c.caseId, ADA);
     return c.caseId;
