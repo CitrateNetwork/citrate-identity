@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/server.js",
     "rotate-key": "tsx scripts/rotate-jwks.ts",
-    "test": "vitest run",
+    "test": "vitest run --exclude \"test/browser/**\"",
+    "test:browser": "playwright test",
     "audit:prod": "npm audit --omit=dev --audit-level=high"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
     "viem": "^2.52.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.0",
     "@types/node": "^22.10.2",
     "@types/nodemailer": "^8.0.1",
     "@types/oidc-provider": "^8.5.2",
