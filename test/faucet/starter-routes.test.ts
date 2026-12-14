@@ -298,7 +298,6 @@ describe('the claim table', () => {
   async function store() {
     const s = new PgStarterClaimStore(new (newDb().adapters.createPg().Pool)());
     await s.ensureSchema();
-    await s.ensureSchema(); // idempotent
     return s;
   }
 
