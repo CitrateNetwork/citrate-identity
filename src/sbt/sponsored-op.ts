@@ -36,6 +36,7 @@
  */
 import { getAddress, hexToBytes, isAddressEqual, toHex, type Address, type Hex } from 'viem';
 
+import { pqFetch } from '../pq-tls.js';
 import { signAttestorUserOp, type AttestorKeyBackend } from './attestor-key.js';
 import { RpcError, jsonRpc, rpcUserOpTransport, type SponsorFields, type UserOpTransport } from './chain.js';
 import { encodeHybridSignature, toRpc, userOpHash, type UserOp } from './userop.js';
@@ -114,7 +115,7 @@ export function pinnedSponsor(paymaster: Address, f: SponsorFields): SponsorFiel
 }
 
 /** A fetch that adds an account's creation proof for the bundler gate. */
-export function withCreationProof(factoryData: Hex, base: typeof fetch = fetch): typeof fetch {
+export function withCreationProof(factoryData: Hex, base: typeof fetch = pqFetch): typeof fetch {
   return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
     base(input, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), [CREATION_HEADER]: factoryData } })) as typeof fetch;
 }
@@ -134,7 +135,7 @@ export function serviceOpTransport(args: {
 }): UserOpTransport {
   if (!/^0x([0-9a-fA-F]{2})+$/.test(args.senderFactoryData)) throw new Error('the sending account has no creation proof');
   return rpcUserOpTransport({
-    bundler: jsonRpc(args.bundlerUrl, { fetchImpl: withCreationProof(args.senderFactoryData, args.fetchImpl ?? fetch) }),
+    bundler: jsonRpc(args.bundlerUrl, { fetchImpl: withCreationProof(args.senderFactoryData, args.fetchImpl ?? pqFetch) }),
     sponsor: jsonRpc(args.sponsorUrl, args.fetchImpl ? { fetchImpl: args.fetchImpl } : {}),
     entryPoint: args.entryPoint,
     chainId: args.chainId,

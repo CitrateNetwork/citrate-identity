@@ -48,6 +48,70 @@ export interface PqFetchOptions {
   ca?: string;
   /** Plain-http sender for local addresses; default: the global fetch. */
   plaintextFetch?: typeof fetch;
+  /**
+   * Whole-call bound applied to every call, with or without a caller signal (default
+   * {@link DEFAULT_DEADLINE_MS}). A caller's own, shorter signal still ends the call first.
+   */
+  deadlineMs?: number;
+}
+
+/**
+ * The settings that name an endpoint this service reaches through this transport: the chain RPC
+ * (four names), the bundler and sponsor JSON-RPC, and a KMS endpoint override.
+ */
+export const PQ_ENDPOINT_SETTINGS = [
+  'PQ_RECOVERY_KMS_ENDPOINT',
+  'CITRATE_RPC_URL',
+  'CITRATE_PQ_ACCOUNT_RPC_URL',
+  'CITRATE_AA_RPC_URL',
+  'PQ_RECOVERY_RPC_URL',
+  'SBT_MINT_BUNDLER_URL',
+  'SBT_MINT_SPONSOR_URL',
+] as const;
+
+/** Default whole-call bound of {@link pqFetch}: no call can stay pending for ever. */
+export const DEFAULT_DEADLINE_MS = 30_000;
+
+/**
+ * The scheme rule of the transport, as a check a service can run at start-up: https, or plain
+ * http to a loopback, link-local or private address. Returns the URL; throws PqTlsError naming
+ * the setting otherwise, so a value the transport would refuse at the first call is refused at
+ * boot instead.
+ */
+export function checkPqEndpointUrl(url: string, what: string): string {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new PqTlsError(`${what} is not a URL`);
+  }
+  if (u.protocol === 'https:') return url;
+  if (u.protocol === 'http:' && isLocalPlaintextHost(u.hostname)) return url;
+  if (u.protocol === 'http:') {
+    throw new PqTlsError(
+      `${what} is plain http to ${u.hostname}, which is not a loopback, link-local or private address: use https (the endpoint must offer ${HYBRID_PQ_GROUP})`,
+    );
+  }
+  throw new PqTlsError(`${what} must be an https URL (got ${u.protocol})`);
+}
+
+/**
+ * Start-up check: every set {@link PQ_ENDPOINT_SETTINGS} value passes {@link checkPqEndpointUrl}.
+ * Throws one PqTlsError that names each setting the transport would refuse, so the service does
+ * not boot with an endpoint it can never reach.
+ */
+export function assertPqEndpointSettings(env: Record<string, string | undefined>): void {
+  const problems: string[] = [];
+  for (const name of PQ_ENDPOINT_SETTINGS) {
+    const raw = (env[name] ?? '').trim();
+    if (!raw) continue;
+    try {
+      checkPqEndpointUrl(raw, name);
+    } catch (e) {
+      problems.push((e as Error).message);
+    }
+  }
+  if (problems.length > 0) throw new PqTlsError(`refusing to start: ${problems.join('; ')}`);
 }
 
 type FetchInput = Parameters<typeof fetch>[0];
@@ -70,6 +134,7 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
     ecdhCurve: HYBRID_PQ_GROUP,
     ...(opts.ca ? { ca: opts.ca } : {}),
   });
+  const deadlineMs = opts.deadlineMs ?? DEFAULT_DEADLINE_MS;
 
   return async (input: FetchInput, init: FetchInit = {}): Promise<Response> => {
     const fromRequest = typeof input === 'object' && !(input instanceof URL) ? (input as Request) : undefined;
@@ -78,7 +143,9 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
       if (!isLocalPlaintextHost(url.hostname)) {
         throw new PqTlsError(`plain http to ${url.hostname} is refused (https with ${HYBRID_PQ_GROUP} is required)`);
       }
-      return (opts.plaintextFetch ?? fetch)(input, init);
+      const bound = AbortSignal.timeout(deadlineMs);
+      const callerSignal = init.signal ?? fromRequest?.signal ?? undefined;
+      return (opts.plaintextFetch ?? fetch)(input, { ...init, signal: callerSignal ? AbortSignal.any([callerSignal, bound]) : bound });
     }
     if (url.protocol !== 'https:') throw new PqTlsError(`unsupported protocol ${url.protocol}`);
 
@@ -101,19 +168,47 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
         reject(signal.reason instanceof Error ? signal.reason : new PqTlsError('aborted'));
         return;
       }
+      // Every way out goes through `done` or `fail`: each settles the promise itself, once,
+      // and releases the timer, the abort listener and the socket.
+      let settled = false;
+      const release = (): boolean => {
+        if (settled) return false;
+        settled = true;
+        clearTimeout(deadline);
+        signal?.removeEventListener('abort', onAbort);
+        return true;
+      };
+      const done = (r: Response): void => {
+        if (release()) resolve(r);
+      };
+      const fail = (e: unknown): void => {
+        if (!release()) return;
+        reject(e);
+        req.destroy();
+      };
+      const refused = (e: Error): PqTlsError =>
+        new PqTlsError(
+          `request to ${url.hostname} failed (TLS 1.3 with ${HYBRID_PQ_GROUP} is required): ${String((e as NodeJS.ErrnoException).code ?? e.message).slice(0, 120)}`,
+        );
       const req = httpsRequest(url, { method, headers, agent }, (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (c: Buffer) => {
           size += c.length;
           if (size > MAX_RESPONSE_BYTES) {
-            req.destroy(new PqTlsError('response too large'));
+            fail(new PqTlsError('response too large'));
             return;
           }
           chunks.push(c);
         });
-        res.on('error', (e) => finish(() => reject(e)));
+        res.on('aborted', () => fail(new PqTlsError(`the connection to ${url.hostname} closed mid-response`)));
+        res.on('error', (e) => fail(refused(e)));
+        res.on('close', () => fail(new PqTlsError(`the connection to ${url.hostname} closed mid-response`)));
         res.on('end', () => {
+          if (!res.complete) {
+            fail(new PqTlsError(`the connection to ${url.hostname} closed mid-response`));
+            return;
+          }
           const status = res.statusCode ?? 0;
           const h = new Headers();
           for (const [k, v] of Object.entries(res.headers)) {
@@ -121,30 +216,17 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
             for (const one of Array.isArray(v) ? v : [v]) h.append(k, one);
           }
           const nullBody = status === 204 || status === 205 || status === 304;
-          finish(() => {
-            try {
-              resolve(new Response(nullBody ? null : Buffer.concat(chunks), { status, statusText: res.statusMessage ?? '', headers: h }));
-            } catch {
-              reject(new PqTlsError(`unusable HTTP status ${status} from ${url.hostname}`));
-            }
-          });
+          try {
+            done(new Response(nullBody ? null : Buffer.concat(chunks), { status, statusText: res.statusMessage ?? '', headers: h }));
+          } catch {
+            fail(new PqTlsError(`unusable HTTP status ${status} from ${url.hostname}`));
+          }
         });
       });
-      const onAbort = () => req.destroy(signal?.reason instanceof Error ? signal.reason : new PqTlsError('aborted'));
-      const finish = (fn: () => void) => {
-        signal?.removeEventListener('abort', onAbort);
-        fn();
-      };
+      const onAbort = () => fail(signal?.reason instanceof Error ? signal.reason : new PqTlsError('aborted'));
+      const deadline = setTimeout(() => fail(new PqTlsError(`request to ${url.hostname} timed out after ${deadlineMs} ms`)), deadlineMs);
       signal?.addEventListener('abort', onAbort, { once: true });
-      req.on('error', (e) =>
-        finish(() =>
-          reject(
-            e instanceof PqTlsError || e === signal?.reason
-              ? e
-              : new PqTlsError(`request to ${url.hostname} failed (TLS 1.3 with ${HYBRID_PQ_GROUP} is required): ${String((e as NodeJS.ErrnoException).code ?? e.message).slice(0, 120)}`),
-          ),
-        ),
-      );
+      req.on('error', (e) => fail(e instanceof PqTlsError ? e : refused(e)));
       req.end(body);
     });
   };
@@ -153,7 +235,12 @@ export function createPqFetch(opts: PqFetchOptions = {}): typeof fetch {
 /** The process-wide instance (one keep-alive pool). */
 export const pqFetch: typeof fetch = createPqFetch();
 
-/** viem `http` transport over {@link pqFetch}: the one transport factory for the chain RPC. */
+/**
+ * viem `http` transport over {@link pqFetch}: the one transport factory for the chain RPC. A URL
+ * the transport would refuse (plain http to a non-local host) throws here, when the client is
+ * built, not at the first call.
+ */
 export function pqHttp(rpcUrl: string, opts: { timeoutMs?: number; fetchFn?: typeof fetch } = {}): HttpTransport {
+  checkPqEndpointUrl(rpcUrl, 'the chain RPC URL');
   return http(rpcUrl, { fetchFn: opts.fetchFn ?? pqFetch, ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
 }

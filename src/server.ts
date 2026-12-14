@@ -84,6 +84,7 @@ function readPackageVersion(): string {
   }
 }
 import { createCitratePublicClient, CITRATE_CHAIN_ID, InMemoryNonceStore, type NonceStore } from './siwe.js';
+import { assertPqEndpointSettings } from './pq-tls.js';
 import { getWalletRegistry, mountIdentityRegistryRoutes, setWalletRegistry } from './identity-registry.js';
 import { initWalletRegistryFromEnv } from './wallet-registry-pg.js';
 import { mountDirectoryRoutes, setDirectoryStore } from './directory.js';
@@ -773,6 +774,9 @@ async function main(): Promise<void> {
     // eslint-disable-next-line no-console
     console.warn(`[citrate-identity] config warning: ${w}`);
   }
+  // An endpoint the hybrid-required transport would refuse (plain http to a non-local host)
+  // is refused here, by name, in every environment, not at the first call (pq-tls.ts).
+  assertPqEndpointSettings(process.env);
 
   // TD-2: install the KYC store for this environment. With DATABASE_URL set this
   // connects Postgres and ensures the schema; without it (dev) it warns and uses
