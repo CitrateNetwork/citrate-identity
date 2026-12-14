@@ -34,6 +34,17 @@ app-side once their node is synced. This avoids the permanent `StakerHasValidato
 lock the EOA path hit, and keeps the principal in a real, member-only-withdrawable
 contract. See `citrate-core/.agentile/sprints/active/sprint-validator-bond-clone` WI-1.
 
+## Networks this signer cannot serve
+
+Every leg is an ordinary account transaction from one secp256k1 key (SBT mint, `vault.grant`
+with value, gas top-up to a member address). A network whose rules accept value moves only
+from hybrid PQ accounts includes none of them. On such a network (identified by the block-0
+hash of the signer's own RPC; the TOK1B soak genesis is compiled in, and
+`TREASURY_PQ_ONLY_GENESES` adds more, comma separated) both `POST /grant` and
+`POST /kyc-attest` answer `410 {"error":"not_available_on_this_network"}` before any grant
+read, identity lookup or broadcast, and `GET /health` reports `"network":"pq-accounts-only"`.
+Membership on that network is minted through the member's PQAccount, not through this service.
+
 ## HTTP contract (membership team's Phase-D appendix)
 One endpoint does the `onlyOwner` legs of a membership grant, idempotent by
 `orderId` and by on-chain state; the service hashes the raw `sub` itself and

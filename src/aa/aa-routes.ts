@@ -122,29 +122,41 @@ type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
 /**
  * Which wallet stack new users get (CITRATE_AA_STACK):
- * - `kernel` (r1007): Kernel/CitrateWallet deploy permits, as before;
- * - `pq` (TOK1B, CUTOVER G-3): new wallets are hybrid PQAccounts (/aa/pq-account,
- *   src/pq-account/). The Kernel routes stay for READING existing accounts only; every
- *   route that would create or register a classical Kernel wallet answers 410.
+ * - `pq` (the default; TOK1B, CUTOVER G-3): new wallets are hybrid PQAccounts
+ *   (/aa/pq-account, src/pq-account/). The Kernel routes stay for READING existing accounts
+ *   only; every route that would create or register a classical Kernel wallet answers 410.
+ * - `kernel`: the classical Kernel/CitrateWallet deploy permits and the paymaster registrar
+ *   (one secp256k1 key each). It needs a network that accepts plain account transactions and
+ *   the Kernel factory; the live network has neither, so it is accepted only outside
+ *   production (a local devnet, the existing tests) and must be asked for by name.
  */
 export type AaStack = 'kernel' | 'pq';
 
-/** Parses CITRATE_AA_STACK (default kernel); an unknown value throws (boot refuses). */
-export function parseAaStack(raw: string | undefined): AaStack {
-  const v = (raw ?? 'kernel').trim();
-  if (v === 'kernel' || v === 'pq') return v;
-  throw new Error(`CITRATE_AA_STACK must be kernel or pq (got "${v}")`);
+/**
+ * Parses CITRATE_AA_STACK (default pq). An unknown value throws, and so does `kernel` in
+ * production: the boot refuses instead of serving a wallet stack the network cannot run.
+ */
+export function parseAaStack(raw: string | undefined, nodeEnv: string | undefined = process.env.NODE_ENV): AaStack {
+  const v = (raw ?? 'pq').trim();
+  if (v !== 'kernel' && v !== 'pq') throw new Error(`CITRATE_AA_STACK must be kernel or pq (got "${v}")`);
+  if (v === 'kernel' && nodeEnv === 'production') {
+    throw new Error(
+      'CITRATE_AA_STACK=kernel is refused in production: the classical Kernel wallet stack is not available on this network ' +
+        '(new wallets are hybrid PQAccounts; set CITRATE_AA_STACK=pq or leave it unset)',
+    );
+  }
+  return v;
 }
 
 /** The 410 body for a classical wallet-creation route on the PQ stack. */
 export const CLASSICAL_WALLET_REFUSAL = {
   error: 'classical_wallet_creation_refused',
-  reason: 'new wallets on this network are hybrid PQAccounts: use POST /aa/pq-account',
+  reason: 'not available on this network: new wallets are hybrid PQAccounts, use POST /aa/pq-account',
 } as const;
 
 interface AaRouteOptions {
   config: AaConfig;
-  /** Default kernel. On `pq`, Kernel wallet creation/registration answers 410. */
+  /** Default pq: Kernel wallet creation/registration answers 410 unless `kernel` is named. */
   stack?: AaStack;
   /** Authority's chain JSON-RPC URL. Used for /aa/validators reads. */
   rpcUrl: string;
@@ -202,9 +214,10 @@ export function mountAaRoutes(provider: Provider, options: AaRouteOptions): void
       return;
     }
 
-    // CUTOVER G-3: no new classical (Kernel) wallets on the PQ stack.
+    // CUTOVER G-3: no new classical (Kernel) wallets unless the kernel stack was asked for by
+    // name (never in production, parseAaStack). The refusal comes before any key is touched.
     if (
-      options.stack === 'pq' &&
+      options.stack !== 'kernel' &&
       ctx.method === 'POST' &&
       (ctx.path === '/aa/enroll-validator' || ctx.path === '/aa/register-wallet')
     ) {

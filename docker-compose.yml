@@ -120,8 +120,9 @@ services:
       PQ_JWKS_PATH: ${PQ_JWKS_PATH:-}
       AUTH_ALERT_EMAIL: ${AUTH_ALERT_EMAIL:-}
       ATTESTOR_ALERT_EMAIL: ${ATTESTOR_ALERT_EMAIL:-${AUTH_ALERT_EMAIL:-}}
-      # Wallet stack for new users (kernel | pq); an empty value refuses the boot.
-      CITRATE_AA_STACK: ${CITRATE_AA_STACK:-kernel}
+      # Wallet stack for new users: pq (hybrid PQAccounts, the default). kernel is the classical
+      # stack; production refuses it. An empty value refuses the boot.
+      CITRATE_AA_STACK: ${CITRATE_AA_STACK:-pq}
       CITRATE_MEMBERSHIP_ATTESTOR: ${CITRATE_MEMBERSHIP_ATTESTOR:-}
       ATTESTOR_REGISTRY_FROM_BLOCK: ${ATTESTOR_REGISTRY_FROM_BLOCK:-}
       CITRATE_SBT_ADDRESS: ${CITRATE_SBT_ADDRESS:-}
