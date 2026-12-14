@@ -239,6 +239,7 @@ describe('the settlement record is written before the send', () => {
     await w.svc.processDue();
     expect(await w.svc.status('alice')).toMatchObject({ state: 'refused', reason: 'reverted' });
     expect(await w.store.reservedTotalWei()).toBe(0n);
+    expect(w.audit.at(-1)).toMatchObject({ action: 'faucet.starter.refused', detail: { reason: 'reverted', userOpHash: v.userOpHash } });
   });
 });
 

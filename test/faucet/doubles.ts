@@ -56,23 +56,32 @@ export const hashOf = (o: Record<string, unknown>): Hex => userOpHash(fromRpc(o)
  * the lock function the store takes around its gates is registered as a no-op here; the statements
  * of every transaction are recorded so a test can see the lock being asked for.
  */
-export function memPool(): { query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>; statements: string[] } & Record<string, unknown> {
+export interface MemPool {
+  query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
+  connect(): Promise<{ query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>; release(): void }>;
+  /** Every statement run on a connection taken with `connect` (the transactions), in order. */
+  statements: string[];
+}
+
+export function memPool(): MemPool {
   const db = newDb();
   db.public.registerFunction({ name: 'pg_advisory_xact_lock', args: [DataType.bigint], returns: DataType.bool, implementation: () => true });
-  const pool = new (db.adapters.createPg().Pool)();
+  const raw = new (db.adapters.createPg().Pool)() as Omit<MemPool, 'statements'>;
   const statements: string[] = [];
-  const connect = pool.connect.bind(pool);
-  pool.connect = async () => {
-    const c = await connect();
-    const q = c.query.bind(c);
-    c.query = (text: string, params?: unknown[]) => {
-      statements.push(text);
-      return q(text, params);
-    };
-    return c;
+  return {
+    statements,
+    query: (text, params) => raw.query(text, params),
+    async connect() {
+      const c = await raw.connect();
+      return {
+        query(text, params) {
+          statements.push(text);
+          return c.query(text, params);
+        },
+        release: () => c.release(),
+      };
+    },
   };
-  pool.statements = statements;
-  return pool;
 }
 
 export class FakeStarterChain implements StarterChain {
