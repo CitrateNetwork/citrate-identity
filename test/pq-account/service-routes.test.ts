@@ -186,13 +186,28 @@ describe('HTTP /aa/pq-account', () => {
 
 describe('the wallet stack switch', () => {
   it('CITRATE_AA_STACK is pq by default; kernel must be named and is refused in production; anything else refuses the boot', () => {
-    expect(parseAaStack(undefined, 'production')).toBe('pq');
-    expect(parseAaStack(undefined, 'test')).toBe('pq');
-    expect(parseAaStack('pq', 'production')).toBe('pq');
-    expect(parseAaStack('kernel', 'test')).toBe('kernel');
-    expect(parseAaStack('kernel', undefined)).toBe('kernel');
-    expect(() => parseAaStack('kernel', 'production')).toThrow(/not available on this network/);
-    expect(() => parseAaStack('PQ', 'test')).toThrow(/CITRATE_AA_STACK/);
+    const prod = { NODE_ENV: 'production' };
+    const test = { NODE_ENV: 'test' };
+    expect(parseAaStack(undefined, prod)).toBe('pq');
+    expect(parseAaStack(undefined, test)).toBe('pq');
+    expect(parseAaStack(undefined, {})).toBe('pq');
+    expect(parseAaStack('pq', prod)).toBe('pq');
+    expect(parseAaStack('kernel', test)).toBe('kernel');
+    expect(parseAaStack('kernel', { NODE_ENV: 'development', CITRATE_ENV: 'test' })).toBe('kernel');
+    // Production by either name, and anything that does not name a non-production environment.
+    for (const env of [
+      prod,
+      { NODE_ENV: 'test', CITRATE_ENV: 'production' },
+      { CITRATE_ENV: 'production' },
+      {},
+      { NODE_ENV: '' },
+      { NODE_ENV: 'prod' },
+      { NODE_ENV: 'staging' },
+      { NODE_ENV: 'test', CITRATE_ENV: 'staging' },
+    ]) {
+      expect(() => parseAaStack('kernel', env), JSON.stringify(env)).toThrow(/not available on this network/);
+    }
+    expect(() => parseAaStack('PQ', test)).toThrow(/CITRATE_AA_STACK/);
     expect(CLASSICAL_WALLET_REFUSAL.error).toBe('classical_wallet_creation_refused');
   });
 

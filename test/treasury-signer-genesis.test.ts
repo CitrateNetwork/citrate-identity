@@ -136,6 +136,7 @@ async function startSigner(seedState?: unknown, extraEnv: Record<string, string>
       MEMBERSHIP_STAKE_VAULT_ADDRESS: VAULT, CITRATE_MEMBER_SBT_ADDRESS: SBT,
       TREASURY_SIGNER_TOKEN: TOKEN, TREASURY_SIGNER_KEY: key,
       TREASURY_STATE_FILE: stateFile, PORT: String(port),
+      TREASURY_SUPPORTED_GENESES: `${R1006},${R1005}`,
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -404,6 +405,33 @@ describe("treasury signer: a PQ-accounts-only network is refused", { timeout: 30
     await stopSigner();
     await expect(startSigner(undefined, { TREASURY_PQ_ONLY_GENESES: "0x1234" })).rejects.toThrow(/signer did not start/);
     expect(signerOut).toMatch(/TREASURY_PQ_ONLY_GENESES/);
+  });
+
+  it("the signer serves an allow-list: a generation that is not listed is refused (410) before any read", async () => {
+    const NEXT = "0x" + "5e".repeat(32); // the next reroll: nobody has added it yet
+    await startSigner();
+    chain.genesis = () => NEXT; chain.subBound = false; chain.bondExists = false; chain.acceptBroadcasts = true;
+    const r = await postGrant(grantBody({ expectedGenesis: NEXT }));
+    expect(r.status).toBe(410);
+    expect(r.json.error).toBe("not_available_on_this_network");
+    expect(legReads()).toEqual([]);
+    expect(broadcasts()).toEqual([]);
+    const h = (await (await fetch(`${signerUrl}/health`)).json()) as { network: string };
+    expect(h.network).toBe("not-listed");
+  });
+
+  it("with no list, no network is served; a malformed entry refuses the start; a PQ-accounts-only hash stays refused when listed", async () => {
+    await startSigner(undefined, { TREASURY_SUPPORTED_GENESES: "" });
+    const r = await postGrant(grantBody());
+    expect(r.status).toBe(410);
+    expect(legReads()).toEqual([]);
+    await stopSigner();
+    await expect(startSigner(undefined, { TREASURY_SUPPORTED_GENESES: "0x1234" })).rejects.toThrow(/signer did not start/);
+    expect(signerOut).toMatch(/TREASURY_SUPPORTED_GENESES/);
+    await startSigner(undefined, { TREASURY_SUPPORTED_GENESES: TOK1B });
+    chain.genesis = () => TOK1B; chain.acceptBroadcasts = true;
+    expect((await postGrant(grantBody({ expectedGenesis: TOK1B }))).status).toBe(410);
+    expect(broadcasts()).toEqual([]);
   });
 
   it("an ordinary network is unchanged: the grant legs still run", async () => {
