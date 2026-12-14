@@ -163,8 +163,13 @@ class Page {
   visible(id: string): boolean {
     return !this.el(id).classList.contains('hidden');
   }
+  /** The message the person sees: the alert region when it has text, else the status region. */
   status(): string {
-    return this.el('status').textContent;
+    return this.el('alert').textContent || this.el('status').textContent;
+  }
+  /** True while an error is shown (and announced by the alert region). */
+  hasError(): boolean {
+    return this.el('alert').textContent !== '';
   }
   evidence(): Call[] {
     return this.calls.filter((c) => c.path === '/verify/evidence');
@@ -315,6 +320,10 @@ describe('capture page: controls and copy', () => {
   it('announces state changes and shows keyboard focus', () => {
     expect(page.el('status').getAttribute('aria-live')).toBe('polite');
     expect(page.el('status').getAttribute('role')).toBe('status');
+    // Errors have their own region, present from the first render with a fixed role.
+    expect(page.el('alert').getAttribute('role')).toBe('alert');
+    expect(page.el('alert').getAttribute('aria-live')).toBe('assertive');
+    expect(page.html).not.toMatch(/setAttribute\('role'/);
     expect(page.html).toMatch(/button:focus-visible[^{]*\{[^}]*outline:/);
   });
   it('labels every form field for assistive technology', () => {
@@ -328,6 +337,111 @@ describe('capture page: controls and copy', () => {
     expect(page.html).not.toMatch(/capture it automatically|captured automatically|auto-capture/i);
     expect(page.html).not.toContain(EM_DASH);
     expect(page.html).not.toContain('&mdash;');
+  });
+});
+
+/** WCAG 2 contrast ratio of two #rrggbb colours. */
+function contrast(a: string, b: string): number {
+  const lum = (hex: string) => {
+    const [r, g, bl] = [1, 3, 5].map((i) => {
+      const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi! + 0.05) / (lo! + 0.05);
+}
+
+describe('capture page: errors are announced and hints are readable', () => {
+  it('hint, label and error text meet 4.5:1 on every surface they sit on', () => {
+    const page = new Page();
+    const v = (name: string) => new RegExp(`--${name}:(#[0-9a-fA-F]{6})`).exec(page.html)?.[1] ?? '';
+    // .muted hints and field labels use --text-3; the step chips put it on --surface-sunk.
+    expect(page.html).toMatch(/\.muted \{ color:var\(--text-3\)/);
+    for (const fg of ['text-3', 'text-2', 'danger']) {
+      for (const bg of ['canvas', 'surface', 'surface-2', 'surface-sunk']) {
+        expect(contrast(v(fg), v(bg)), `${fg} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
+  it('the same error twice in a row changes the alert text both times, so it is announced again', async () => {
+    const page = new Page();
+    page.cameraErrors.push('NotAllowedError', 'NotAllowedError', 'NotAllowedError');
+    await toDocument(page, 'passport');
+    await until(() => page.hasError(), 'the camera error');
+    const seen = [page.el('alert').textContent];
+    for (let i = 0; i < 2; i++) {
+      await page.el('btn-id-retry-cam').click(); // still blocked: the same message again
+      await tick();
+      expect(page.status()).toMatch(/blocked/i);
+      seen.push(page.el('alert').textContent);
+    }
+    expect(seen[1]).not.toBe(seen[0]);
+    expect(seen[2]).not.toBe(seen[1]);
+    // The words the person reads are the same each time.
+    expect(new Set(seen.map((t) => t.trim())).size).toBe(1);
+  });
+
+  it('progress and success messages clear the alert region', async () => {
+    const page = new Page();
+    await toDocument(page, 'passport');
+    await takeId(page);
+    page.fail.set('/verify/evidence', [{ network: true }]);
+    await page.el('btn-id-use').click();
+    await until(() => page.hasError(), 'the upload error');
+    await page.el('btn-id-retake').click();
+    expect(page.hasError()).toBe(false);
+    expect(page.el('status').textContent).toMatch(/discarded/i);
+  });
+
+  it('a refused save (503) says the photo is still on the device', async () => {
+    const page = new Page();
+    await toDocument(page, 'passport');
+    await takeId(page);
+    page.fail.set('/verify/evidence', [{ status: 503, body: { error: 'not_saved' } }]);
+    await page.el('btn-id-use').click();
+    await until(() => page.hasError(), 'the error');
+    expect(page.status()).toMatch(/could not be saved/i);
+    expect(page.status()).toMatch(/still on this device/i);
+  });
+});
+
+describe('capture page: one photo per press', () => {
+  it('pressing Take photo twice before the first photo is ready takes one ID photo and makes one preview', async () => {
+    const page = new Page();
+    await toDocument(page, 'passport');
+    const first = page.el('btn-id-capture').click();
+    const second = page.el('btn-id-capture').click();
+    await Promise.all([first, second]);
+    await until(() => page.visible('id-review'), 'the ID photo review');
+    expect(page.el('id-canvas').toBlobCalls).toBe(1);
+    expect(page.made).toHaveLength(1);
+    expect(page.el('id-review-img').src).toBe(page.made[0]);
+    // After a retake the shutter works again.
+    await page.el('btn-id-retake').click();
+    await takeId(page);
+    expect(page.el('id-canvas').toBlobCalls).toBe(2);
+    expect(page.revoked).toContain(page.made[0]);
+  });
+
+  it('the same for the face photo', async () => {
+    const page = new Page();
+    await toFace(page);
+    const before = page.made.length;
+    const first = page.el('btn-live-capture').click();
+    const second = page.el('btn-live-capture').click();
+    await Promise.all([first, second]);
+    await until(() => page.visible('live-review'), 'the face photo review');
+    expect(page.el('shot').toBlobCalls).toBe(1);
+    expect(page.made).toHaveLength(before + 1);
+  });
+
+  it('the page script carries the response nonce when one is given, and only then', () => {
+    expect(renderCaptureUI('abcDEF123_-xyz').match(/<script\b[^>]*>/g)).toEqual(['<script nonce="abcDEF123_-xyz">']);
+    expect(renderCaptureUI().match(/<script\b[^>]*>/g)).toEqual(['<script>']);
+    expect(renderCaptureUI('"><x').match(/<script\b[^>]*>/g)).toEqual(['<script>']);
   });
 });
 
@@ -422,10 +536,14 @@ describe('capture page: ID photo', () => {
     await takeId(page);
     page.fail.set('/verify/evidence', [{ network: true }]);
     await page.el('btn-id-use').click();
-    await until(() => page.el('status').className === 'err', 'the upload error');
+    await until(() => page.hasError(), 'the upload error');
     expect(page.status()).toMatch(/did not go through/i);
     expect(page.status()).toMatch(/still on this device/i);
-    expect(page.el('status').getAttribute('role')).toBe('alert');
+    // The error is in the alert region, which has been in the page since it loaded; the
+    // polite region is empty, so nothing is announced twice.
+    expect(page.el('alert').textContent).toMatch(/did not go through/i);
+    expect(page.el('status').textContent).toBe('');
+    expect(page.el('status').getAttribute('role')).toBe('status');
     expect(page.visible('id-review')).toBe(true);
     expect(page.el('btn-id-use').disabled).toBe(false);
     expect(page.el('btn-id-retake').disabled).toBe(false);
@@ -442,7 +560,7 @@ describe('capture page: ID photo', () => {
     await takeId(page);
     page.fail.set('/verify/evidence', [{ status: 401, body: { error: 'invalid_or_expired_session' } }]);
     await page.el('btn-id-use').click();
-    await until(() => page.el('status').className === 'err', 'the error');
+    await until(() => page.hasError(), 'the error');
     expect(page.status()).toMatch(/expired/i);
   });
 
@@ -450,7 +568,7 @@ describe('capture page: ID photo', () => {
     const page = new Page();
     page.cameraErrors.push('NotAllowedError');
     await toDocument(page, 'passport');
-    await until(() => page.el('status').className === 'err', 'the camera error');
+    await until(() => page.hasError(), 'the camera error');
     expect(page.status()).toMatch(/blocked/i);
     expect(page.visible('id-scan')).toBe(false);
     expect(page.visible('id-upload')).toBe(true);
@@ -466,7 +584,7 @@ describe('capture page: ID photo', () => {
     const page = new Page();
     page.cameraErrors.push('NotFoundError');
     await toDocument(page, 'passport');
-    await until(() => page.el('status').className === 'err', 'the camera error');
+    await until(() => page.hasError(), 'the camera error');
     expect(page.status()).toMatch(/no camera/i);
     expect(page.visible('id-upload')).toBe(true);
     expect(page.visible('btn-id-retry-cam')).toBe(false);
@@ -476,7 +594,7 @@ describe('capture page: ID photo', () => {
     const page = new Page();
     page.hasMediaDevices = false;
     await toDocument(page, 'passport');
-    await until(() => page.el('status').className === 'err', 'the camera error');
+    await until(() => page.hasError(), 'the camera error');
     expect(page.status()).toMatch(/no camera/i);
     expect(page.visible('id-upload')).toBe(true);
   });
@@ -560,7 +678,7 @@ describe('capture page: face photo', () => {
     await takeFace(page);
     page.fail.set('/verify/evidence', [{ network: true }]);
     await page.el('btn-live-use').click();
-    await until(() => page.el('status').className === 'err', 'the upload error');
+    await until(() => page.hasError(), 'the upload error');
     expect(page.status()).toMatch(/still on this device/i);
     expect(page.visible('live-review')).toBe(true);
     expect(page.calls.some((c) => c.path === '/verify/complete')).toBe(false);
@@ -576,7 +694,7 @@ describe('capture page: face photo', () => {
     await takeId(page);
     page.cameraErrors.push('NotAllowedError');
     await page.el('btn-id-use').click();
-    await until(() => page.visible('step-liveness') && page.el('status').className === 'err', 'the camera error');
+    await until(() => page.visible('step-liveness') && page.hasError(), 'the camera error');
     expect(page.status()).toMatch(/blocked/i);
     expect(page.status()).toMatch(/phone/i);
     expect(page.visible('btn-live-retry-cam')).toBe(true);
