@@ -448,6 +448,23 @@ export class KycCaseStore {
     await this.pool.query(`INSERT INTO kyc_adult_checks (case_id, result, checked_at) VALUES ($1, $2, $3)`, [caseId, result, now]);
   }
 
+  async clearAdultCheck(caseId: string): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+  }
+
+  /**
+   * Take an undecided-again case back to capture: the decision, its time and the screening
+   * result are removed and the case is `pending`. Only for a case waiting for review, inside
+   * the unit that changes its capture (see `kyc-capture.ts`); the retention window is kept.
+   */
+  async clearDecision(caseId: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE kyc_cases SET status = 'pending', decision = NULL, decision_at = NULL, screening_result = NULL, updated_at = $2
+       WHERE case_id = $1`,
+      [caseId, Date.now()],
+    );
+  }
+
   async getAdultCheck(caseId: string): Promise<'adult' | 'minor' | 'unknown' | null> {
     const r = await this.pool.query(`SELECT result FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     const row = r.rows[0] as { result: string } | undefined;
@@ -691,6 +708,37 @@ export class KycCaseStore {
       destroyAfter: input.destroyAfter,
       createdAt: now,
     };
+  }
+
+  /**
+   * RETAKE (owner report 2026-12-14): destroy the ciphertext of every not-yet-destroyed
+   * evidence row of the given kinds for one case, stamping `destroyed_at`. Called before a
+   * replacement capture is stored, so a discarded ID photo or face image never stays
+   * readable next to the one the person kept. The rows stay as the record that they
+   * existed (same destruction primitive as {@link destroyBiometricsForCase}). Returns the
+   * count destroyed. `other` rows (consent record, capture marker) are never replaceable.
+   */
+  async supersedeEvidence(caseId: string, kinds: readonly EvidenceKind[], now: number = Date.now()): Promise<number> {
+    const replaceable = kinds.filter((k) => k !== 'other');
+    if (replaceable.length === 0) return 0;
+    const slots = replaceable.map((_, i) => `$${i + 3}`).join(', ');
+    const res = await this.pool.query(
+      `UPDATE kyc_evidence SET ciphertext = NULL, destroyed_at = $2
+       WHERE case_id = $1 AND kind IN (${slots}) AND ciphertext IS NOT NULL`,
+      [caseId, now, ...replaceable],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  /** How many evidence rows of the given kinds the case received since `since` (destroyed ones count). */
+  async countEvidenceSince(caseId: string, kinds: readonly EvidenceKind[], since: number): Promise<number> {
+    if (kinds.length === 0) return 0;
+    const slots = kinds.map((_, i) => `$${i + 3}`).join(', ');
+    const res = await this.pool.query(
+      `SELECT evidence_id FROM kyc_evidence WHERE case_id = $1 AND created_at >= $2 AND kind IN (${slots})`,
+      [caseId, since, ...kinds],
+    );
+    return res.rows.length;
   }
 
   async listEvidence(caseId: string): Promise<EvidenceRow[]> {

@@ -92,3 +92,18 @@ subjects (linked wallets, the bound wallet of an account). Two accounts of one p
 no recorded link cannot be told apart by any code, so the rule is complete only when the admins
 are different people. With a single human admin the rule cannot protect that person's own case:
 that member verifies again through the engine, or a second human admin is named first.
+
+## 8. Capture after this deploy
+
+- A capture link changes nothing on a closed case: verified, rejected, revoked, on legal hold or
+  deleted. The page says the verification is closed. A rejected member starts a new verification.
+- A member whose case waits for review can retake a photo. The retake removes the decision that
+  was made on the earlier photos (audit action `case.decision.clear`), the case leaves the review
+  queue, and the engine decides again when the member finishes. A reviewer never sees a decision
+  about photos that are no longer stored.
+- A replaced photo is destroyed, audited (`evidence.supersede`) and replaced in one transaction.
+  If the audit log is unavailable the page answers "try again" and nothing is destroyed.
+- The capture page is served with a script policy bound to a per-response nonce, may not be
+  framed, and sends no referrer. This was checked in tests against the page source. It was not
+  checked with a real camera in a real browser: do one capture on a phone and one on a desktop
+  after the deploy, before members are told, and watch the browser console for policy reports.
