@@ -11,9 +11,15 @@
  * JSON detail blob the caller MUST keep PII-free (e.g. a reason string, a decision,
  * counts). It never holds identity fields or biometrics.
  *
- * pg-mem-safe schema (information_schema probe, like the other stores). Append is a
- * read-tail-then-insert; for the single-instance authority that is correct — a
- * multi-instance deployment would serialize appends (a note, not a v1 concern).
+ * pg-mem-safe schema (information_schema probe, like the other stores).
+ *
+ * Appends are serialised by the DATABASE, for any number of pools and processes: every append
+ * takes the row lock of the single `kyc_audit_lock` row, then reads the tail and inserts, inside
+ * one transaction. The lock is held until that transaction ends, so the next append (from this
+ * process or any other) reads the committed tail. An append made inside a caller's transaction
+ * (`on(q)`) holds the lock until the caller commits or rolls back; one made on its own runs in
+ * its own short transaction. Each new row's time is later than the row before it, so the order
+ * of the chain never depends on which process wrote a row.
  */
 
 import { createHash } from 'node:crypto';
@@ -56,6 +62,35 @@ CREATE TABLE IF NOT EXISTS kyc_audit (
 )`;
 const EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_audit' LIMIT 1`;
 
+/** One row, never changed: its row lock is the append lock of the chain. */
+const CREATE_LOCK_SQL = `
+CREATE TABLE IF NOT EXISTS kyc_audit_lock (
+  id integer PRIMARY KEY
+)`;
+const LOCK_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_audit_lock' LIMIT 1`;
+
+/** Longest wait for the append lock on the log's own transaction (milliseconds). */
+const APPEND_LOCK_TIMEOUT_MS = 10_000;
+
+type Releasable = PgLike & { release(destroy?: boolean): void };
+/** True for a connection pool (`pg.Pool`): it hands out sessions; it is not one itself. */
+function isPool(p: PgLike): p is PgLike & { connect(): Promise<Releasable> } {
+  const o = p as { connect?: unknown; release?: unknown };
+  return typeof o.connect === 'function' && typeof o.release !== 'function' && 'totalCount' in (p as object);
+}
+
+/** Appends of this process on one connection or pool, one at a time (bounds the sessions an append burst takes). */
+const appendTails = new WeakMap<object, Promise<unknown>>();
+function oneAtATime<T>(key: object, fn: () => Promise<T>): Promise<T> {
+  const prev = appendTails.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  appendTails.set(
+    key,
+    run.catch(() => undefined),
+  );
+  return run;
+}
+
 /** Canonical string hashed into the chain. Order + fields are fixed. */
 function digest(prevHash: string, e: { actor: string; action: string; caseId?: string; detail?: unknown; at: number }): string {
   const canonical = JSON.stringify({
@@ -80,7 +115,14 @@ function auditId(at: number): string {
 }
 
 export class KycAuditLog {
-  constructor(private readonly pool: PgLike) {}
+  /**
+   * @param inTransaction the connection is a session inside a caller's transaction (`on(q)`):
+   *   an append joins that transaction and holds the append lock until it ends.
+   */
+  constructor(
+    private readonly pool: PgLike,
+    private readonly inTransaction = false,
+  ) {}
 
   static async connect(databaseUrl: string): Promise<KycAuditLog> {
     const { Pool } = await import('pg');
@@ -90,35 +132,79 @@ export class KycAuditLog {
     return log;
   }
 
-  /** This log over another connection, so a row is written in that connection's transaction. */
+  /** This log over the session of a caller's transaction, so a row is written in that transaction. */
   on(q: PgLike): KycAuditLog {
-    return new KycAuditLog(q);
+    return new KycAuditLog(q, true);
   }
 
   async ensureSchema(): Promise<void> {
     if ((await this.pool.query(EXISTS_SQL)).rows.length === 0) {
       await this.pool.query(CREATE_SQL);
     }
+    if ((await this.pool.query(LOCK_EXISTS_SQL)).rows.length === 0) {
+      await this.pool.query(CREATE_LOCK_SQL);
+    }
+    try {
+      await this.pool.query('INSERT INTO kyc_audit_lock (id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM kyc_audit_lock WHERE id = 1)');
+    } catch (e) {
+      // Another process inserted the row at the same moment: it exists, which is all that is needed.
+      if ((await this.pool.query('SELECT 1 FROM kyc_audit_lock WHERE id = 1')).rows.length === 0) throw e;
+    }
   }
 
-  /** The most recent row's hash, or GENESIS when the log is empty. */
-  private async tailHash(): Promise<string> {
-    const res = await this.pool.query('SELECT hash FROM kyc_audit ORDER BY at DESC, audit_id DESC LIMIT 1');
-    const row = res.rows[0] as { hash?: unknown } | undefined;
-    return row?.hash ? String(row.hash) : GENESIS;
-  }
-
-  /** Append one entry to the chain. Returns the written row. */
-  async record(entry: AuditEntry, at: number = Date.now()): Promise<AuditRow> {
-    const prevHash = await this.tailHash();
-    const hash = digest(prevHash, { ...entry, at });
-    const id = auditId(at);
-    await this.pool.query(
+  /**
+   * Take the append lock, read the tail, insert. `q` is a session; the lock is held until its
+   * transaction ends. Refuses (throws) when the lock row is missing: an append is never made
+   * without the lock.
+   */
+  private async appendOn(q: PgLike, entry: AuditEntry, at: number | undefined): Promise<AuditRow> {
+    const lock = await q.query('SELECT id FROM kyc_audit_lock WHERE id = 1 FOR UPDATE');
+    if (lock.rows.length === 0) throw new Error('kyc-audit: the append lock row is missing (run ensureSchema); refusing to append');
+    const res = await q.query('SELECT hash, at FROM kyc_audit ORDER BY at DESC, audit_id DESC LIMIT 1');
+    const tail = res.rows[0] as { hash?: unknown; at?: unknown } | undefined;
+    const prevHash = tail?.hash ? String(tail.hash) : GENESIS;
+    // Later than the row before it, whatever clock or time the caller has.
+    const tailAt = tail ? Number(tail.at) : undefined;
+    const wanted = at ?? Date.now();
+    const rowAt = tailAt !== undefined && Number.isFinite(tailAt) && wanted <= tailAt ? tailAt + 1 : wanted;
+    const hash = digest(prevHash, { ...entry, at: rowAt });
+    const id = auditId(rowAt);
+    await q.query(
       `INSERT INTO kyc_audit (audit_id, case_id, actor, action, detail, prev_hash, hash, at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [id, entry.caseId ?? null, entry.actor, entry.action, entry.detail ? JSON.stringify(entry.detail) : null, prevHash, hash, at],
+      [id, entry.caseId ?? null, entry.actor, entry.action, entry.detail ? JSON.stringify(entry.detail) : null, prevHash, hash, rowAt],
     );
-    return { auditId: id, prevHash, hash, at, ...entry };
+    return { auditId: id, prevHash, hash, at: rowAt, ...entry };
+  }
+
+  /**
+   * Append one entry to the chain. Returns the written row. `at` is the time the caller asks
+   * for; the row's time is that, or just after the previous row's when that would not be later.
+   */
+  async record(entry: AuditEntry, at?: number): Promise<AuditRow> {
+    const pool = this.pool;
+    if (this.inTransaction) return this.appendOn(pool, entry, at);
+    return oneAtATime(pool, async () => {
+      if (!isPool(pool)) return this.appendOn(pool, entry, at); // a single shared session
+      const session = await pool.connect();
+      let broken = false;
+      try {
+        await session.query('BEGIN');
+        await session.query(`SET LOCAL lock_timeout = '${APPEND_LOCK_TIMEOUT_MS}ms'`);
+        const row = await this.appendOn(session, entry, at);
+        await session.query('COMMIT');
+        return row;
+      } catch (e) {
+        try {
+          await session.query('ROLLBACK');
+        } catch {
+          broken = true;
+        }
+        throw e;
+      } finally {
+        session.release(broken);
+      }
+    });
   }
 
   /** List entries (newest first), optionally filtered by case. */
@@ -140,13 +226,17 @@ export class KycAuditLog {
   }
 
   /**
-   * Recompute the chain from the oldest row forward and confirm every stored hash
-   * matches. Returns { ok } and, on failure, the audit_id where the chain breaks.
+   * Recompute the chain from the oldest row forward and confirm every stored hash matches.
+   * Read-only. Returns { ok }, the audit_id of the first row where the chain does not hold, and
+   * `breaks`, the number of rows where it does not (the walk continues from each such row's
+   * stored hash, so two runs can be compared even when an old break exists).
    */
-  async verifyChain(): Promise<{ ok: boolean; brokenAt?: string; count: number }> {
+  async verifyChain(): Promise<{ ok: boolean; brokenAt?: string; count: number; breaks: number }> {
     const res = await this.pool.query('SELECT * FROM kyc_audit ORDER BY at ASC, audit_id ASC');
     const rows = res.rows as Record<string, unknown>[];
     let prev = GENESIS;
+    let brokenAt: string | undefined;
+    let breaks = 0;
     for (const r of rows) {
       const at = Number(r.at);
       const expect = digest(prev, {
@@ -157,11 +247,12 @@ export class KycAuditLog {
         at,
       });
       if (String(r.prev_hash) !== prev || String(r.hash) !== expect) {
-        return { ok: false, brokenAt: String(r.audit_id), count: rows.length };
+        breaks++;
+        brokenAt ??= String(r.audit_id);
       }
       prev = String(r.hash);
     }
-    return { ok: true, count: rows.length };
+    return { ok: breaks === 0, ...(brokenAt ? { brokenAt } : {}), count: rows.length, breaks };
   }
 
   async close(): Promise<void> {

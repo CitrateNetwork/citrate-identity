@@ -21,7 +21,7 @@
 
 import { createHmac } from 'node:crypto';
 
-import type { KycCaseStore } from './kyc-cases-pg.js';
+import { captureEvidenceIds, type FaceMatch, type KycCaseStore } from './kyc-cases-pg.js';
 import { openBytes, openField } from './kyc-crypto.js';
 import type { SanctionsScreener, ScreeningResult } from './kyc-screening.js';
 import type { DedupGate } from './kyc-dedup.js';
@@ -62,6 +62,12 @@ export interface EngineResult {
   liveness?: LivenessResult;
   document?: DocumentResult;
   biometricsDestroyed: number;
+  /**
+   * False when this run wrote NOTHING: while the analyzers ran, the case was decided elsewhere
+   * (or deleted), or its capture evidence changed. The stored state stands; `decision` is what
+   * this run would have recorded and is not on the case. The caller does not deliver it.
+   */
+  recorded: boolean;
   /** TOK1B X-1 adult check on the document date of birth. Only `adult` can verify. */
   adult: AdultResult;
   /**
@@ -180,19 +186,37 @@ export class VerificationEngine {
     const adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
     // Generic on purpose: reasons reach server logs; the result is in `adult` and stored.
     if (adult !== 'adult') reasons.push('adult check not passed');
-    await store.setAdultCheck(caseId, adult, now);
 
     // --- Combine → decision ---
     let decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });
 
     // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
-    // The person binding and the decision are ONE transaction under the case lock (the same lock
-    // an adjudication and the backfill take), so a `verified` is never recorded without its
-    // person, and two units for one case never interleave.
+    // Everything this run writes is ONE transaction under the case lock (the same lock an
+    // adjudication, the backfill and the decision webhook take): the adult result, the person
+    // binding, the destruction of the face capture, the decision and the record of what was
+    // decided on. A `verified` is never recorded without its person, and two units for one case
+    // never interleave.
+    //
+    // The analyzers ran before the lock. Under it the case and its evidence are read AGAIN, and
+    // the run writes only if the case is still waiting for a decision and its capture evidence is
+    // exactly what the analyzers saw. Otherwise it writes nothing: a decision made meanwhile
+    // stands, and a capture that changed meanwhile is decided by the run that follows it.
     let dedup: EngineResult['dedup'];
     const gate = this.deps.dedup;
-    const biometricsDestroyed = await store.withCaseLock(caseId, async (q) => {
+    const analysed = captureEvidenceIds(evidence);
+    const faceMatch: FaceMatch = liveness && docEv ? (liveness.pass ? 'pass' : 'fail') : 'none';
+    const unit = await store.withCaseLock<{ recorded: boolean; destroyed: number }>(caseId, async (q) => {
       const s = store.on(q);
+      const cur = await s.getCase(caseId);
+      const stored = captureEvidenceIds(await s.listEvidence(caseId));
+      // Still waiting for THIS run: not final, not deleted, and no decision recorded since the
+      // run read the case (a second run started for the same capture writes nothing).
+      const waiting =
+        !!cur && !cur.tombstonedAt && (cur.status === 'created' || cur.status === 'pending') && cur.decisionAt === c.decisionAt;
+      const sameEvidence = stored.length === analysed.length && stored.every((id, i) => id === analysed[i]);
+      if (!waiting || !sameEvidence) return { commit: false, value: { recorded: false, destroyed: 0 } };
+
+      await s.setAdultCheck(caseId, adult, now);
       if (decision === 'verified' && gate) {
         dedup = await linkCaseToPerson(gate.on(q), caseId, document?.extracted, opts, now);
         if (dedup.outcome === 'refused') {
@@ -213,8 +237,14 @@ export class VerificationEngine {
           ? { verifiedAt: now, expiresAt: now + 365 * 24 * 60 * 60 * 1000, retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }
           : { retentionUntil: now + 365 * 24 * 60 * 60 * 1000 }),
       });
-      return { commit: true, value: destroyed };
+      // What this decision was made on: a later hand approval is accepted only while it still
+      // describes what is stored.
+      await s.setDecisionEvidence(caseId, { evidenceIds: analysed, documentId: docEv?.evidenceId, faceMatch }, now);
+      return { commit: true, value: { recorded: true, destroyed } };
     });
+    const biometricsDestroyed = unit.destroyed;
+    const recorded = unit.recorded;
+    if (!recorded) reasons.push('not recorded: the case changed during the run');
 
     // A `needs-review` case is TERMINAL until a human acts, and nothing used to
     // surface that: it could sit indefinitely with the applicant blocked and no
@@ -224,7 +254,7 @@ export class VerificationEngine {
     // is a notification, and a mail outage must never fail or delay an
     // adjudication. `sendKycReviewNeededEmail` already swallows its own errors;
     // the extra catch covers a synchronous throw before the promise exists.
-    if (DECISION_TO_KIND[decision] === 'pending') {
+    if (recorded && DECISION_TO_KIND[decision] === 'pending') {
       void sendKycReviewNeededEmail({ caseId, reasons }).catch(() => {});
     }
 
@@ -236,7 +266,7 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, adult, dedup, signedWebhook };
+    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, recorded, adult, dedup, signedWebhook };
   }
 
   private decide(x: {

@@ -17,12 +17,13 @@
  */
 
 import { createHmac } from 'node:crypto';
-import type { KycCase, KycCaseStore, CaseStatus } from './kyc-cases-pg.js';
+import { CaseBusyError, captureEvidenceIds, isCaptureKind, type KycCase, type KycCaseStore, type CaseStatus } from './kyc-cases-pg.js';
 import type { KycAuditLog } from './kyc-audit-pg.js';
 import { openField } from './kyc-crypto.js';
 import { adultCheck } from './kyc-adult.js';
 import type { DedupGate } from './kyc-dedup.js';
 import { linkCaseToPerson, type DocumentReading, type OnePersonOutcome } from './kyc-person-link.js';
+import { sameMember, type SubjectLinkage } from './kyc-subject-link.js';
 
 /**
  * R2 verifier nit (PBA-L3a-006): a dual-control request (subpoena unlock or DSAR
@@ -110,8 +111,24 @@ export type AdjudicationRefusal =
   | 'case_not_found'
   | 'case_tombstoned'
   | 'case_revoked'
+  /** A rejected case is not approved afterwards; the member starts a new verification. */
+  | 'case_rejected'
   | 'case_expired_reverify_required'
   | 'self_adjudication_refused'
+  /** The records that say which subjects belong to one member could not be read. */
+  | 'self_adjudication_check_unavailable'
+  /** The engine has not decided this case (or not on record): there is nothing to review yet. */
+  | 'engine_decision_required'
+  | 'engine_never_ran'
+  /** What is stored for the case is not what the engine decided on. */
+  | 'evidence_changed_since_decision'
+  /** The engine's face match against the stored document did not pass (or did not run). */
+  | 'face_match_required'
+  /** A screening hit is not cleared by one reviewer. */
+  | 'screening_hit_not_approvable'
+  | 'screening_not_clear'
+  /** Another unit holds the case; nothing was written. */
+  | 'case_busy_try_again'
   | 'adult_check_minor: re-run the engine after correcting the document reading'
   | 'one_person_inputs_required'
   | 'one_person_gate_unavailable'
@@ -156,6 +173,54 @@ async function prepareReading(caseId: string, op: AdjudicationOnePerson): Promis
   return out;
 }
 
+/**
+ * Whether the engine's decision on record is a decision about what is stored for the case NOW.
+ * Read under the case lock. Returns a refusal code, or null when it is.
+ *
+ * A case waiting for review (`pending`, decision `needs-review`) can be approved by hand only
+ * when all of this holds:
+ *   - the engine decided it, and recorded what it decided on (`kyc_decision_evidence`);
+ *   - the capture evidence stored now (document, document back, face) is exactly that set, and
+ *     the readable document is the row the engine read;
+ *   - the engine's face match against that document passed;
+ *   - a screening result is on record and it is not a hit.
+ * So a case the engine never ran on, a case whose evidence changed after the decision, a case
+ * with no passing face match, and a screening hit are never approved by one reviewer.
+ *
+ * A case that is ALREADY verified (the approval only binds its person; the backfill does the
+ * same) needs what the engine path needs on record: the engine ran (an adult-check row), the
+ * screening result is `clear`, and no capture evidence is newer than the decision. For a case
+ * verified before decisions recorded their evidence set, the face match is not on record and is
+ * not re-checked: the approval that verified it stands for it.
+ */
+async function decidedOnStoredEvidence(s: KycCaseStore, c: KycCase): Promise<AdjudicationRefusal | null> {
+  const wasVerified = c.status === 'verified';
+  const record = await s.getDecisionEvidence(c.caseId);
+  const evidence = await s.listEvidence(c.caseId);
+  if (wasVerified) {
+    if ((await s.getAdultCheck(c.caseId)) === null) return 'engine_never_ran';
+    if (c.screeningResult !== 'clear') return 'screening_not_clear';
+  } else {
+    if (c.status !== 'pending' || c.decision !== 'needs-review' || !record) return 'engine_decision_required';
+    if (!c.screeningResult) return 'engine_decision_required';
+    if (c.screeningResult === 'hit') return 'screening_hit_not_approvable';
+  }
+  if (record) {
+    const now = captureEvidenceIds(evidence);
+    if (now.length !== record.evidenceIds.length || now.some((id, i) => id !== record.evidenceIds[i])) {
+      return 'evidence_changed_since_decision';
+    }
+    const document = evidence.find((e) => e.kind === 'document' && e.ciphertext);
+    if (document?.evidenceId !== record.documentId) return 'evidence_changed_since_decision';
+    if (record.faceMatch !== 'pass') return 'face_match_required';
+    return null;
+  }
+  const decidedAt = c.decisionAt;
+  if (decidedAt === undefined) return 'engine_never_ran';
+  if (evidence.some((e) => isCaptureKind(e.kind) && e.createdAt > decidedAt)) return 'evidence_changed_since_decision';
+  return null;
+}
+
 /** Whether a one-person refusal was recorded for this case by an earlier adjudication. */
 async function onePersonRefusalOnRecord(audit: KycAuditLog, caseId: string): Promise<boolean> {
   const rows = await audit.list({ caseId, limit: 1000 });
@@ -174,8 +239,8 @@ async function onePersonRefusalOnRecord(audit: KycAuditLog, caseId: string): Pro
  *   - a person is bound from the analyzer's authentic reading of the stored document. A
  *     reviewer-entered reading is used only where it is enabled (never in production), is
  *     checked TOGETHER with the analyzer's reading when both exist, and on its own is refused
- *     for a case that has a one-person refusal on record (that goes to the contest path, which
- *     needs two reviewers: kyc-contest.ts);
+ *     for a case that has a one-person refusal on record (a contest needs two reviewers:
+ *     kyc-contest.ts, which no route serves yet);
  *   - when the analyzer cannot read name and date of birth and no reviewer reading is in play,
  *     the refusal is `document_unreadable_reverify_required`;
  *   - idempotent: a case already bound to a live person with an adult result is left alone.
@@ -189,6 +254,8 @@ async function bindLocked(
   op: AdjudicationOnePerson,
   prepared: PreparedReading,
   now: number,
+  /** Checked before anything is bound, after the idempotent return; a string refuses. */
+  precheck?: () => Promise<AdjudicationRefusal | null>,
 ): Promise<BindResult> {
   const reviewer = op.reviewerReadingEnabled ? op.reviewerReading : undefined;
   const bound = await gate.caseBinding(caseId);
@@ -197,6 +264,8 @@ async function bindLocked(
   if (bound && bound.status === 'live' && storedAdult === 'adult' && !reviewer && (await gate.holdsNameDob(bound.personId))) {
     return { ok: true, outcome: 'already-bound', readingSource: 'stored' };
   }
+  const why = precheck ? await precheck() : null;
+  if (why) return { ok: false, error: why };
   const evidence = await s.listEvidence(caseId);
   if (!evidence.some((e) => (e.kind === 'document' || e.kind === 'document-back') && e.ciphertext)) {
     return { ok: false, error: 'no_document_captured' };
@@ -245,7 +314,13 @@ async function bindLocked(
  * nothing at all (no adult row, no decision row).
  *
  * Re-checked under the lock, per case: still `verified`, not tombstoned, not expired, still its
- * user's latest case, and `eligible` (the caller's preconditions) still holds.
+ * user's latest case, `eligible` (the caller's preconditions) still holds, and the decision on
+ * record is about what is stored now ({@link decidedOnStoredEvidence}).
+ *
+ * The operator is never the member the case belongs to (`operator_is_case_owner`), by subject
+ * or by a recorded link (kyc-subject-link.ts). With `reportSelfApproved`, a case whose latest
+ * recorded approval was written by its own member is reported (`self_approved_not_bound`) and
+ * left exactly as it is.
  */
 export async function bindVerifiedCaseToPerson(
   store: KycCaseStore,
@@ -257,6 +332,10 @@ export async function bindVerifiedCaseToPerson(
     now?: number;
     /** Further preconditions, read under the lock; a string is the refusal code. */
     eligible?: (c: KycCase, s: KycCaseStore) => Promise<string | null>;
+    /** The recorded links between subjects (wallet registry, user store). */
+    linkage?: SubjectLinkage;
+    /** Leave a case alone when its latest recorded approval was written by its own member. */
+    reportSelfApproved?: boolean;
   },
 ): Promise<{ ok: true; outcome: OnePersonOutcome['outcome']; readingSource: ReadingSource } | { ok: false; error: string }> {
   const now = opts.now ?? Date.now();
@@ -267,7 +346,26 @@ export async function bindVerifiedCaseToPerson(
   const analyzerOnly: AdjudicationOnePerson = { gate, required: true, readDocument: op.readDocument, declaredDob: op.declaredDob };
   const prepared = await prepareReading(opts.caseId, analyzerOnly);
   type Bound = { ok: true; outcome: OnePersonOutcome['outcome']; readingSource: ReadingSource } | { ok: false; error: string };
-  return store.withCaseLock<Bound>(opts.caseId, async (q) => {
+  // Who the case belongs to does not change: read before the lock, so the link lookups (other
+  // tables, other pools) never run inside the unit.
+  const c0 = await store.getCase(opts.caseId);
+  if (!c0) return { ok: false, error: 'case_not_found' };
+  const owner = c0.externalUserId;
+  const operatorIs = await sameMember(opts.actor, owner, opts.linkage);
+  if (operatorIs === 'same') return { ok: false, error: 'operator_is_case_owner' };
+  if (operatorIs === 'unknown') return { ok: false, error: 'operator_check_unavailable' };
+  if (opts.reportSelfApproved) {
+    const approvals = (await audit.list({ caseId: opts.caseId, limit: 1000 })).filter(
+      (r) => r.action === 'case.adjudicate' && r.detail?.['decision'] === 'verified',
+    );
+    const latest = approvals[0]; // newest first
+    if (latest) {
+      const by = await sameMember(latest.actor, owner, opts.linkage);
+      if (by === 'same') return { ok: false, error: 'self_approved_not_bound' };
+      if (by === 'unknown') return { ok: false, error: 'operator_check_unavailable' };
+    }
+  }
+  const unit = store.withCaseLock<Bound>(opts.caseId, async (q) => {
     const s = store.on(q);
     const refuse = (error: string): { commit: boolean; value: Bound } => ({ commit: false, value: { ok: false, error } });
     const c = await s.getCase(opts.caseId);
@@ -278,7 +376,7 @@ export async function bindVerifiedCaseToPerson(
     if ((await s.getLatestCaseForUser(c.externalUserId))?.caseId !== c.caseId) return refuse('case_superseded');
     const why = opts.eligible ? await opts.eligible(c, s) : null;
     if (why) return refuse(why);
-    const r = await bindLocked(s, audit.on(q), gate.on(q), opts.caseId, analyzerOnly, prepared, now);
+    const r = await bindLocked(s, audit.on(q), gate.on(q), opts.caseId, analyzerOnly, prepared, now, () => decidedOnStoredEvidence(s, c));
     if (!r.ok) return refuse(r.error);
     // Last write of the transaction: the audit row commits with the person or not at all.
     await audit.on(q).record({
@@ -289,18 +387,25 @@ export async function bindVerifiedCaseToPerson(
     });
     return { commit: true, value: r };
   });
-}
-
-/** Two principals are the same subject (OIDC subjects; an address subject differs only by case). */
-function sameSubject(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
+  try {
+    return await unit;
+  } catch (e) {
+    if (e instanceof CaseBusyError) return { ok: false, error: 'case_busy_try_again' };
+    throw e;
+  }
 }
 
 /**
  * Admin adjudicates a case (approve/reject). Returns the signed webhook for the entitlement path.
  *
  * What this guarantees:
- *   - an admin never decides their own case;
+ *   - an admin never decides their own case: not under the same subject, and not under another
+ *     subject that the service's records link to the case's member (kyc-subject-link.ts, which
+ *     also says what no record can show). When those records cannot be read, it is refused;
+ *   - a hand approval is an approval of the engine's decision on what is stored NOW
+ *     ({@link decidedOnStoredEvidence}): a rejected case, a case the engine never decided, a
+ *     case whose evidence changed since the decision, a case with no passing face match against
+ *     the stored document, and a screening hit are refused;
  *   - a `verified` adjudication goes through the one-person path first (`kyc-person-link.ts`,
  *     the engine's path): it records the document's adult reading and binds the case to its
  *     deduplicated person, idempotently, and is refused when the gate refuses (a second person
@@ -325,6 +430,8 @@ export async function adjudicateCase(
     reason: string;
     webhookSecret: string;
     onePerson: AdjudicationOnePerson;
+    /** The recorded links between subjects (wallet registry, user store) for the own-case rule. */
+    linkage?: SubjectLinkage;
   },
 ): Promise<{ ok: true; alreadyVerified: boolean; signedWebhook: { body: Buffer; headers: Record<string, string> } } | { ok: false; error: AdjudicationRefusal }> {
   const verify = opts.decision === 'verified';
@@ -343,7 +450,9 @@ export async function adjudicateCase(
   const c0 = await store.getCase(opts.caseId);
   if (!c0) return { ok: false, error: 'case_not_found' };
   if (c0.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
-  if (sameSubject(opts.actor, c0.externalUserId)) return refused('self_adjudication_refused');
+  const actorIs = await sameMember(opts.actor, c0.externalUserId, opts.linkage);
+  if (actorIs === 'same') return refused('self_adjudication_refused');
+  if (actorIs === 'unknown') return refused('self_adjudication_check_unavailable');
   // Runtime as well as type level: a caller that leaves the one-person inputs out is refused.
   if (verify && !op) return refused('one_person_inputs_required');
   // TOK1B X-1: a stored minor cannot be approved by hand; an OCR misread is corrected and the
@@ -360,7 +469,7 @@ export async function adjudicateCase(
 
   const now = Date.now();
   type Done = { ok: true; alreadyVerified: boolean; occurredAt: number } | (BindRefusal & { wasVerified?: boolean });
-  const done = await store.withCaseLock<Done>(opts.caseId, async (q) => {
+  const unit = store.withCaseLock<Done>(opts.caseId, async (q) => {
     const s = store.on(q);
     const a = audit.on(q);
     const stop = (v: BindRefusal & { wasVerified?: boolean }): { commit: boolean; value: Done } => ({ commit: false, value: v });
@@ -373,12 +482,20 @@ export async function adjudicateCase(
     let readingSource: ReadingSource | undefined;
     if (verify) {
       if (c.status === 'revoked') return stop({ ok: false, error: 'case_revoked' });
+      if (c.status === 'rejected') return stop({ ok: false, error: 'case_rejected' });
       if (wasVerified && c.expiresAt !== undefined && c.expiresAt <= now) {
         return stop({ ok: false, error: 'case_expired_reverify_required' });
       }
       if ((await s.getAdultCheck(opts.caseId)) === 'minor') return stop({ ok: false, error: MINOR_REFUSAL });
+      // A case waiting for review: the engine's decision must be about what is stored now. A
+      // case that is already verified is checked inside the bind, only when there is a person
+      // still to bind.
+      if (!wasVerified) {
+        const why = await decidedOnStoredEvidence(s, c);
+        if (why) return stop({ ok: false, error: why });
+      }
       if (gated && op?.gate) {
-        const r = await bindLocked(s, a, op.gate.on(q), opts.caseId, op, prepared, now);
+        const r = await bindLocked(s, a, op.gate.on(q), opts.caseId, op, prepared, now, wasVerified ? () => decidedOnStoredEvidence(s, c) : undefined);
         if (!r.ok) return stop({ ...r, wasVerified });
         person = r.outcome;
         readingSource = r.readingSource;
@@ -413,6 +530,14 @@ export async function adjudicateCase(
     });
     return { commit: true, value: { ok: true, alreadyVerified, occurredAt: alreadyVerified ? (c.verifiedAt ?? now) : now } };
   });
+  let done: Done;
+  try {
+    done = await unit;
+  } catch (e) {
+    // Nothing was written; the reviewer can try again.
+    if (e instanceof CaseBusyError) return { ok: false, error: 'case_busy_try_again' };
+    throw e;
+  }
 
   if (!done.ok) {
     // The transaction was rolled back; what follows is recorded on its own.

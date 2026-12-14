@@ -24,9 +24,20 @@
  *     for it: no adult row, no decision, no expiry. The member verifies again;
  *   - a bind never changes the case's decision, `verifiedAt` or `expiresAt`;
  *   - every bind writes an audit row (`case.person.backfill`, actor = `--operator`) in the same
- *     transaction as the person.
+ *     transaction as the person;
+ *   - `--operator` must be one of the admin subjects (KYC_ADMIN_SUBS). The operator never binds
+ *     a case of their own (same subject, or a subject the service's records link to them:
+ *     kyc-subject-link.ts); such a case is counted `operator_is_case_owner` and left alone;
+ *   - a case whose latest recorded approval was written by its own member is counted
+ *     `self_approved_not_bound` and left alone: it is reported, never bound here;
+ *   - a case whose capture evidence is newer than its decision is counted
+ *     `evidence_changed_since_decision` and left alone.
  *
- * Usage (inside the identity container, by the lead with owner approval):
+ * The audit chain is verified (read-only) before the first bind and after the last one, and
+ * both results are printed. Run `node dist/kyc-audit-verify.js` on its own for the same check.
+ *
+ * Usage (inside the identity container, by the lead with owner approval, with the admin
+ * console idle; see docs/KYC_PERSON_LINK_DEPLOY.md):
  *   node dist/kyc-person-backfill.js                 dry run (default): read-only, counts only
  *   node dist/kyc-person-backfill.js --apply --expect=<N> --operator=<admin subject>
  *       binds; <N> must equal the dry run's `candidates` count, so a changed population stops it.
@@ -41,6 +52,13 @@ import type { KycAuditLog } from './kyc-audit-pg.js';
 import type { KycCase, KycCaseStore, PgLike } from './kyc-cases-pg.js';
 import type { DedupGate } from './kyc-dedup.js';
 import type { DocumentReading } from './kyc-person-link.js';
+import { sameSubject, type SubjectLinkage } from './kyc-subject-link.js';
+
+export interface ChainCheck {
+  ok: boolean;
+  count: number;
+  breaks: number;
+}
 
 export interface BackfillCounts {
   /** Non-tombstoned cases with status `verified`. */
@@ -62,6 +80,12 @@ export interface BackfillCounts {
    * adult check is not `minor`, screening is `clear`): the only ones --apply will try to bind.
    */
   candidates_eligible: number;
+  /**
+   * Candidates whose latest recorded approval was written under the case's own subject. Counted
+   * here by subject equality only; --apply also follows recorded links between subjects. These
+   * are reported and never bound.
+   */
+  candidates_self_approved: number;
 }
 
 export interface BackfillApplyCounts {
@@ -122,7 +146,22 @@ async function survey(
     candidates: 0,
     candidates_adult: { adult: 0, minor: 0, unknown: 0, none: 0 },
     candidates_eligible: 0,
+    candidates_self_approved: 0,
   };
+  // The latest recorded approval of each case (ascending, so the last one wins). Actors only.
+  const approvedBy = new Map<string, string>();
+  for (const r of (
+    await pool.query(`SELECT case_id, actor, detail FROM kyc_audit WHERE action = 'case.adjudicate' ORDER BY at ASC, audit_id ASC`)
+  ).rows as { case_id: string | null; actor: string; detail: string | null }[]) {
+    if (!r.case_id) continue;
+    let decision: unknown;
+    try {
+      decision = r.detail ? (JSON.parse(String(r.detail)) as { decision?: unknown }).decision : undefined;
+    } catch {
+      decision = undefined;
+    }
+    if (decision === 'verified') approvedBy.set(String(r.case_id), String(r.actor));
+  }
   const candidateIds: string[] = [];
   for (const r of latestVerified) {
     if (linkedIds.has(r.case_id)) counts.linked++;
@@ -133,6 +172,8 @@ async function survey(
       const a = adultOf.get(r.case_id);
       counts.candidates_adult[a === 'adult' || a === 'minor' || a === 'unknown' ? a : 'none']++;
       if (ineligibility(a ?? null, r.screening_result) === null) counts.candidates_eligible++;
+      const approver = approvedBy.get(r.case_id);
+      if (approver !== undefined && sameSubject(approver, r.external_user_id)) counts.candidates_self_approved++;
       candidateIds.push(r.case_id);
     }
   }
@@ -178,13 +219,25 @@ export async function backfillApply(deps: {
   gate: DedupGate;
   readDocument: (caseId: string) => Promise<DocumentReading | undefined>;
   declaredDob?: (caseId: string) => Promise<string | undefined>;
-  /** The admin subject running the backfill: the actor of every audit row. */
+  /** The admin subject running the backfill: the actor of every audit row. Must be in `adminSubs`. */
   operator: string;
+  /** The admin subjects (KYC_ADMIN_SUBS). */
+  adminSubs: string[];
+  /** The recorded links between subjects, so the operator never binds a case of their own. */
+  linkage?: SubjectLinkage;
   expect: number;
   now?: number;
-}): Promise<{ counts: BackfillCounts; result: BackfillApplyCounts }> {
+}): Promise<{ counts: BackfillCounts; result: BackfillApplyCounts; chain: { before: ChainCheck; after: ChainCheck } }> {
   const now = deps.now ?? Date.now();
   if (!deps.operator.trim()) throw new Error('an operator (admin subject) is required: it is the actor of the audit rows');
+  if (!deps.adminSubs.some((a) => sameSubject(a, deps.operator))) {
+    throw new Error('the operator is not one of the admin subjects (KYC_ADMIN_SUBS); refusing');
+  }
+  const chainOf = async (): Promise<ChainCheck> => {
+    const v = await deps.audit.verifyChain();
+    return { ok: v.ok, count: v.count, breaks: v.breaks };
+  };
+  const before = await chainOf();
   const { counts, candidateIds } = await survey(deps.pool, now);
   if (counts.candidates !== deps.expect) {
     throw new Error(`candidate count is ${counts.candidates}, not the expected ${deps.expect}; re-run the dry run`);
@@ -201,6 +254,8 @@ export async function backfillApply(deps: {
         onePerson: { gate: deps.gate, required: true, readDocument: deps.readDocument, ...(deps.declaredDob ? { declaredDob: deps.declaredDob } : {}) },
         // Read under the case lock, at the moment of the bind.
         eligible: async (c: KycCase, s: KycCaseStore) => ineligibility(await s.getAdultCheck(c.caseId), c.screeningResult),
+        ...(deps.linkage ? { linkage: deps.linkage } : {}),
+        reportSelfApproved: true,
       });
     } catch {
       inc(result.refused, 'error');
@@ -209,7 +264,7 @@ export async function backfillApply(deps: {
     if (r.ok) inc(result.bound, r.outcome);
     else inc(result.refused, refusalKey(r.error));
   }
-  return { counts, result };
+  return { counts, result, chain: { before, after: await chainOf() } };
 }
 
 /** A count key for a refusal: codes only (the one-person reason is a code, never an attribute). */
@@ -267,9 +322,11 @@ export async function runApply(deps: {
   openBytes: (ciphertext: string, dek: Buffer) => Buffer;
   analyzer: { analyze(input: { docImage: Buffer }): Promise<{ authentic: boolean; extracted?: DocumentReading }> };
   operator: string;
+  adminSubs: string[];
+  linkage?: SubjectLinkage;
   expect: number;
   now?: number;
-}): Promise<{ counts: BackfillCounts; result: BackfillApplyCounts }> {
+}): Promise<{ counts: BackfillCounts; result: BackfillApplyCounts; chain: { before: ChainCheck; after: ChainCheck } }> {
   const { documentReaderOf, declaredDobReaderOf } = await import('./kyc-person-link.js');
   const issued: Buffer[] = [];
   const getDek = async (id: string) => {
@@ -296,6 +353,8 @@ export async function runApply(deps: {
       readDocument: scoped(documentReaderOf({ store: deps.store, getDek, analyzer: deps.analyzer, openBytes: deps.openBytes })),
       declaredDob: scoped(declaredDobReaderOf({ store: deps.store, getDek })),
       operator: deps.operator,
+      adminSubs: deps.adminSubs,
+      ...(deps.linkage ? { linkage: deps.linkage } : {}),
       expect: deps.expect,
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     });
@@ -312,13 +371,22 @@ async function main(): Promise<void> {
   const { Pool } = await import('pg');
   const pool = new Pool({ connectionString: db, max: 2 });
   try {
+    const { KycAuditLog } = await import('./kyc-audit-pg.js');
     if (!args.apply) {
+      const v = await new KycAuditLog(pool).verifyChain(); // a read
       // eslint-disable-next-line no-console
-      console.log(JSON.stringify({ mode: 'dry-run', ...(await backfillDryRun(pool)) }));
+      console.log(JSON.stringify({ mode: 'dry-run', ...(await backfillDryRun(pool)), audit_chain: { ok: v.ok, count: v.count, breaks: v.breaks } }));
       return;
     }
     const { KycCaseStore } = await import('./kyc-cases-pg.js');
-    const { KycAuditLog } = await import('./kyc-audit-pg.js');
+    const { parseAdminSubs } = await import('./aa/bundler-keys.js');
+    const { subjectLinkageOf } = await import('./kyc-subject-link.js');
+    const { PgWalletRegistry } = await import('./wallet-registry-pg.js');
+    const { PgUserStore } = await import('./auth/users-pg.js');
+    const adminSubs = parseAdminSubs(process.env.KYC_ADMIN_SUBS);
+    if (!adminSubs.some((a) => sameSubject(a, args.operator!))) {
+      throw new BackfillUsageError(`--operator must be one of the admin subjects (KYC_ADMIN_SUBS). ${USAGE}`);
+    }
     const { masterKeyFromEnv, unwrapDek, openBytes } = await import('./kyc-crypto.js');
     const { getDedupGate } = await import('./kyc-dedup-key-file.js');
     const { inferenceAnalyzersFromEnv } = await import('./kyc-inference-client.js');
@@ -326,12 +394,20 @@ async function main(): Promise<void> {
     if (!gate) throw new Error('the one-person gate is off (KYC_DEDUP_GATE=off); nothing to bind against');
     const analyzer = inferenceAnalyzersFromEnv(process.env).document;
     if (!analyzer) throw new Error('KYC_INFERENCE_URL is unset: no document analyzer to read the stored documents');
+    const store = new KycCaseStore(pool);
+    const audit = new KycAuditLog(pool);
+    // The tables this version adds exist once the server has started on it; make sure of it here.
+    await store.ensureSchema();
+    await audit.ensureSchema();
+    const linkage = subjectLinkageOf({ registry: new PgWalletRegistry(pool), users: new PgUserStore(pool) });
     // The master key exists from here on; runApply zeroes it on every exit, also a throw.
     const out = await runApply({
       pool,
-      store: new KycCaseStore(pool),
-      audit: new KycAuditLog(pool),
+      store,
+      audit,
       gate,
+      adminSubs,
+      linkage,
       master: masterKeyFromEnv(process.env),
       unwrapDek,
       openBytes,
@@ -340,7 +416,7 @@ async function main(): Promise<void> {
       expect: args.expect!,
     });
     // eslint-disable-next-line no-console
-    console.log(JSON.stringify({ mode: 'apply', ...out.counts, ...out.result }));
+    console.log(JSON.stringify({ mode: 'apply', ...out.counts, ...out.result, audit_chain_before: out.chain.before, audit_chain_after: out.chain.after }));
   } finally {
     await pool.end();
   }

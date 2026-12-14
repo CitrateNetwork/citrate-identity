@@ -95,10 +95,19 @@ tbody tr:last-child td { border-bottom:0; }
     no_document_captured: 'This case has no captured document. The member must verify again with a document. Nothing was changed.',
     reviewer_reading_disabled: 'A typed document reading is not accepted here. Nothing was changed.',
     self_adjudication_refused: 'You cannot decide your own case. Another admin has to.',
+    self_adjudication_check_unavailable: 'The check that this is not your own case could not be completed, so nothing was changed. Try again.',
+    case_rejected: 'This case was rejected. It cannot be approved afterwards; the member starts a new verification.',
+    engine_decision_required: 'The automatic checks have not decided this case yet, so there is nothing to review. The member must finish the capture. Nothing was changed.',
+    engine_never_ran: 'The automatic checks never ran on this case. The member must verify again. Nothing was changed.',
+    evidence_changed_since_decision: 'What is stored for this case changed after it was decided. The member must finish the capture again so it is checked again. Nothing was changed.',
+    face_match_required: 'The face capture was not matched to the stored document. The member must verify again. Nothing was changed.',
+    screening_hit_not_approvable: 'This case has a screening hit. It cannot be approved here.',
+    screening_not_clear: 'The screening result on record is not clear. The member must verify again. Nothing was changed.',
+    case_busy_try_again: 'This case is being updated right now. Nothing was changed; try again in a moment.',
     case_expired_reverify_required: 'This verification has expired. The member must verify again.',
     case_revoked: 'This credential was revoked and cannot be approved again.',
     one_person_gate_unavailable: 'The one-person check is not available, so nothing can be approved now.',
-    'one_person_check_refused:duplicate-person': 'Refused: this document already belongs to a verified member. A second record is never created here; the member can contest.',
+    'one_person_check_refused:duplicate-person': 'Refused: this document already belongs to a verified member. A second record is never created here. If the member believes this is wrong, they should contact support.',
   };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = (t) => { try { return new Date(t).toLocaleString(); } catch { return String(t); } };

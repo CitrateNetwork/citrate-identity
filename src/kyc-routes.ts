@@ -38,6 +38,7 @@ import { predictedWalletForAccount } from './aa/wallet-claims.js';
 import type { HandoffStore } from './handoff-store.js';
 import { randomBytes } from 'node:crypto';
 import { CAPTURE_BINDING_COOKIE } from './kyc-providers/inhouse.js';
+import { CaseBusyError } from './kyc-cases-pg.js';
 
 function toArray(h: number | string | string[] | undefined): string[] {
   if (h === undefined) return [];
@@ -387,7 +388,12 @@ export function mountKycWebhookRoute(
     let event;
     try {
       event = await kycProvider.parseWebhookEvent(raw);
-    } catch {
+    } catch (e) {
+      if (e instanceof CaseBusyError) {
+        // Nothing was written; the sender may deliver again.
+        sendJson(ctx.res, 503, { error: 'case_busy', reason: 'try again' });
+        return;
+      }
       sendJson(ctx.res, 400, { error: 'invalid_request', reason: 'unparseable_event' });
       return;
     }

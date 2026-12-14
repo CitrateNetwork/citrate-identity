@@ -15,7 +15,8 @@
  * and block that person.
  *
  * A reading typed by a reviewer is a second, weaker source. It is OFF unless
- * `KYC_REVIEWER_READING=on`, which production refuses ({@link reviewerReadingMode}); where it is
+ * `KYC_REVIEWER_READING=on` in an environment that names itself as test or development; every
+ * other environment, named or not, is production and refuses it ({@link reviewerReadingMode}); where it is
  * on it never replaces an authentic analyzer reading (both are checked together) and needs the
  * document number and issuing state. With it off, a document the analyzer cannot read means the
  * member verifies again with a readable document.
@@ -76,10 +77,28 @@ export class ReviewerReadingConfigError extends Error {
   }
 }
 
+/** The only NODE_ENV values under which the reviewer-reading opt-in is accepted. */
+const NON_PRODUCTION_NODE_ENVS: ReadonlySet<string> = new Set(['test', 'development']);
+/** The only CITRATE_ENV values (besides unset) under which it is accepted. */
+const NON_PRODUCTION_CITRATE_ENVS: ReadonlySet<string> = new Set(['', 'test', 'development']);
+
+/**
+ * True only when the environment NAMES itself as a recognised non-production one: NODE_ENV is
+ * exactly `test` or `development` (case and surrounding space ignored), and CITRATE_ENV is
+ * unset or one of the same. Anything else is production: an unset or empty NODE_ENV, a
+ * misspelt or unknown value, `staging`, and of course `production`.
+ */
+export function isRecognisedNonProduction(env: NodeJS.ProcessEnv): boolean {
+  const node = (env.NODE_ENV ?? '').trim().toLowerCase();
+  const citrate = (env.CITRATE_ENV ?? '').trim().toLowerCase();
+  return NON_PRODUCTION_NODE_ENVS.has(node) && NON_PRODUCTION_CITRATE_ENVS.has(citrate);
+}
+
 /**
  * Whether a reviewer-entered document reading is accepted. Off by default. On only with the
- * explicit `KYC_REVIEWER_READING=on` outside production. Throws when the setting holds any
- * other value, and in production (NODE_ENV or CITRATE_ENV = production) when it is on: there a
+ * explicit `KYC_REVIEWER_READING=on` in a recognised non-production environment
+ * ({@link isRecognisedNonProduction}: an allow-list, so unset or unknown means production).
+ * Throws when the setting holds any other value, and when it is on anywhere else: there a
  * person is bound only from an authentic analyzer reading over the stored document. A caller
  * that cannot stop at the throw treats it as off.
  */
@@ -90,9 +109,9 @@ export function reviewerReadingMode(env: NodeJS.ProcessEnv): 'off' | 'on' {
     throw new ReviewerReadingConfigError(`${REVIEWER_READING_OPT_IN} accepts only "on" or "off" (got another value); refusing`);
   }
   if (v !== 'on') return 'off';
-  if (env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production') {
+  if (!isRecognisedNonProduction(env)) {
     throw new ReviewerReadingConfigError(
-      `${REVIEWER_READING_OPT_IN}=on is refused in production: a person is bound only from the analyzer's reading of the stored document`,
+      `${REVIEWER_READING_OPT_IN}=on is refused in production (any environment not named test or development): a person is bound only from the analyzer's reading of the stored document`,
     );
   }
   return 'on';

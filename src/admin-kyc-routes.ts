@@ -37,6 +37,9 @@ import { openBytes } from './kyc-crypto.js';
 import { declaredDobReaderOf, documentReaderOf, parseReviewerReading, reviewerReadingMode, type DocumentReading } from './kyc-person-link.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import type { CaseStatus } from './kyc-cases-pg.js';
+import { subjectLinkageOf } from './kyc-subject-link.js';
+import { getWalletRegistry } from './identity-registry.js';
+import { getUserStore } from './auth/stores.js';
 import {
   adjudicateCase,
   type AdjudicationOnePerson,
@@ -393,7 +396,10 @@ export function mountAdminKycRoutes(provider: Provider): void {
           decision === 'verified'
             ? await adjudicationOnePerson(parsed.kind === 'reading' ? parsed.reading : undefined, store, getDek)
             : { required: false };
-        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret, onePerson });
+        // The own-case rule reads the links the service holds between subjects: the wallet
+        // registry and the user store (kyc-subject-link.ts).
+        const linkage = subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() });
+        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret, onePerson, linkage });
         if (r.ok) {
           // Deliver the decision to the unchanged /kyc/webhook entitlement path (D1)
           // so a `verified` adjudication mints the baseline entitlement claim. For a case that
