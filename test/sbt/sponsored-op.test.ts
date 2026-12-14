@@ -385,8 +385,15 @@ describe('one builder, one transport constructor', () => {
     const holders = all.filter((s) => s.text.includes('UserOpTransport') && s.file !== 'sbt/chain.ts' && s.file !== 'sbt/sponsored-op.ts');
     expect(holders.map((s) => s.file).sort()).toEqual(['attestor/registry-userop.ts', 'faucet/starter-claim.ts', 'faucet/starter-op.ts', 'sbt/attestor-mint.ts', 'sbt/attestor-op.ts']);
     for (const s of holders) {
-      for (const needle of ['.estimate(', '.send(', '{ send', ' send,', ' send }', '{ estimate', ' estimate,', ' estimate }', "['send']", "['estimate']"]) {
+      for (const needle of ['.estimate(', '.send(', "['send']", "['estimate']"]) {
         expect(s.text.includes(needle), `${s.file}: ${needle}`).toBe(false);
+      }
+      // A destructured member: the bare word `send` or `estimate` between braces or commas.
+      const dense = s.text.split(/\s+/).join('');
+      for (const member of ['send', 'estimate']) {
+        for (const form of [`{${member}}`, `{${member},`, `,${member}}`, `,${member},`, `{${member}:`, `,${member}:`]) {
+          expect(dense.includes(form), `${s.file}: ${form}`).toBe(false);
+        }
       }
     }
   });
