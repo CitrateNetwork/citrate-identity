@@ -3,7 +3,7 @@
  * chain). The chain double models what the service relies on: code and member tokens at the
  * recipient, the faucet balance, and EntryPoint 2D nonces. Keys are generated per run.
  */
-import { newDb } from 'pg-mem';
+import { DataType, newDb } from 'pg-mem';
 import { getAddress, keccak256, type Address, type Hex } from 'viem';
 
 import type { KycCase } from '../../src/kyc-cases-pg.js';
@@ -50,6 +50,30 @@ export function fromRpc(o: Record<string, unknown>): UserOp {
   };
 }
 export const hashOf = (o: Record<string, unknown>): Hex => userOpHash(fromRpc(o), ENTRY_POINT, CHAIN_ID);
+
+/**
+ * An in-memory Postgres pool. The in-memory engine has one connection and no advisory locks, so
+ * the lock function the store takes around its gates is registered as a no-op here; the statements
+ * of every transaction are recorded so a test can see the lock being asked for.
+ */
+export function memPool(): { query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>; statements: string[] } & Record<string, unknown> {
+  const db = newDb();
+  db.public.registerFunction({ name: 'pg_advisory_xact_lock', args: [DataType.bigint], returns: DataType.bool, implementation: () => true });
+  const pool = new (db.adapters.createPg().Pool)();
+  const statements: string[] = [];
+  const connect = pool.connect.bind(pool);
+  pool.connect = async () => {
+    const c = await connect();
+    const q = c.query.bind(c);
+    c.query = (text: string, params?: unknown[]) => {
+      statements.push(text);
+      return q(text, params);
+    };
+    return c;
+  };
+  pool.statements = statements;
+  return pool;
+}
 
 export class FakeStarterChain implements StarterChain {
   code = new Map<string, Hex>();
@@ -99,15 +123,21 @@ export class RecordingTransport implements UserOpTransport {
   sent: Record<string, unknown>[] = [];
   receipts = new Map<string, UserOpReceipt>();
   failSend: Error | undefined;
+  /** The bundler takes the operation and its answer never arrives. */
+  loseAnswer = false;
+  /** What the sponsor answers instead of signing. */
+  sponsorError: Error | undefined;
   wrongHash = false;
   paymaster: Address = PAYMASTER;
   /** 8 bytes, 4 of them zero. */
   stubData = '0x00ff00ff00ff00ff' as Hex;
   async sponsorStub(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
+    if (this.sponsorError) throw this.sponsorError;
     this.stubs.push({ op, ctx });
     return { paymaster: this.paymaster, paymasterData: this.stubData, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
   }
   async sponsorSign(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
+    if (this.sponsorError) throw this.sponsorError;
     this.signs.push({ op, ctx });
     return { paymaster: this.paymaster, paymasterData: `0x${'ab'.repeat(40)}` as Hex, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
   }
@@ -118,6 +148,7 @@ export class RecordingTransport implements UserOpTransport {
   async send(op: Record<string, unknown>): Promise<Hex> {
     if (this.failSend) throw this.failSend;
     this.sent.push(op);
+    if (this.loseAnswer) throw new Error('timeout');
     return this.wrongHash ? (`0x${'00'.repeat(32)}` as Hex) : hashOf(op);
   }
   async receipt(h: Hex): Promise<UserOpReceipt | null> {
@@ -141,6 +172,9 @@ export interface World {
   accounts: InMemoryPqAccountBindingStore;
   clock: { t: number };
   pause: { on: boolean };
+  /** While on, every audit append fails. */
+  auditDown: { on: boolean };
+  pool: ReturnType<typeof memPool>;
   key: ReturnType<typeof attestorKey>;
   config: StarterClaimConfig;
 }
@@ -165,9 +199,11 @@ export async function world(over: Partial<StarterClaimConfig> = {}): Promise<Wor
   const chain = new FakeStarterChain();
   chain.balances.set(FAUCET.toLowerCase(), 5_000n * SALT);
   const transport = new RecordingTransport();
-  const store = new PgStarterClaimStore(new (newDb().adapters.createPg().Pool)());
+  const pool = memPool();
+  const store = new PgStarterClaimStore(pool);
   await store.ensureSchema();
   const audit: World['audit'] = [];
+  const auditDown = { on: false };
   const cases = new Map<string, KycCase>();
   const adult = new Map<string, 'adult' | 'minor' | 'unknown'>();
   const persons = new Map<string, { personId: string; status: 'live' | 'revoked' }>();
@@ -198,11 +234,16 @@ export async function world(over: Partial<StarterClaimConfig> = {}): Promise<Wor
     chain,
     transport,
     key,
-    audit: { record: async (e) => void audit.push(e) },
+    audit: {
+      record: async (e) => {
+        if (auditDown.on) throw new Error('audit log down');
+        audit.push(e);
+      },
+    },
     paused: () => pause.on,
     now: () => clock.t,
   });
-  return { svc, chain, transport, store, audit, cases, adult, persons, accounts, clock, pause, key, config };
+  return { svc, chain, transport, store, audit, cases, adult, persons, accounts, clock, pause, auditDown, pool, key, config };
 }
 
 /** A verified adult with a live person, a bound and deployed PQAccount and a membership token. */

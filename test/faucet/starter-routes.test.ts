@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newDb } from 'pg-mem';
 import { getAddress, type Hex } from 'viem';
 
 import { AA_PERMIT_CLIENT_IDS } from '../../src/aa/aa-routes.js';
@@ -25,7 +24,7 @@ import {
 import { PgStarterClaimStore } from '../../src/faucet/starter-store-pg.js';
 import { fakeProvider, serve } from '../pq-recovery/http-harness.js';
 import { attestorKey } from '../sbt/doubles.js';
-import { AMOUNT, CHAIN_ID, ENTRY_POINT, FACTORY_DATA, FAUCET, FakeStarterChain, MEMBER_A, MEMBER_B, PAYMASTER, RecordingTransport, SALT } from './doubles.js';
+import { AMOUNT, CHAIN_ID, ENTRY_POINT, FACTORY_DATA, FAUCET, FakeStarterChain, MEMBER_A, MEMBER_B, PAYMASTER, RecordingTransport, SALT, memPool } from './doubles.js';
 
 const CLIENT = [...AA_PERMIT_CLIENT_IDS][0] as string;
 type Caller = { accountId: string; clientId: string } | null;
@@ -296,7 +295,7 @@ describe('boot: in the background, fail closed', () => {
 
 describe('the claim table', () => {
   async function store() {
-    const s = new PgStarterClaimStore(new (newDb().adapters.createPg().Pool)());
+    const s = new PgStarterClaimStore(memPool());
     await s.ensureSchema();
     return s;
   }
@@ -333,17 +332,17 @@ describe('the claim table', () => {
       await s.insertIfAbsent({ personId: p, sub: `s-${p}`, account: acct, amountWei: AMOUNT }, 10);
     }
     expect(await s.reservedTotalWei()).toBe(0n);
-    expect(await s.countReservedSince(0)).toBe(0);
-    await s.update('p1', { reservedAt: 100, status: 'submitted' }, 100);
-    await s.update('p2', { reservedAt: 200, status: 'submitted' }, 200);
+    expect(await s.countSendsSince(0)).toBe(0);
+    await s.update('p1', { reservedAt: 100, daySlotAt: 100, status: 'submitted' }, 100);
+    await s.update('p2', { reservedAt: 200, daySlotAt: 200, status: 'submitted' }, 200);
     expect(await s.reservedTotalWei()).toBe(2n * AMOUNT);
-    expect(await s.countReservedSince(150)).toBe(1);
-    expect(await s.countReservedSince(100)).toBe(2);
+    expect(await s.countSendsSince(150)).toBe(1);
+    expect(await s.countSendsSince(100)).toBe(2);
     await s.update('p2', { status: 'refused', reason: 'reverted' }, 300);
     expect(await s.reservedTotalWei()).toBe(AMOUNT);
     await s.update('p1', { status: 'refused', reason: 'executed_unconfirmed' }, 300);
     expect(await s.reservedTotalWei()).toBe(AMOUNT); // may have been paid: still counted
-    expect(await s.countReservedSince(100)).toBe(2); // the daily count is of places taken
+    expect(await s.countSendsSince(100)).toBe(2); // the daily count is of sends
   });
 
   it('records every send; resends of one hash count each time and list once', async () => {
@@ -355,13 +354,17 @@ describe('the claim table', () => {
     await s.recordSubmission(h2.toUpperCase().replace('0X', '0x') as Hex, 'p1', 300);
     await s.recordSubmission(h1, 'p2', 400);
     expect(await s.submissionsFor('p1')).toEqual([h2, h1]);
+    expect(await s.countSubmissionsFor('p1')).toBe(0); // recorded before the send; none accepted yet
+    await s.markAccepted(h1, 'p1', 100);
+    await s.markAccepted(h1, 'p1', 200);
+    await s.markAccepted(h2, 'p1', 300);
     expect(await s.countSubmissionsFor('p1')).toBe(3);
     expect(await s.countSubmissionsFor('p3')).toBe(0);
   });
 });
 
 describe('the operation builder', () => {
-  const config = { chainId: CHAIN_ID, entryPoint: ENTRY_POINT, faucet: FAUCET, faucetFactoryData: FACTORY_DATA, paymaster: PAYMASTER, signerIndex: 0 };
+  const config = { chainId: CHAIN_ID, entryPoint: ENTRY_POINT, faucet: FAUCET, faucetFactoryData: FACTORY_DATA, paymaster: PAYMASTER, signerIndex: 0, maxAmountWei: AMOUNT };
 
   it('signs nothing and sends nothing once the lane sequence has moved', async () => {
     const chain = new FakeStarterChain();
