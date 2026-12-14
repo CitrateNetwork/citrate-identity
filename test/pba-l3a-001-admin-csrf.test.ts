@@ -59,6 +59,9 @@ beforeAll(async () => {
   setKycProvider(new InhouseKycProvider({ mode: 'sandbox', store, masterKey: master, sessionSecret: 's', webhookSecret: 'wh', captureBaseUrl: `${baseUrl}/verify` }));
   setKycAuditLog(audit);
   process.env.KYC_ADMIN_SUBS = admin.address;
+  // This file tests the CSRF guard, not the one-person step (kyc-adjudication-person.test.ts):
+  // the explicit non-production opt-out keeps a verified adjudication free of the dedup gate.
+  process.env.KYC_DEDUP_GATE = 'off';
   server = createServer(oidc.callback());
   await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
   await siweLogin(baseUrl, admin, jar);
@@ -68,6 +71,7 @@ afterAll(async () => {
   setKycProvider(undefined);
   setKycAuditLog(undefined);
   delete process.env.KYC_ADMIN_SUBS;
+  delete process.env.KYC_DEDUP_GATE;
   await new Promise<void>((r) => server.close(() => r()));
 });
 

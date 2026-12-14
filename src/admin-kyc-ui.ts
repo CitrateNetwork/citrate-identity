@@ -119,8 +119,16 @@ tbody tr:last-child td { border-bottom:0; }
     const reason = decision === 'rejected' ? (prompt('Reason for rejection?') || 'rejected by admin') : 'approved by admin';
     b.disabled = true;
     try {
-      const r = await fetch('/admin/kyc/adjudicate', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify({ caseId, decision, reason }) });
-      const j = await r.json();
+      const post = (extra) => fetch('/admin/kyc/adjudicate', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify(Object.assign({ caseId, decision, reason }, extra)) });
+      let r = await post({});
+      let j = await r.json();
+      // TOK1B I1-2: the analyzer could not read the document. The reviewer reads name and date of
+      // birth OFF THE DOCUMENT (never what the applicant typed) and approves again. Not stored here.
+      if (!r.ok && decision === 'verified' && (j.error === 'document_reading_required' || j.error === 'adult_check_not_passed')) {
+        const name = prompt('Full name exactly as printed on the document:');
+        const dob = name ? prompt('Date of birth on the document (YYYY-MM-DD):') : null;
+        if (name && dob) { r = await post({ documentReading: { name, dob } }); j = await r.json(); }
+      }
       if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
       load();
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }

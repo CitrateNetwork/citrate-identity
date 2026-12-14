@@ -9,7 +9,8 @@
  * Routes (all under /admin/kyc):
  *   GET  /cases?status=            list case metadata (no ciphertext)
  *   GET  /case?caseId=             one case's metadata + evidence metadata (audited)
- *   POST /adjudicate               {caseId, decision, reason} approve/reject a review
+ *   POST /adjudicate               {caseId, decision, reason, documentReading?} approve/reject a review
+ *                                  (verified: binds the one-person record, TOK1B I1-2)
  *   POST /unlock/request           {caseId, reason} dual-control step 1
  *   POST /unlock/approve           {unlockId} dual-control step 2 → decrypt once
  *   POST /delete                   {sub} delete/tombstone a user (D3)
@@ -27,10 +28,15 @@ import { renderAdminKycUI } from './admin-kyc-ui.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DEV_DEFAULT_COOKIE_KEY, ISSUER_URL } from './config.js';
 import { getKycAuditLog } from './kyc-audit-pg.js';
+import { dedupGateMode, getDedupGate } from './kyc-dedup-key-file.js';
+import { inferenceAnalyzersFromEnv } from './kyc-inference-client.js';
+import { openBytes } from './kyc-crypto.js';
+import { documentReaderOf, parseDocumentReading } from './kyc-person-link.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import type { CaseStatus } from './kyc-cases-pg.js';
 import {
   adjudicateCase,
+  type AdjudicationOnePerson,
   approveUnlock,
   approveDsar,
   deleteUser,
@@ -134,6 +140,40 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown> |
   });
 }
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+
+/**
+ * The one-person inputs for a `verified` adjudication (TOK1B I1-2). The gate is required unless
+ * explicitly off outside production (kyc-dedup-key-file.ts dedupGateMode); a required gate that
+ * cannot be built is passed as absent, so the adjudication is refused (fail closed). The reading
+ * is the reviewer's (`documentReading` in the body) or, failing that, the engine's document
+ * analyzer over the stored document.
+ */
+async function adjudicationOnePerson(
+  rawReading: unknown,
+  store: InhouseKycProvider['caseStore'],
+  getDek: (caseId: string) => Promise<Buffer | null>,
+): Promise<AdjudicationOnePerson> {
+  let required = true;
+  try {
+    required = dedupGateMode(process.env) === 'required';
+  } catch {
+    required = true;
+  }
+  let gate: AdjudicationOnePerson['gate'];
+  try {
+    gate = await getDedupGate();
+  } catch {
+    gate = undefined;
+  }
+  const analyzer = inferenceAnalyzersFromEnv(process.env).document;
+  const reading = parseDocumentReading(rawReading);
+  return {
+    required,
+    ...(gate ? { gate } : {}),
+    ...(reading ? { reading } : {}),
+    ...(analyzer ? { readDocument: documentReaderOf({ store, getDek, analyzer, openBytes }) } : {}),
+  };
+}
 
 /** POST a signed decision to the local /kyc/webhook — the unchanged entitlement path. */
 async function deliverDecision(signed: { body: Buffer; headers: Record<string, string> }): Promise<boolean> {
@@ -332,7 +372,10 @@ export function mountAdminKycRoutes(provider: Provider): void {
         if (!caseId || (decision !== 'verified' && decision !== 'rejected')) {
           return sendJson(ctx.res, 400, { error: 'caseId + decision(verified|rejected) required' });
         }
-        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret });
+        // TOK1B I1-2: a `verified` adjudication binds the case to its deduplicated person through
+        // the engine's one-person path, or is refused. Never logged: the reading is PII.
+        const onePerson = decision === 'verified' ? await adjudicationOnePerson(body['documentReading'], store, getDek) : undefined;
+        const r = await adjudicateCase(store, audit, { actor, caseId, decision, reason, webhookSecret, ...(onePerson ? { onePerson } : {}) });
         if (r.ok) {
           // Deliver the decision to the unchanged /kyc/webhook entitlement path (D1)
           // so a `verified` adjudication mints the baseline entitlement claim.

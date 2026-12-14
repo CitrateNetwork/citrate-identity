@@ -24,7 +24,8 @@ import { createHmac } from 'node:crypto';
 import type { KycCaseStore } from './kyc-cases-pg.js';
 import { openBytes, openField } from './kyc-crypto.js';
 import type { SanctionsScreener, ScreeningResult } from './kyc-screening.js';
-import type { DedupAttributes, DedupGate, DedupRefusal } from './kyc-dedup.js';
+import type { DedupGate } from './kyc-dedup.js';
+import { linkCaseToPerson, type DocumentReading, type HolderInputs, type OnePersonOutcome } from './kyc-person-link.js';
 import { sendKycReviewNeededEmail } from './kyc-mailer.js';
 import { adultCheck, type AdultResult } from './kyc-adult.js';
 
@@ -37,16 +38,7 @@ export interface LivenessResult {
 }
 export interface DocumentResult {
   authentic: boolean;
-  extracted?: {
-    name?: string;
-    dob?: string;
-    docNumber?: string;
-    nationality?: string;
-    /** Issuing state of the document (MRZ issuing state). Binds the document number. */
-    issuingCountry?: string;
-    /** A national identity number read from the document, with its issuing country. */
-    nationalId?: { country: string; number: string };
-  };
+  extracted?: DocumentReading;
   reason?: string;
   requiresReview?: boolean;
 }
@@ -76,7 +68,7 @@ export interface EngineResult {
    * One-person check (TOK1B I1-2), present when a dedup gate is configured. Never carries
    * attributes; `personId` is internal and is not returned here.
    */
-  dedup?: { outcome: 'new-person' | 'renewal' | 'refused' | 'already-bound'; reason?: DedupRefusal | 'dedup-unavailable' };
+  dedup?: OnePersonOutcome;
   /** Signed decision event for POST /kyc/webhook (the unchanged entitlement path). */
   signedWebhook: { body: Buffer; headers: Record<string, string> };
 }
@@ -105,28 +97,7 @@ export interface VerificationEngineDeps {
 }
 
 /** Holder inputs for the SBT path. Absent today (the in-app prover is ID-S3). */
-export interface RunCaseOptions {
-  holderCommitment?: string;
-  continuityProof?: string;
-}
-
-/**
- * Dedup attributes come ONLY from what the document analyzer read off the document, never
- * from the applicant's self-declared identity: binding self-declared values would let an
- * applicant pre-claim someone else's name and date of birth and block that person.
- */
-function dedupAttributesOf(document: DocumentResult | undefined): DedupAttributes[] {
-  const x = document?.extracted;
-  if (!x) return [];
-  return [
-    {
-      name: x.name,
-      dob: x.dob,
-      nationalId: x.nationalId,
-      document: x.docNumber && x.issuingCountry ? { country: x.issuingCountry, number: x.docNumber } : undefined,
-    },
-  ];
-}
+export type RunCaseOptions = HolderInputs;
 
 const DECISION_TO_KIND: Record<EngineDecision, 'verified' | 'rejected' | 'pending'> = {
   verified: 'verified',
@@ -146,41 +117,6 @@ export class VerificationEngine {
       // still propagates (the case stays pending for review, as before).
       await this.deps.store.destroyBiometricsForCase(caseId, now).catch(() => 0);
       throw err;
-    }
-  }
-
-  /**
-   * TOK1B I1-2. Never throws: a gate failure (secret store, index) is a refusal
-   * (`dedup-unavailable`). Idempotent per case: a case already bound to a person is admitted
-   * again for that person (or refused if the person was revoked), never re-checked against
-   * its own binding.
-   */
-  private async onePersonCheck(
-    gate: DedupGate,
-    caseId: string,
-    document: DocumentResult | undefined,
-    opts: RunCaseOptions,
-    now: number,
-  ): Promise<NonNullable<EngineResult['dedup']>> {
-    try {
-      const bound = await gate.caseBinding(caseId);
-      let v = await gate.check({
-        documents: dedupAttributesOf(document),
-        newCommitment: opts.holderCommitment,
-        continuityProof: opts.continuityProof,
-      });
-      if (bound) {
-        if (bound.status !== 'live') return { outcome: 'refused', reason: 'person-revoked' };
-        // The documents of this run must lead to the bound person and to no one else.
-        return v.personId === bound.personId && (v.reason === 'duplicate-person' || v.outcome !== 'refused')
-          ? { outcome: 'already-bound' }
-          : { outcome: 'refused', reason: 'conflicting-records' };
-      }
-      // Bind only a would-be `verified`. The primary key decides a race with a concurrent case.
-      if (v.outcome !== 'refused') v = await gate.commit(v, now, caseId);
-      return { outcome: v.outcome, reason: v.reason };
-    } catch {
-      return { outcome: 'refused', reason: 'dedup-unavailable' };
     }
   }
 
@@ -252,7 +188,7 @@ export class VerificationEngine {
     // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
     let dedup: EngineResult['dedup'];
     if (decision === 'verified' && this.deps.dedup) {
-      dedup = await this.onePersonCheck(this.deps.dedup, caseId, document, opts, now);
+      dedup = await linkCaseToPerson(this.deps.dedup, caseId, document?.extracted, opts, now);
       if (dedup.outcome === 'refused') {
         decision = 'needs-review';
         // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
