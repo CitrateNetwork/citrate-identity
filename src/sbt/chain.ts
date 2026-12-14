@@ -210,6 +210,56 @@ export interface UserOpTransport {
   receipt(opHash: Hex): Promise<UserOpReceipt | null>;
 }
 
+/**
+ * The JSON-RPC error code of a receipt read the bundler answers without a receipt. Its message
+ * starts with one word: `bundle_refused`, `op_dropped` or `op_unknown`.
+ */
+export const RECEIPT_NO_RECEIPT_CODE = -32004;
+
+/**
+ * What one receipt read says about an operation. Only `included` is an outcome; none of the
+ * others is a failure or a success of the operation.
+ *   included   the operation executed: its outcome and transaction
+ *   waiting    no answer yet (null): with the bundler, or mined and not visible yet
+ *   held       `bundle_refused`: a send was refused and the bundler still holds the operation
+ *   dropped    `op_dropped`: the operation left the bundler, which will not send it again
+ *   no_record  `op_unknown`, or a word this service does not know: the bundler has no record of
+ *              the hash (its record does not outlive a restart). The operation may still have
+ *              executed, or may never execute; the chain decides.
+ */
+export type ReceiptReading =
+  | { kind: 'included'; success: boolean; txHash: Hex }
+  | { kind: 'waiting' }
+  | { kind: 'held' }
+  | { kind: 'dropped' }
+  | { kind: 'no_record' };
+
+const NO_RECEIPT_WORD = /^(?:eth_getUserOperationReceipt: )?(bundle_refused|op_dropped|op_unknown)(?![0-9A-Za-z_])/;
+
+/**
+ * Reads the receipt of one operation, with one meaning for each answer (every caller that acts
+ * on a receipt reads it here). The first word of a no-receipt answer decides; without a known
+ * word the answer's `data` does; with neither it is `no_record`. Any other error is thrown as it
+ * came: a failed read is never an answer.
+ */
+export async function readReceipt(transport: Pick<UserOpTransport, 'receipt'>, opHash: Hex): Promise<ReceiptReading> {
+  let rc: UserOpReceipt | null;
+  try {
+    rc = await transport.receipt(opHash);
+  } catch (e) {
+    if (!(e instanceof RpcError) || e.code !== RECEIPT_NO_RECEIPT_CODE) throw e;
+    const word = NO_RECEIPT_WORD.exec(e.message)?.[1];
+    if (word === 'bundle_refused') return { kind: 'held' };
+    if (word === 'op_dropped') return { kind: 'dropped' };
+    if (word === undefined && typeof e.data === 'object' && e.data !== null) {
+      const d = e.data as { dropped?: unknown; known?: unknown };
+      if (d.dropped === true && d.known === true) return { kind: 'dropped' };
+    }
+    return { kind: 'no_record' };
+  }
+  return rc ? { kind: 'included', success: rc.success, txHash: rc.txHash } : { kind: 'waiting' };
+}
+
 const big = (x: unknown, what: string): bigint => {
   if (typeof x !== 'string' || !/^0x[0-9a-fA-F]{1,64}$/.test(x)) throw new RpcError(-32000, `${what} is not a quantity`);
   return BigInt(x);
