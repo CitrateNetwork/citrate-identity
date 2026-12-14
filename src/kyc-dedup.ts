@@ -281,6 +281,11 @@ const SCHEMA = [
 export class DedupIndex {
   constructor(private readonly pool: PgLike) {}
 
+  /** This index over another connection (the session of a case-lock transaction). */
+  on(q: PgLike): DedupIndex {
+    return new DedupIndex(q);
+  }
+
   async ensureSchema(): Promise<void> {
     for (const sql of SCHEMA) await this.pool.query(sql);
   }
@@ -412,12 +417,18 @@ export class DedupIndex {
     ]);
   }
 
-  /** Record which person a verified case was bound to (the SBT credential export needs it). */
-  async linkCase(caseId: string, personId: string, now: number): Promise<void> {
+  /**
+   * Record which person a verified case was bound to (the SBT credential export needs it).
+   * A case has one link, and the first one stays: returns the person the case is linked to
+   * after this call, which is `personId` only when this call's link is the one that holds.
+   */
+  async linkCase(caseId: string, personId: string, now: number): Promise<string> {
     await this.pool.query(
       'INSERT INTO kyc_dedup_case_links (case_id, person_id, created_at) VALUES ($1, $2, $3) ON CONFLICT (case_id) DO NOTHING',
       [caseId, personId, now],
     );
+    // The primary key decides; read back the holder instead of trusting the insert.
+    return (await this.personForCase(caseId)) ?? personId;
   }
 
   async personForCase(caseId: string): Promise<string | null> {
@@ -475,6 +486,16 @@ export class DedupGate {
       continuity?: RenewalContinuityVerifier;
     },
   ) {}
+
+  /** This gate over another connection (the session of a case-lock transaction). Same key. */
+  on(q: PgLike): DedupGate {
+    return new DedupGate({ ...this.deps, index: this.deps.index.on(q) });
+  }
+
+  /** Whether the person holds a name and date-of-birth tag (every completed binding does). */
+  async holdsNameDob(personId: string): Promise<boolean> {
+    return (await this.deps.index.personKinds(personId)).has('name_dob');
+  }
 
   /** The person a case was already bound to, with that person's status, or null. */
   async caseBinding(caseId: string): Promise<{ personId: string; status: DedupPerson['status'] } | null> {
@@ -546,6 +567,11 @@ export class DedupGate {
   async commit(v: DedupVerdict, now: number, caseId?: string): Promise<DedupVerdict> {
     const { index } = this.deps;
     if (v.outcome === 'refused') return v;
+    if (caseId && v.outcome === 'renewal' && v.personId) {
+      // A case linked to someone else is never renewed into this person.
+      const linked = await index.personForCase(caseId);
+      if (linked && linked !== v.personId) return { ...v, outcome: 'refused', reason: 'conflicting-records' };
+    }
     const bound = await this.bind(v, now, caseId);
     if (caseId && bound.outcome === 'renewal' && bound.personId) await index.linkCase(caseId, bound.personId, now);
     return bound;
@@ -576,7 +602,11 @@ export class DedupGate {
     // Link the case BEFORE binding tags: if a later write fails, a re-run finds the case's own
     // person instead of refusing the case against an orphaned binding. A lost race erases the
     // person and, with it, this link.
-    if (caseId) await index.linkCase(caseId, personId, now);
+    if (caseId && (await index.linkCase(caseId, personId, now)) !== personId) {
+      // The case is linked to another person already: this bind lost. Nothing of it stays.
+      await index.erasePerson(personId);
+      return { ...v, outcome: 'refused', reason: 'conflicting-records' };
+    }
     const { taken } = await index.bindTags(personId, v.tags, now);
     if (taken.length > 0) {
       const owner = (await index.lookup(taken)).values().next().value as string | undefined;
