@@ -237,7 +237,8 @@ describe('the sponsored UserOp the attestor account sends', () => {
     expect(op.paymaster).toBe(PAYMASTER);
     expect(op.paymasterData).toBe(`0x${'ab'.repeat(40)}`);
     expect(op.callGasLimit).toBe(240_000n);
-    expect(op.verificationGasLimit).toBe(480_000n);
+    // Margins of the shared builder (`sponsored-op.ts`): call +20 %, verification +30 %.
+    expect(op.verificationGasLimit).toBe(520_000n);
     const signedOver = fromRpc(w.transport.signs[0]?.op as Record<string, unknown>);
     expect(signedOver.callGasLimit).toBe(op.callGasLimit);
     // The sponsor gets the attestor account's creation calldata as its origin proof.

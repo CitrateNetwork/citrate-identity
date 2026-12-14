@@ -65,6 +65,16 @@ export const MODE_ATTESTOR = 2;
 /** AttestorRegistry.SCOPE_KYC_INDIVIDUAL. */
 export const SCOPE_KYC_INDIVIDUAL = 1;
 
+/**
+ * The fee fields of every sponsored operation identity sends: the node's gas price for both, as
+ * the member app does (citrate-core `pq_member_account`). One source, so the sponsor's fee
+ * ceiling for a service account is compared with one predictable number.
+ */
+export async function networkFees(client: { getGasPrice(): Promise<bigint> }): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
+  const p = await client.getGasPrice();
+  return { maxFeePerGas: p, maxPriorityFeePerGas: p };
+}
+
 export interface SbtChain {
   membershipMode(): Promise<number>;
   isSealed(): Promise<boolean>;
@@ -96,10 +106,7 @@ export function viemSbtChain(client: PublicClient, addrs: { sbt: Address; entryP
     ownerOf: async (id) => getAddress(await read<Address>('ownerOf', [id])),
     balanceOf: (a) => read<bigint>('balanceOf', [a]),
     getNonce: (sender, key) => client.readContract({ address: ep, abi: ENTRY_POINT_ABI, functionName: 'getNonce', args: [sender, key] }),
-    async fees() {
-      const f = await client.estimateFeesPerGas();
-      return { maxFeePerGas: f.maxFeePerGas ?? 0n, maxPriorityFeePerGas: f.maxPriorityFeePerGas ?? 0n };
-    },
+    fees: () => networkFees(client),
     async attestorAccount(account) {
       const r = (fn: 'signers' | 'signerCosigners' | 'threshold' | 'mode') =>
         client.readContract({ address: account, abi: ACCOUNT_ABI, functionName: fn } as never);
@@ -133,6 +140,8 @@ export class RpcError extends Error {
   constructor(
     readonly code: number,
     message: string,
+    /** The `data` member of a JSON-RPC error answer, when the peer sent one. */
+    readonly data?: unknown,
   ) {
     super(message);
     this.name = 'RpcError';
@@ -166,8 +175,10 @@ export function jsonRpc(url: string, opts: { timeoutMs?: number; fetchImpl?: typ
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
     });
     if (!res.ok) throw new RpcError(-32000, `${method}: HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
-    if (body.error) throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`);
+    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
+    if (body.error) {
+      throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`, body.error.data);
+    }
     return body.result;
   };
 }

@@ -43,8 +43,9 @@ import type { RedisLike } from '../redis.js';
 import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from './attestor-key.js';
 import { AttestorMintService, MintRefused, type AttestorMintConfig } from './attestor-mint.js';
-import { MODE_ATTESTOR, checkRpcUrl, jsonRpc, rpcUserOpTransport, viemSbtChain } from './chain.js';
+import { MODE_ATTESTOR, checkRpcUrl, viemSbtChain } from './chain.js';
 import { PgMintStore } from './mint-store-pg.js';
+import { serviceOpTransport } from './sponsored-op.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -226,7 +227,13 @@ export async function mountSbtMintFromEnv(
       accounts: await PgPqAccountBindingStore.connect(db),
       store,
       chain,
-      transport: rpcUserOpTransport({ bundler: jsonRpc(m.bundlerUrl), sponsor: jsonRpc(m.sponsorUrl), entryPoint: m.entryPoint, chainId: pq.chainId }),
+      transport: serviceOpTransport({
+        bundlerUrl: m.bundlerUrl,
+        sponsorUrl: m.sponsorUrl,
+        entryPoint: m.entryPoint,
+        chainId: pq.chainId,
+        senderFactoryData: m.attestorFactoryData,
+      }),
       key,
       audit,
     });

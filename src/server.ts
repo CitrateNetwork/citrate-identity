@@ -21,6 +21,7 @@ import {
 import { initKycProviderFromEnv } from './kyc-providers/index.js';
 import { mountVerifyRoutes } from './verify-routes.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
+import { reviewerReadingMode } from './kyc-person-link.js';
 import { mountAdminKycRoutes } from './admin-kyc-routes.js';
 import { mountLogoutRoutes } from './logout-routes.js';
 import { mountAccountRoute } from './account-routes.js';
@@ -33,6 +34,7 @@ import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
+import { mountStarterClaimFromEnv } from './faucet/starter-routes.js';
 import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
 import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
@@ -586,6 +588,17 @@ export async function createProvider(
     });
   }
 
+  // A reviewer-entered document reading (KYC_REVIEWER_READING=on) is refused in production and
+  // stays off; a refused or malformed setting is reported here so it is seen at boot.
+  if (process.env.KYC_PROVIDER?.trim() === 'inhouse') {
+    try {
+      reviewerReadingMode(process.env);
+    } catch (e: unknown) {
+      // eslint-disable-next-line no-console
+      console.error(`[kyc] ${e instanceof Error ? e.message : 'KYC_REVIEWER_READING refused'}; reviewer-entered readings stay off`);
+    }
+  }
+
   // VERI-S4: admin/compliance dashboard routes (/admin/kyc/*), gated by the
   // KYC_ADMIN_SUBS session-subject allowlist. Case review, dual-control subpoena
   // unlock, delete-user, DSAR, and the immutable audit log. Inhouse-only.
@@ -656,6 +669,12 @@ export async function createProvider(
   // KYC is expired; it asks GET /membership/kyc-status (service secret, the same KYC person gate
   // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
   await mountMembershipKycStatusFromEnv(provider, process.env);
+
+  // Owner decision D1 (2026-12-14): starter SALT for testing the network (/faucet/starter), one
+  // claim per verified person, sent from the faucet's own PQAccount as a sponsored UserOp. Off
+  // unless FAUCET_STARTER=on with every limit set; answers 503 otherwise. Never awaits the chain:
+  // the boot checks run in the background.
+  mountStarterClaimFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
 
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env

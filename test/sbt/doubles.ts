@@ -114,20 +114,27 @@ export class FakeSbtChain implements SbtChain {
 export class RecordingTransport implements UserOpTransport {
   stubs: { op: Record<string, unknown>; ctx: unknown }[] = [];
   signs: { op: Record<string, unknown>; ctx: unknown }[] = [];
+  estimates: Record<string, unknown>[] = [];
   sent: Record<string, unknown>[] = [];
   receipts = new Map<string, UserOpReceipt>();
   failSend: Error | undefined;
   wrongHash = false;
+  paymaster: Address = PAYMASTER;
+  pmVerificationGas = 150_000n;
+  pmPostOpGas = 0n;
+  /** 8 bytes, 4 of them zero (the real sponsor's stub is hex, mostly zero). */
+  stubData = '0x00ff00ff00ff00ff' as Hex;
   constructor(private readonly hashOf: (op: Record<string, unknown>) => Hex) {}
   async sponsorStub(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
     this.stubs.push({ op, ctx });
-    return { paymaster: PAYMASTER, paymasterData: '0xstub' as Hex, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
+    return { paymaster: this.paymaster, paymasterData: this.stubData, paymasterVerificationGasLimit: this.pmVerificationGas, paymasterPostOpGasLimit: this.pmPostOpGas };
   }
   async sponsorSign(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
     this.signs.push({ op, ctx });
-    return { paymaster: PAYMASTER, paymasterData: `0x${'ab'.repeat(40)}` as Hex, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
+    return { paymaster: this.paymaster, paymasterData: `0x${'ab'.repeat(40)}` as Hex, paymasterVerificationGasLimit: this.pmVerificationGas, paymasterPostOpGasLimit: this.pmPostOpGas };
   }
-  async estimate(): Promise<GasEstimate> {
+  async estimate(op: Record<string, unknown>): Promise<GasEstimate> {
+    this.estimates.push(op);
     return { callGasLimit: 200_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
   }
   async send(op: Record<string, unknown>): Promise<Hex> {
