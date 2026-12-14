@@ -131,6 +131,11 @@ export class RecordingTransport implements UserOpTransport {
   estimates: Record<string, unknown>[] = [];
   sent: Record<string, unknown>[] = [];
   receipts = new Map<string, UserOpReceipt>();
+  /** What the bundler answers to a receipt read of one hash, or of every hash, instead of a receipt or null. */
+  receiptErrors = new Map<string, Error>();
+  receiptError: Error | undefined;
+  /** Every hash a receipt was asked for, in order. */
+  receiptReads: Hex[] = [];
   failSend: Error | undefined;
   /** The bundler takes the operation and its answer never arrives. */
   loseAnswer = false;
@@ -161,6 +166,9 @@ export class RecordingTransport implements UserOpTransport {
     return this.wrongHash ? (`0x${'00'.repeat(32)}` as Hex) : hashOf(op);
   }
   async receipt(h: Hex): Promise<UserOpReceipt | null> {
+    this.receiptReads.push(h);
+    const e = this.receiptErrors.get(h.toLowerCase()) ?? this.receiptError;
+    if (e) throw e;
     return this.receipts.get(h.toLowerCase()) ?? null;
   }
   land(h: Hex, success = true, txHash: Hex = keccak256(h)) {

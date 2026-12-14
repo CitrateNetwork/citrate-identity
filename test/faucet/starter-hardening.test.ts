@@ -18,7 +18,7 @@ import { MAX_AMOUNT_WEI } from '../../src/faucet/starter-claim.js';
 import { buildStarterOp, starterCallData, starterLaneKey } from '../../src/faucet/starter-op.js';
 import { checkFaucetAccount, checkPauseFolder, parseStarterEnv, pauseSwitch } from '../../src/faucet/starter-routes.js';
 import { PgStarterClaimStore } from '../../src/faucet/starter-store-pg.js';
-import { attestorKey } from '../sbt/doubles.js';
+import { attestorKey, bundlerNoReceipt } from '../sbt/doubles.js';
 import {
   AMOUNT,
   CHAIN_ID,
@@ -637,5 +637,133 @@ describe('a claim closed for a member-side reason answers the member-side state 
     w.chain.use(FAUCET, starterLaneKey('p_alice'));
     w.clock.t += 30_000;
     expect(await w.svc.request('alice')).toMatchObject({ state: 'refused', reason: 'reverted' });
+  });
+});
+
+describe('a receipt read the bundler answers without a receipt', () => {
+  const NEW_FEE = async () => ({ maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
+  /** A claim with two recorded operations on the same lane sequence (the second after the resend window). */
+  const twice = async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A);
+    await w.svc.request('alice');
+    w.chain.fees = NEW_FEE;
+    w.clock.t += 11 * 60_000;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(2);
+    const [first, second] = [sentHash(w, 0), sentHash(w, 1)];
+    expect(second).not.toBe(first);
+    expect(w.transport.sent[1]?.nonce).toBe(w.transport.sent[0]?.nonce);
+    // The store hands the latest recorded hash over first.
+    expect(await w.store.submissionsFor('p_alice')).toEqual([second.toLowerCase(), first.toLowerCase()]);
+    return { w, first, second };
+  };
+  const signed = (w: World) => ({ sent: w.transport.sent.length, signs: w.transport.signs.length, stubs: w.transport.stubs.length });
+
+  for (const word of ['op_unknown', 'op_dropped', 'bundle_refused', 'op_something_new']) {
+    it(`${word} for one recorded operation does not hide the receipt of another: the claim is recorded as sent`, async () => {
+      const { w, first, second } = await twice();
+      const before = signed(w);
+      w.transport.receiptErrors.set(second.toLowerCase(), bundlerNoReceipt(word));
+      const tx = w.transport.land(first);
+      w.chain.use(FAUCET, starterLaneKey('p_alice'));
+      w.clock.t += 30_000;
+      await w.svc.processDue();
+      expect(await w.svc.status('alice')).toEqual({ state: 'sent', amountWei: AMOUNT.toString(), account: MEMBER_A, userOpHash: first, txHash: tx });
+      expect(actions(w).at(-1)).toBe('faucet.starter.sent');
+      expect(signed(w)).toEqual(before);
+    });
+  }
+
+  it('the receipt is found whichever recorded operation the bundler has no record of', async () => {
+    const { w, first, second } = await twice();
+    w.transport.receiptErrors.set(first.toLowerCase(), bundlerNoReceipt('op_unknown'));
+    const tx = w.transport.land(second);
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'sent', userOpHash: second, txHash: tx });
+    expect(w.transport.sent).toHaveLength(2);
+  });
+
+  it('a reverted receipt behind a no-record answer closes the claim for review as before', async () => {
+    const { w, first, second } = await twice();
+    w.transport.receiptErrors.set(second.toLowerCase(), bundlerNoReceipt('op_dropped'));
+    w.transport.land(first, false);
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'refused', reason: 'reverted', userOpHash: first });
+    expect(w.transport.sent).toHaveLength(2);
+  });
+
+  it('no record of any recorded operation is not a payment and not a failure: the claim waits, closes for review, and nothing is sent', async () => {
+    const { w, first } = await twice();
+    const before = signed(w);
+    w.transport.receiptError = bundlerNoReceipt('op_unknown');
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    const waiting = await w.store.get('p_alice');
+    expect(waiting).toMatchObject({ status: 'submitted', attempts: 2, nextAttemptAt: w.clock.t + 30_000 });
+    expect(waiting?.reason).toBeUndefined();
+    expect(w.transport.receiptReads).toHaveLength(2); // every recorded operation was asked for
+    w.clock.t += HOUR;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'refused', reason: 'executed_unconfirmed' });
+    expect(signed(w)).toEqual(before);
+    // The first operation's receipt shows up later (the bundler found its event): recorded as sent.
+    w.transport.receiptError = undefined;
+    w.transport.receiptErrors.set(sentHash(w, 1).toLowerCase(), bundlerNoReceipt('op_unknown'));
+    const tx = w.transport.land(first);
+    w.clock.t += HOUR + 1;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'sent', userOpHash: first, txHash: tx });
+    expect(signed(w)).toEqual(before);
+  });
+
+  it('a no-record answer never leads to a send: receipts are not read while the lane is at sequence 0, and nothing is signed once it has moved', async () => {
+    const w = await world();
+    await member(w, 'alice', MEMBER_A);
+    await w.svc.request('alice');
+    const before = signed(w);
+    expect(before.sent).toBe(1);
+    w.transport.receiptError = bundlerNoReceipt('op_dropped');
+    w.clock.t += 5 * 60_000;
+    await w.svc.processDue();
+    expect(w.transport.sent).toHaveLength(1); // inside the resend window, whatever the bundler says
+    expect(w.transport.receiptReads).toHaveLength(0);
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    for (let i = 0; i < 6; i++) {
+      w.clock.t += 11 * 60_000;
+      await w.svc.processDue();
+      await dueNow(w);
+    }
+    expect(signed(w)).toEqual(before);
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'refused', reason: 'executed_unconfirmed' });
+  });
+
+  it('a bundler that answers null for an operation it does not hold keeps working', async () => {
+    const { w, first } = await twice();
+    const tx = w.transport.land(first); // the latest recorded hash reads null, the earlier one has the receipt
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'sent', userOpHash: first, txHash: tx });
+  });
+
+  it('any other bundler error on the read is still a failure of that step: nothing settles until the read works', async () => {
+    const { w, first, second } = await twice();
+    w.transport.receiptErrors.set(second.toLowerCase(), new RpcError(-32603, 'eth_getUserOperationReceipt: internal error: op_unknown'));
+    w.transport.land(first);
+    w.chain.use(FAUCET, starterLaneKey('p_alice'));
+    w.clock.t += 30_000;
+    await w.svc.processDue();
+    expect(await w.store.get('p_alice')).toMatchObject({ status: 'submitted', reason: 'transient: RpcError' });
+    w.transport.receiptErrors.clear();
+    await dueNow(w);
+    await w.svc.processDue();
+    expect(await w.svc.status('alice')).toMatchObject({ state: 'sent', userOpHash: first });
+    expect(w.transport.sent).toHaveLength(2);
   });
 });
