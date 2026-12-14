@@ -1,23 +1,28 @@
 /**
- * VERI capture UI (VERI-S2 + branding pass) — a self-contained 3-step identity-capture
+ * VERI capture UI (VERI-S2 + branding pass): a self-contained 3-step identity-capture
  * page served by `/verify`. Server-rendered shell + vanilla JS; no build step, so it
  * drops straight into the koa authority the way the Account Hub / branded login do.
  *
  * The JS reads `?session=` (the capture token), fetches the case DEK from `/verify/dek`,
  * and **encrypts every artifact in the browser with WebCrypto (AES-256-GCM) before
- * upload** — producing the exact envelope byte layout `[ver|iv|tag|ct]` that
+ * upload**, producing the exact envelope byte layout `[ver|iv|tag|ct]` that
  * `kyc-crypto.ts` decrypts, so the server only ever receives ciphertext
  * (ADR-2026-07-01-kyc-data-controller-reversal, D2).
  *
- * Branding: Citrate warm-paper light theme, evergreen trust header, citric-green accent,
- * self-hosted Space Grotesk / Geist / Geist Mono (`/fonts/*`, no CDN) — matching the
- * branded SIWE login page (`siwe-routes.ts`).
+ * Steps: (1) BIPA/terms consent + structured identity; (2) ID photo; (3) face photo.
  *
- * Steps: (1) BIPA/terms consent + structured identity (name, DOB, address w/ state +
- * country dropdowns, nationality); (2) document photo; (3) liveness selfie. The phone
- * hand-off renders a self-hosted QR (no third-party service → the capability token never
- * leaves our origin). The OCR/MRZ + liveness PAD/match run in the VERI-S3 engine on the
- * uploaded ciphertext, not here.
+ * THE PERSON TAKES EVERY PHOTO (owner report 2026-12-14). There is no automatic shutter:
+ * the sharpness check on the ID frame is guidance only (the green frame), and the face
+ * photo is not taken on a timer. Each photo is shown back with "Use this photo" and
+ * "Retake". Nothing is encrypted or uploaded until "Use this photo"; "Retake" releases
+ * the discarded image on the device (object URL revoked, canvas wiped) and can be
+ * repeated. A second upload for the same step replaces the first on the server
+ * (`verify-routes.ts`, POST /verify/evidence).
+ *
+ * The page never decided liveness: the presentation-attack and 1:1 match checks run in
+ * the engine on the uploaded ciphertext (`kyc-engine.ts`), and are unchanged.
+ *
+ * Tested by `test/verify-ui-capture.test.ts`, which runs this inline script as served.
  */
 
 import { COUNTRIES, US_STATES, renderOptions } from './verify-geo.js';
@@ -28,7 +33,7 @@ export function renderCaptureUI(): string {
 <html lang="en" data-theme="light"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0f2a1a">
-<title>Verify your identity — Citrate</title>
+<title>Verify your identity | Citrate</title>
 <style>
 @font-face { font-family:'Geist'; src:url('/fonts/Geist-Regular.woff2') format('woff2'); font-weight:400; font-style:normal; font-display:swap; }
 @font-face { font-family:'Geist'; src:url('/fonts/Geist-Medium.woff2') format('woff2'); font-weight:500; font-style:normal; font-display:swap; }
@@ -68,6 +73,8 @@ label { display:block; margin:.7rem 0 .25rem; font-family:var(--font-mono); font
 input[type=text],input[type=date],select { width:100%; height:40px; padding:0 12px; border-radius:var(--r-1); border:1px solid var(--border); background:var(--surface-2); color:var(--text-1); font-family:inherit; font-size:14px; }
 input[type=file] { font-size:13px; font-family:inherit; }
 input:focus,select:focus { outline:none; border-color:var(--accent); box-shadow:var(--focus); }
+button:focus-visible,a:focus-visible,input[type=file]:focus-visible,input[type=checkbox]:focus-visible { outline:3px solid var(--text-1); outline-offset:2px; }
+h2:focus { outline:none; }
 .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:0 .75rem; }
 @media (max-width:26rem){ .grid2 { grid-template-columns:1fr; } }
 button { height:40px; padding:0 18px; border-radius:var(--r-1); border:1px solid var(--accent); background:var(--accent); color:var(--accent-fg); font-family:var(--font-sans); font-weight:600; font-size:13.5px; cursor:pointer; transition:filter .15s,border-color .15s; }
@@ -75,6 +82,9 @@ button:hover:not(:disabled) { filter:brightness(1.04); }
 button:disabled { opacity:.5; cursor:default; }
 button.secondary { background:var(--surface-2); color:var(--text-1); border-color:var(--border); font-weight:500; }
 button.secondary:hover:not(:disabled) { border-color:var(--border-strong); filter:none; }
+button.link { height:auto; padding:0; border:0; background:none; color:var(--success); font-weight:400; font-size:.82rem; text-decoration:underline; }
+.actions { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:.75rem; }
+.actions.center { justify-content:center; }
 .consent { font-size:13.5px; margin-top:.9rem; }
 .consent label { display:flex; gap:.55rem; align-items:flex-start; font-family:var(--font-sans); font-size:13px; font-weight:400; letter-spacing:0; text-transform:none; color:var(--text-2); margin:.4rem 0; }
 .consent input { margin-top:.15rem; accent-color:var(--accent); }
@@ -88,7 +98,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 .qr { display:flex; gap:1rem; align-items:center; margin-top:.75rem; }
 .qr .code { width:150px; height:150px; flex:0 0 auto; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--r-1); padding:8px; }
 .qr .code svg { width:100%; height:100%; display:block; }
-/* ID scan (auto-capture) */
+/* ID camera: the frame turns green when the picture looks sharp (guidance only) */
 .scan { position:relative; width:100%; aspect-ratio:1.585; border-radius:var(--r-1); overflow:hidden; background:#0b1f13; }
 .scan video { width:100%; height:100%; object-fit:cover; display:block; }
 .id-guide { position:absolute; inset:8% 6%; border:3px solid rgba(255,255,255,.55); border-radius:10px; box-shadow:0 0 0 100vmax rgba(11,31,19,.45); transition:border-color .2s, box-shadow .2s; display:flex; align-items:flex-end; justify-content:center; pointer-events:none; }
@@ -97,11 +107,9 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 .id-guide.ready span { background:var(--accent); color:var(--accent-fg); }
 /* liveness ring */
 .live-wrap { position:relative; width:230px; height:230px; margin:.5rem auto; }
-.live-wrap video { position:absolute; inset:8px; width:calc(100% - 16px); height:calc(100% - 16px); object-fit:cover; border-radius:50%; transform:scaleX(-1); background:#0b1f13; }
+.live-wrap video,.live-wrap img { position:absolute; inset:8px; width:calc(100% - 16px); height:calc(100% - 16px); object-fit:cover; border-radius:50%; transform:scaleX(-1); background:#0b1f13; }
 .live-ring { position:absolute; inset:0; width:100%; height:100%; transform:rotate(-90deg); }
-.live-ring #ring-bg { fill:none; stroke:var(--surface-sunk); stroke-width:4; }
-.live-ring #ring-fg { fill:none; stroke:var(--accent); stroke-width:4; stroke-linecap:round; stroke-dasharray:289; stroke-dashoffset:289; transition:stroke-dashoffset .4s; }
-.live-prompt { position:absolute; left:0; right:0; bottom:-1.6rem; text-align:center; font-family:var(--font-mono); font-size:11px; letter-spacing:.05em; text-transform:uppercase; color:var(--text-2); }
+.live-ring #ring-bg { fill:none; stroke:var(--accent); stroke-width:4; }
 /* finalize / processing */
 .finalize { text-align:center; padding:1.5rem 1.25rem; }
 .citrate-loader { width:110px; height:110px; display:block; margin:0 auto .25rem; overflow:visible; }
@@ -118,15 +126,15 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 <body>
 <header class="brand"><span class="mark"></span><span class="word">Citrate</span><span class="tag">Identity</span></header>
 <h1>Verify your identity</h1>
-<p class="lede">We use this only to confirm your identity and that you're a real person, and to respond if lawfully subpoenaed. Your ID and face are <strong>encrypted on this device before upload</strong> — our servers can't read them. Your face is deleted right after the match.</p>
-<div class="steps"><span id="s1" class="active">1 · Consent</span><span id="s2">2 · Document</span><span id="s3">3 · Liveness</span></div>
-<div id="status" class="muted"></div>
+<p class="lede">We use this only to confirm your identity and that you're a real person, and to respond if lawfully subpoenaed. Your ID and face are <strong>encrypted on this device before upload</strong>. You take each photo yourself and can retake it before it is sent. Your face photo is deleted right after the match.</p>
+<div class="steps"><span id="s1" class="active">1 · Consent</span><span id="s2">2 · Document</span><span id="s3">3 · Face</span></div>
+<div id="status" class="muted" role="status" aria-live="polite" aria-atomic="true"></div>
 
 <div id="step-consent" class="card">
-  <h2>Step 1 — Consent &amp; details</h2>
-  <label>Full name</label><input type="text" id="name" autocomplete="name">
-  <label>Date of birth</label><input type="date" id="dob">
-  <label>ID you'll use to verify</label>
+  <h2 id="h-consent" tabindex="-1">Step 1: Consent and details</h2>
+  <label for="name">Full name</label><input type="text" id="name" autocomplete="name">
+  <label for="dob">Date of birth</label><input type="date" id="dob">
+  <label for="idtype">ID you'll use to verify</label>
   <select id="idtype">
     <option value="" selected disabled>Select…</option>
     <option value="passport">Passport</option>
@@ -134,69 +142,78 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
     <option value="state_id">State ID card</option>
     <option value="national_id">National ID card</option>
   </select>
-  <label>Street address</label><input type="text" id="street" autocomplete="street-address">
+  <label for="street">Street address</label><input type="text" id="street" autocomplete="street-address">
   <div class="grid2">
-    <div><label>City</label><input type="text" id="city" autocomplete="address-level2"></div>
-    <div><label>State / region</label><select id="state">${renderOptions(US_STATES, 'Select…')}</select></div>
+    <div><label for="city">City</label><input type="text" id="city" autocomplete="address-level2"></div>
+    <div><label for="state">State / region</label><select id="state">${renderOptions(US_STATES, 'Select…')}</select></div>
   </div>
   <div class="grid2">
-    <div><label>ZIP / postal code</label><input type="text" id="zip" autocomplete="postal-code"></div>
-    <div><label>Country</label><select id="country">${renderOptions(COUNTRIES, 'Select…')}</select></div>
+    <div><label for="zip">ZIP / postal code</label><input type="text" id="zip" autocomplete="postal-code"></div>
+    <div><label for="country">Country</label><select id="country">${renderOptions(COUNTRIES, 'Select…')}</select></div>
   </div>
-  <label>Nationality (citizenship)</label><select id="nationality">${renderOptions(COUNTRIES, 'Select…')}</select>
+  <label for="nationality">Nationality (citizenship)</label><select id="nationality">${renderOptions(COUNTRIES, 'Select…')}</select>
   <div class="consent">
-    <label><input type="checkbox" id="c-bipa"> I consent to Citrate capturing a photo of my face for a one-time liveness/identity match. I understand it is <strong>deleted immediately after the match</strong>, never sold, and never reused. (Biometric consent — BIPA)</label>
+    <label><input type="checkbox" id="c-bipa"> I consent to Citrate capturing a photo of my face for a one-time liveness/identity match. I understand it is <strong>deleted immediately after the match</strong>, never sold, and never reused. (Biometric consent, BIPA)</label>
     <label><input type="checkbox" id="c-terms"> I agree to the identity-verification <a href="/verify/terms" target="_blank">terms</a>.</label>
   </div>
-  <p style="margin-top:1rem"><button id="btn-consent">Continue</button></p>
+  <p style="margin-top:1rem"><button type="button" id="btn-consent">Continue</button></p>
 </div>
 
 <div id="step-document" class="card hidden">
-  <h2>Step 2 — Scan your ID</h2>
-  <p class="muted" id="doc-hint">Hold your ID inside the frame — we capture it automatically once it's sharp.</p>
-  <div class="scan" id="id-scan"><video id="id-cam" autoplay playsinline muted></video><div class="id-guide" id="id-guide"><span id="id-guide-label">Front of ID</span></div></div>
+  <h2 id="h-document" tabindex="-1">Step 2: Photograph your ID</h2>
+  <p class="muted" id="doc-hint">Hold your ID inside the frame, then press Take photo.</p>
+  <div class="scan" id="id-scan"><video id="id-cam" autoplay playsinline muted aria-label="Camera view of your ID"></video><div class="id-guide" id="id-guide"><span id="id-guide-label">Front of ID</span></div></div>
   <canvas id="id-canvas" class="hidden"></canvas>
-  <img id="doc-preview" class="preview hidden" alt="">
-  <img id="doc-back-preview" class="preview hidden" alt="">
-  <p style="margin-top:.75rem"><button id="btn-id-capture" class="secondary">Capture now</button> <button id="btn-document" disabled>Continue &rarr;</button></p>
-  <p class="muted"><a href="#" id="id-upload-toggle">Trouble scanning? Upload photos instead</a></p>
+  <div class="actions" id="id-cam-actions"><button type="button" id="btn-id-capture" disabled>Take photo</button></div>
+  <div id="id-review" class="hidden">
+    <img id="id-review-img" class="preview" alt="">
+    <div class="actions"><button type="button" id="btn-id-use">Use this photo</button> <button type="button" id="btn-id-retake" class="secondary">Retake</button></div>
+  </div>
+  <div class="actions hidden" id="id-cam-problem"><button type="button" id="btn-id-retry-cam" class="secondary">Try camera again</button></div>
+  <p class="muted" id="id-upload-offer"><button type="button" class="link" id="id-upload-toggle">Trouble with the camera? Upload photos instead</button></p>
   <div id="id-upload" class="hidden">
-    <label>Front of ID</label><input type="file" id="doc-file" accept="image/*" capture="environment">
-    <div id="back-wrap" class="hidden"><label>Back of ID</label><input type="file" id="doc-back-file" accept="image/*" capture="environment"></div>
+    <p class="muted">Choose a clear photo of your ID. To change a photo, choose a different file. Nothing is sent until you press the button below.</p>
+    <label for="doc-file">Front of ID</label><input type="file" id="doc-file" accept="image/*" capture="environment">
+    <img id="doc-preview" class="preview hidden" alt="The photo you chose for the front of your ID">
+    <div id="back-wrap" class="hidden"><label for="doc-back-file">Back of ID</label><input type="file" id="doc-back-file" accept="image/*" capture="environment">
+    <img id="doc-back-preview" class="preview hidden" alt="The photo you chose for the back of your ID"></div>
+    <div class="actions"><button type="button" id="btn-document" disabled>Use this photo</button></div>
   </div>
 </div>
 
 <div id="step-liveness" class="card hidden">
-  <h2>Step 3 — Liveness check</h2>
-  <p class="muted">Fit your face in the circle and follow the prompts — we take a few frames as you go. These are deleted right after the check.</p>
-  <div class="live-wrap">
-    <video id="cam" autoplay playsinline muted></video>
-    <svg class="live-ring" viewBox="0 0 100 100"><circle id="ring-bg" cx="50" cy="50" r="46"></circle><circle id="ring-fg" cx="50" cy="50" r="46"></circle></svg>
-    <div class="live-prompt" id="live-prompt">Center your face</div>
+  <h2 id="h-liveness" tabindex="-1">Step 3: Take a photo of your face</h2>
+  <p class="muted" id="live-hint">Fit your face in the circle and look at the camera, then press Take photo. You can retake it before it is sent. The photo is deleted right after the check.</p>
+  <div class="live-wrap" id="live-wrap">
+    <video id="cam" autoplay playsinline muted aria-label="Camera view of your face"></video>
+    <img id="live-review-img" class="hidden" alt="">
+    <svg class="live-ring" viewBox="0 0 100 100" aria-hidden="true"><circle id="ring-bg" cx="50" cy="50" r="46"></circle></svg>
   </div>
   <canvas id="shot" class="hidden"></canvas>
-  <p style="margin-top:1.6rem;text-align:center"><button id="btn-liveness" disabled>Finish verification</button></p>
+  <div class="actions center" id="live-actions"><button type="button" id="btn-live-capture" disabled>Take photo</button></div>
+  <div class="actions center hidden" id="live-review"><button type="button" id="btn-live-use">Use this photo</button> <button type="button" id="btn-live-retake" class="secondary">Retake</button></div>
+  <div class="actions center hidden" id="live-problem"><button type="button" id="btn-live-retry-cam" class="secondary">Try camera again</button></div>
 </div>
 
 <div id="step-done" class="card finalize hidden">
   ${citrateLoaderSvg('kyc-loader')}
-  <h2 id="fin-title">Finalizing verification…</h2>
-  <p class="muted" id="fin-sub">Encrypting and submitting your proof — this only takes a moment.</p>
+  <h2 id="fin-title" tabindex="-1">Finalizing verification…</h2>
+  <p class="muted" id="fin-sub">Checking what you sent. This only takes a moment.</p>
   <div class="bar"><i id="fin-bar"></i></div>
   <ul class="checks hidden" id="fin-checks">
     <li id="chk-life"><span class="tick">✓</span> Face matched to your ID</li>
     <li id="chk-id"><span class="tick">✓</span> Screening cleared</li>
   </ul>
   <p id="fin-actions" class="hidden" style="margin-top:1.1rem">
-    <button id="fin-retry" class="secondary">Try again</button>
-    <button id="fin-continue">Continue →</button>
+    <button type="button" id="fin-retry" class="secondary">Try again</button>
+    <button type="button" id="fin-continue">Continue →</button>
   </p>
 </div>
 
 <div class="card">
   <h2>Continue on your phone</h2>
-  <p class="muted">Prefer to photograph your ID with your phone? Scan this code — or tap the button to reveal it.</p>
-  <p style="margin-top:.5rem"><button id="btn-handoff" class="secondary">Show phone hand-off →</button></p>
+  <p class="muted">Prefer to use your phone's camera? Scan this code, or press the button to show it.</p>
+  <p style="margin-top:.5rem"><button type="button" id="btn-handoff" class="secondary">Show phone hand-off →</button></p>
   <div id="handoff" class="hidden" style="margin-top:.5rem">
     <div class="qr">
       <div class="code" id="qr-code" aria-label="Scan to continue on your phone"></div>
@@ -214,12 +231,20 @@ ${CITRATE_LOADER_SCRIPT}
 (() => {
   const qs = (id) => document.getElementById(id);
   const session = new URLSearchParams(location.search).get('session');
-  const setStatus = (msg, cls) => { const s = qs('status'); s.textContent = msg || ''; s.className = cls || 'muted'; };
+  // One live region for every state change. Errors are announced at once (role=alert).
+  const setStatus = (msg, cls) => {
+    const s = qs('status'); s.textContent = msg || ''; s.className = cls || 'muted';
+    s.setAttribute('role', cls === 'err' ? 'alert' : 'status');
+  };
+  const show = (id, on) => qs(id).classList.toggle('hidden', !on);
+  const focusOn = (id) => { const el = qs(id); if (el && el.focus) el.focus(); };
+  const HEADING = { consent:'h-consent', document:'h-document', liveness:'h-liveness', done:'fin-title' };
   const step = (name) => {
     for (const k of ['consent','document','liveness','done']) qs('step-'+k).classList.toggle('hidden', k !== name);
     qs('s1').classList.toggle('active', name==='consent');
     qs('s2').classList.toggle('active', name==='document');
     qs('s3').classList.toggle('active', name==='liveness');
+    focusOn(HEADING[name]);
   };
   if (!session) { setStatus('Missing or invalid session link.', 'err'); return; }
 
@@ -235,26 +260,61 @@ ${CITRATE_LOADER_SCRIPT}
     let bin = ''; for (const b of env) bin += String.fromCharCode(b); return btoa(bin);
   }
   const sealText = (s) => sealBytes(new TextEncoder().encode(s));
-  async function fileToSealed(file) { return sealBytes(new Uint8Array(await file.arrayBuffer())); }
+  const blobToSealed = async (b) => sealBytes(new Uint8Array(await b.arrayBuffer()));
 
   async function api(path, body) {
     const r = await fetch(path, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ session, ...body }) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.reason || j.error || ('HTTP '+r.status));
+    if (!r.ok) { const e = new Error(j.reason || j.error || ('HTTP '+r.status)); e.status = r.status; e.code = j.error; throw e; }
     return j;
   }
+
+  const EXPIRED = 'This verification link has expired. Go back to where you started and open a new one.';
+  // An honest reason for a failed upload. The photo is still in memory, so the same button retries.
+  function uploadProblem(e) {
+    const kept = ' Your photo is still on this device and was not sent.';
+    if (!e || !e.status) return 'The upload did not go through.' + kept + ' Check your connection, then try again.';
+    if (e.status === 401) return EXPIRED;
+    if (e.status === 403) return 'This link only works in the browser that started the verification. Open it there, or scan the phone code it shows.';
+    if (e.status === 409) return 'This verification is closed, so its photos can no longer be changed.';
+    if (e.status === 429) return 'Too many photos were sent for this step. Wait a while, then try again.' + kept;
+    if (e.status === 400 || e.status === 413) return 'That photo is too large to send. Retake it or choose a smaller file.';
+    return 'The upload failed.' + kept + ' Try again in a moment.';
+  }
+
+  // Camera start, with the reason when it fails: 'denied' | 'none' | 'busy'.
+  async function openCamera(video) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw { name: 'NotFoundError' };
+    return navigator.mediaDevices.getUserMedia({ video });
+  }
+  function cameraProblem(e) {
+    const n = e && e.name;
+    if (n === 'NotAllowedError' || n === 'SecurityError') return 'denied';
+    if (n === 'NotFoundError' || n === 'OverconstrainedError') return 'none';
+    return 'busy';
+  }
+  const CAMERA_COPY = {
+    denied: 'Camera access is blocked. Allow the camera for this site in your browser settings, then press Try camera again.',
+    none: 'No camera was found on this device.',
+    busy: 'The camera could not start. Close other apps that are using it, then press Try camera again.',
+  };
+  const NOT_SENT_YET = 'Camera is on. Nothing is sent until you press Use this photo.';
+  // A <video> that was hidden during review can come back paused (iOS Safari): start it again.
+  const resume = (v) => { if (v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } };
+  // A captured frame must not stay behind in the scratch canvas.
+  const wipeCanvas = (id) => { const c = qs(id); c.width = 0; c.height = 0; };
 
   (async () => {
     try {
       const r = await fetch('/verify/dek?session=' + encodeURIComponent(session));
-      if (!r.ok) throw new Error('session expired — reopen the link');
+      if (!r.ok) throw new Error(EXPIRED);
       const { dek: b64 } = await r.json();
       const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
       dek = await importKey(raw);
     } catch (e) { setStatus(String(e.message || e), 'err'); }
   })();
 
-  // Step 1 — structured identity
+  // Step 1: structured identity
   qs('btn-consent').onclick = async () => {
     if (!qs('c-bipa').checked || !qs('c-terms').checked) return setStatus('Please accept both consents.', 'err');
     const val = (id) => (qs(id).value || '').trim();
@@ -269,26 +329,25 @@ ${CITRATE_LOADER_SCRIPT}
     if (!identity.address.street || !identity.address.city || !identity.address.country) return setStatus('Street, city and country are required.', 'err');
     if (identity.address.country === 'US' && !identity.address.state) return setStatus('Please select your state.', 'err');
     if (!identity.nationality) return setStatus('Please select your nationality.', 'err');
+    if (!dek) return setStatus(EXPIRED, 'err');
     try {
       setStatus('Encrypting…');
       await api('/verify/consent', { consent:{ bipa:true, terms:true }, identityCt: await sealText(JSON.stringify(identity)) });
       setStatus('');
-      // Driver's licenses + state/national ID cards carry the machine-readable data on
-      // the BACK — require it. Passports have everything on the front page.
+      // Driver's licenses and state/national ID cards carry the machine-readable data on
+      // the BACK, so it is required. Passports have everything on the photo page.
       needsBack = idType === 'dl' || idType === 'state_id' || idType === 'national_id';
-      qs('doc-hint').textContent = needsBack
-        ? "Hold the FRONT of your ID inside the frame — we capture it automatically, then you'll flip to the back."
-        : "Hold your passport photo page inside the frame — we capture it automatically once it's sharp.";
+      qs('btn-document').textContent = needsBack ? 'Use these photos' : 'Use this photo';
       step('document');
-      startIdScan();
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
+      await startIdCamera();
+    } catch (e) { setStatus(e && e.status === 401 ? EXPIRED : String(e.message || e), 'err'); }
   };
 
-  // ---- Step 2: live ID scan with green-box auto-capture (+ upload fallback) ----
-  let frontBlob = null, backBlob = null;
-  let idStream = null, idRAF = 0, idSide = 'front', sharpStreak = 0;
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const blobToSealed = async (b) => sealBytes(new Uint8Array(await b.arrayBuffer()));
+  // ---- Step 2: ID photo. The person presses the shutter, reviews, then keeps or retakes. ----
+  // frontBlob/backBlob: photos the person accepted. idPending: the photo under review.
+  let frontBlob = null, backBlob = null, idPending = null;
+  let idStream = null, idRAF = 0, idSide = 'front', docBusy = false, uploadMode = false;
+  const upUrl = { front: null, back: null };
 
   function frameSharpness(video) {
     const c = qs('id-canvas'), w = 168, h = 106; c.width = w; c.height = h;
@@ -303,101 +362,203 @@ ${CITRATE_LOADER_SCRIPT}
       const lap = 4 * g(i) - g(i - 4) - g(i + 4) - g(i - w * 4) - g(i + w * 4);
       sum += lap; sum2 += lap * lap; n++;
     }
-    return sum2 / n - (sum / n) * (sum / n); // Laplacian variance ≈ focus/edge energy
+    return sum2 / n - (sum / n) * (sum / n); // Laplacian variance, a focus/edge-energy measure
   }
-  function scanLoop() {
+  const SHARP = 90;
+  const sideLabel = () => (idSide === 'front' ? 'Front of ID' : 'Back of ID');
+  // GUIDANCE ONLY: turns the frame green when the picture looks sharp. It never takes the photo.
+  function guideLoop() {
     const v = qs('id-cam');
     if (v && v.videoWidth) {
-      const ready = frameSharpness(v) > 90; // sharp + textured ID fills the guide
-      qs('id-guide').classList.toggle('ready', ready);
-      sharpStreak = ready ? sharpStreak + 1 : 0;
-      if (sharpStreak >= 8) { captureIdSide(); return; }
+      const sharp = frameSharpness(v) > SHARP;
+      qs('id-guide').classList.toggle('ready', sharp);
+      qs('id-guide-label').textContent = sharp ? 'Looks sharp' : sideLabel();
+      qs('btn-id-capture').disabled = false;
     }
-    idRAF = requestAnimationFrame(scanLoop);
+    idRAF = requestAnimationFrame(guideLoop);
   }
-  function stopIdScan() { if (idRAF) cancelAnimationFrame(idRAF); idRAF = 0; if (idStream) idStream.getTracks().forEach((t) => t.stop()); idStream = null; }
-  function revealUpload() {
-    stopIdScan(); qs('id-scan').classList.add('hidden'); qs('btn-id-capture').classList.add('hidden');
-    qs('id-upload').classList.remove('hidden'); if (needsBack) qs('back-wrap').classList.remove('hidden');
+  function stopGuide() { if (idRAF) cancelAnimationFrame(idRAF); idRAF = 0; }
+  function stopIdCamera() {
+    stopGuide(); if (idStream) idStream.getTracks().forEach((t) => t.stop());
+    idStream = null; qs('id-cam').srcObject = null;
   }
-  async function startIdScan() {
-    if (needsBack) qs('back-wrap').classList.remove('hidden');
-    try {
-      idStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 } } });
-      qs('id-cam').srcObject = idStream; idSide = 'front'; sharpStreak = 0;
-      qs('id-guide-label').textContent = 'Front of ID'; scanLoop();
-    } catch { revealUpload(); }
+  // Release the photo under review: its preview URL, the <img>, and the scratch canvas.
+  function dropIdPending() {
+    if (idPending) URL.revokeObjectURL(idPending.url);
+    idPending = null; qs('id-review-img').removeAttribute('src'); wipeCanvas('id-canvas');
   }
-  function captureIdSide() {
-    const v = qs('id-cam'), c = qs('id-canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+  function setUploadPhoto(side, file) {
+    const img = qs(side === 'front' ? 'doc-preview' : 'doc-back-preview');
+    if (upUrl[side]) URL.revokeObjectURL(upUrl[side]);
+    upUrl[side] = file ? URL.createObjectURL(file) : null;
+    if (file) img.src = upUrl[side]; else img.removeAttribute('src');
+    img.classList.toggle('hidden', !file);
+    if (side === 'front') frontBlob = file || null; else backBlob = file || null;
+    qs('btn-document').disabled = docBusy || !(frontBlob && (!needsBack || backBlob));
+  }
+  function clearUploadPhotos() {
+    setUploadPhoto('front', null); setUploadPhoto('back', null);
+    qs('doc-file').value = ''; qs('doc-back-file').value = '';
+  }
+  function showIdCamera() {
+    show('id-review', false); show('id-cam-problem', false); show('id-scan', true); show('id-cam-actions', true);
+    qs('id-guide').classList.remove('ready'); qs('id-guide-label').textContent = sideLabel();
+    qs('doc-hint').textContent = idSide === 'back'
+      ? 'Turn your ID over. Hold the back inside the frame, then press Take photo.'
+      : (needsBack ? 'Hold the front of your ID inside the frame, then press Take photo. The back comes next.'
+                   : 'Hold your passport photo page inside the frame, then press Take photo.');
+    const v = qs('id-cam');
+    qs('btn-id-capture').disabled = !v.videoWidth;
+    v.onloadedmetadata = () => { qs('btn-id-capture').disabled = false; };
+    resume(v); stopGuide(); guideLoop();
+  }
+  async function startIdCamera() {
+    uploadMode = false; clearUploadPhotos(); dropIdPending(); idSide = 'front';
+    show('id-upload', false); show('id-upload-offer', true);
+    try { idStream = await openCamera({ facingMode: 'environment', width: { ideal: 1920 } }); }
+    catch (e) { return idCameraFailed(cameraProblem(e)); }
+    qs('id-cam').srcObject = idStream;
+    showIdCamera(); setStatus(NOT_SENT_YET);
+  }
+  function showUpload() {
+    uploadMode = true; stopIdCamera(); dropIdPending(); frontBlob = null; backBlob = null;
+    show('id-scan', false); show('id-cam-actions', false); show('id-review', false);
+    show('id-upload', true); show('id-upload-offer', false); show('back-wrap', needsBack);
+    qs('doc-hint').textContent = 'Upload a photo of your ID instead.';
+    qs('btn-document').disabled = true;
+  }
+  function idCameraFailed(kind) {
+    showUpload(); show('id-cam-problem', true); show('btn-id-retry-cam', kind !== 'none');
+    setStatus(CAMERA_COPY[kind] + ' You can also upload photos of your ID below.', 'err');
+    focusOn(kind !== 'none' ? 'btn-id-retry-cam' : 'doc-file');
+  }
+  function takeIdPhoto() {
+    const v = qs('id-cam');
+    if (!idStream || !v.videoWidth || idPending || docBusy) return;
+    const sharp = frameSharpness(v) > SHARP;
+    stopGuide();
+    const c = qs('id-canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
     c.getContext('2d').drawImage(v, 0, 0);
     c.toBlob((blob) => {
-      if (idSide === 'front') {
-        frontBlob = blob; const img = qs('doc-preview'); img.src = URL.createObjectURL(blob); img.classList.remove('hidden');
-        if (needsBack) { idSide = 'back'; sharpStreak = 0; qs('id-guide').classList.remove('ready'); qs('id-guide-label').textContent = 'Now the BACK'; setStatus('Front captured ✓ — now flip your ID', 'ok'); scanLoop(); }
-        else finishIdScan();
-      } else {
-        backBlob = blob; const img = qs('doc-back-preview'); img.src = URL.createObjectURL(blob); img.classList.remove('hidden'); finishIdScan();
-      }
+      wipeCanvas('id-canvas');
+      if (!blob) { setStatus('The photo could not be taken. Press Take photo again.', 'err'); guideLoop(); return; }
+      idPending = { blob, url: URL.createObjectURL(blob) };
+      const img = qs('id-review-img'); img.src = idPending.url;
+      img.alt = 'The photo you just took of the ' + (idSide === 'front' ? 'front' : 'back') + ' of your ID';
+      show('id-scan', false); show('id-cam-actions', false); show('id-review', true);
+      qs('doc-hint').textContent = 'Check the photo: all four corners in view, text easy to read, no glare.';
+      setStatus(sharp ? 'Photo taken. Use it, or retake it.'
+                      : 'Photo taken. It may be blurry. Check that the text is easy to read, or retake it.', sharp ? 'ok' : 'muted');
+      focusOn('btn-id-use');
     }, 'image/jpeg', 0.92);
   }
-  function finishIdScan() {
-    stopIdScan(); qs('id-scan').classList.add('hidden'); qs('btn-id-capture').classList.add('hidden');
-    qs('btn-document').disabled = false; setStatus('ID captured ✓', 'ok');
+  function setDocBusy(on) {
+    docBusy = on; qs('btn-id-use').disabled = on; qs('btn-id-retake').disabled = on;
+    qs('btn-document').disabled = on || !(frontBlob && (!needsBack || backBlob));
   }
-  qs('btn-id-capture').onclick = () => { if (idStream && qs('id-cam').videoWidth) captureIdSide(); };
-  qs('id-upload-toggle').onclick = (e) => { e.preventDefault(); revealUpload(); };
-  const docFile = qs('doc-file'), backFile = qs('doc-back-file');
-  const uploadReady = () => { qs('btn-document').disabled = !(frontBlob && (!needsBack || backBlob)); };
-  docFile.onchange = () => { const f = docFile.files && docFile.files[0]; if (!f) return; frontBlob = f; const im = qs('doc-preview'); im.src = URL.createObjectURL(f); im.classList.remove('hidden'); uploadReady(); };
-  backFile.onchange = () => { const f = backFile.files && backFile.files[0]; if (!f) return; backBlob = f; const im = qs('doc-back-preview'); im.src = URL.createObjectURL(f); im.classList.remove('hidden'); uploadReady(); };
-
-  qs('btn-document').onclick = async () => {
-    if (!frontBlob) return;
+  // Encrypt and send the accepted photo(s). Runs only from a "Use" button.
+  async function submitDocument() {
+    if (docBusy || !frontBlob || (needsBack && !backBlob)) return;
+    if (!dek) return setStatus(EXPIRED, 'err');
+    setDocBusy(true);
     try {
-      setStatus('Encrypting document…');
+      setStatus('Encrypting and sending…');
       await api('/verify/evidence', { kind: 'document', ciphertext: await blobToSealed(frontBlob) });
-      if (needsBack && backBlob) await api('/verify/evidence', { kind: 'document-back', ciphertext: await blobToSealed(backBlob) });
-      setStatus(''); step('liveness'); startLiveness();
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
-  };
-
-  // ---- Step 3: multi-angle active liveness (circle guide + prompts, frames as it goes) ----
-  let liveStream = null, liveCenterBlob = null;
-  const LIVE_PROMPTS = ['Center your face', 'Slowly turn left', 'Now turn right', 'Look up a little', 'Face forward'];
-  async function startLiveness() {
-    try {
-      liveStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
-      qs('cam').srcObject = liveStream; runLiveSequence();
-    } catch { setStatus('Camera unavailable — you can continue on your phone.', 'err'); }
-  }
-  function grabFrame() {
-    return new Promise((res) => { const v = qs('cam'), c = qs('shot'); c.width = v.videoWidth || 480; c.height = v.videoHeight || 640; c.getContext('2d').drawImage(v, 0, 0, c.width, c.height); c.toBlob(res, 'image/jpeg', 0.9); });
-  }
-  async function runLiveSequence() {
-    const fg = qs('ring-fg'), C = 289, total = LIVE_PROMPTS.length;
-    for (let i = 0; i < total; i++) {
-      qs('live-prompt').textContent = LIVE_PROMPTS[i];
-      await sleep(1300);
-      const blob = await grabFrame();
-      if (i === 0) liveCenterBlob = blob; // the frontal frame is the 1:1 match image
-      fg.style.strokeDashoffset = String(C - C * ((i + 1) / total));
+      if (needsBack) await api('/verify/evidence', { kind: 'document-back', ciphertext: await blobToSealed(backBlob) });
+    } catch (e) {
+      setDocBusy(false); setStatus(uploadProblem(e), 'err'); focusOn(uploadMode ? 'btn-document' : 'btn-id-use'); return;
     }
-    qs('live-prompt').textContent = 'Looks good ✓';
-    qs('btn-liveness').disabled = false;
+    // Sent: nothing of the ID stays in this page.
+    stopIdCamera(); dropIdPending(); clearUploadPhotos(); frontBlob = null; backBlob = null; setDocBusy(false);
+    setStatus(''); step('liveness'); await startLiveness();
   }
-  qs('btn-liveness').onclick = async () => {
-    if (!liveCenterBlob) return;
+  qs('btn-id-capture').onclick = takeIdPhoto;
+  qs('btn-id-retake').onclick = () => {
+    if (docBusy) return;
+    dropIdPending(); showIdCamera();
+    setStatus('Photo discarded. Take a new one when you are ready.'); focusOn('btn-id-capture');
+  };
+  qs('btn-id-use').onclick = async () => {
+    if (!idPending || docBusy) return;
+    if (idSide === 'front') frontBlob = idPending.blob; else backBlob = idPending.blob;
+    if (idSide === 'front' && needsBack) {
+      dropIdPending(); idSide = 'back'; showIdCamera();
+      setStatus('Front photo kept on this device. Now the back.', 'ok'); focusOn('btn-id-capture'); return;
+    }
+    await submitDocument();
+  };
+  qs('btn-id-retry-cam').onclick = startIdCamera;
+  qs('id-upload-toggle').onclick = () => { showUpload(); show('id-cam-problem', true); show('btn-id-retry-cam', true); setStatus(''); focusOn('doc-file'); };
+  qs('doc-file').onchange = () => { const f = qs('doc-file').files; setUploadPhoto('front', (f && f[0]) || null); };
+  qs('doc-back-file').onchange = () => { const f = qs('doc-back-file').files; setUploadPhoto('back', (f && f[0]) || null); };
+  qs('btn-document').onclick = submitDocument;
+
+  // ---- Step 3: face photo. Same rule: the person presses the shutter, reviews, keeps or retakes. ----
+  // The page does not judge liveness. The presentation-attack and face-match checks run on
+  // the server against the uploaded photo.
+  let liveStream = null, livePending = null, liveBusy = false;
+  function stopLiveCamera() { if (liveStream) liveStream.getTracks().forEach((t) => t.stop()); liveStream = null; qs('cam').srcObject = null; }
+  function dropLivePending() {
+    if (livePending) URL.revokeObjectURL(livePending.url);
+    livePending = null; qs('live-review-img').removeAttribute('src'); wipeCanvas('shot');
+  }
+  function showLiveCamera() {
+    show('live-problem', false); show('live-review', false); show('live-review-img', false);
+    show('live-wrap', true); show('cam', true); show('live-actions', true);
+    const v = qs('cam');
+    qs('btn-live-capture').disabled = !v.videoWidth;
+    v.onloadedmetadata = () => { qs('btn-live-capture').disabled = false; };
+    resume(v);
+  }
+  async function startLiveness() {
+    dropLivePending();
+    try { liveStream = await openCamera({ facingMode: 'user' }); }
+    catch (e) {
+      const kind = cameraProblem(e);
+      show('live-wrap', false); show('live-actions', false); show('live-review', false);
+      show('live-problem', true); show('btn-live-retry-cam', kind !== 'none');
+      setStatus(CAMERA_COPY[kind] + ' You can also continue on your phone with the code below.', 'err');
+      focusOn(kind !== 'none' ? 'btn-live-retry-cam' : 'btn-handoff');
+      return;
+    }
+    qs('cam').srcObject = liveStream;
+    showLiveCamera(); setStatus(NOT_SENT_YET);
+  }
+  function takeLivePhoto() {
+    const v = qs('cam');
+    if (!liveStream || !v.videoWidth || livePending || liveBusy) return;
+    const c = qs('shot'); c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    c.toBlob((blob) => {
+      wipeCanvas('shot');
+      if (!blob) { setStatus('The photo could not be taken. Press Take photo again.', 'err'); return; }
+      livePending = { blob, url: URL.createObjectURL(blob) };
+      const img = qs('live-review-img'); img.src = livePending.url; img.alt = 'The photo you just took of your face';
+      show('cam', false); show('live-review-img', true); show('live-actions', false); show('live-review', true);
+      setStatus('Photo taken. Use it, or retake it.', 'ok'); focusOn('btn-live-use');
+    }, 'image/jpeg', 0.9);
+  }
+  function setLiveBusy(on) { liveBusy = on; qs('btn-live-use').disabled = on; qs('btn-live-retake').disabled = on; }
+  qs('btn-live-capture').onclick = takeLivePhoto;
+  qs('btn-live-retake').onclick = () => {
+    if (liveBusy) return;
+    dropLivePending(); showLiveCamera();
+    setStatus('Photo discarded. Take a new one when you are ready.'); focusOn('btn-live-capture');
+  };
+  qs('btn-live-retry-cam').onclick = startLiveness;
+  qs('btn-live-use').onclick = async () => {
+    if (!livePending || liveBusy) return;
+    if (!dek) return setStatus(EXPIRED, 'err');
+    setLiveBusy(true);
     try {
-      setStatus('Encrypting…');
-      await api('/verify/evidence', { kind: 'liveness', ciphertext: await blobToSealed(liveCenterBlob) });
+      setStatus('Encrypting and sending…');
+      await api('/verify/evidence', { kind: 'liveness', ciphertext: await blobToSealed(livePending.blob) });
       await api('/verify/complete', {});
-      if (liveStream) liveStream.getTracks().forEach((t) => t.stop());
-      setStatus(''); finalize();
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
+    } catch (e) { setLiveBusy(false); setStatus(uploadProblem(e), 'err'); focusOn('btn-live-use'); return; }
+    setLiveBusy(false); setStatus(''); finalize();
   };
 
-  // Device hand-off — self-hosted QR (SVG injected from the server; token stays on-origin)
+  // Device hand-off: self-hosted QR (SVG injected from the server; token stays on-origin)
   qs('btn-handoff').onclick = async () => {
     try {
       const { mobileUrl, qrSvg } = await api('/verify/handoff', {});
@@ -409,13 +570,16 @@ ${CITRATE_LOADER_SCRIPT}
           if (j.captureComplete) { clearInterval(poll); qs('handoff-poll').textContent = '✓ Completed on your phone.'; finalize(); }
         } catch {}
       }, 3000);
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
+    } catch (e) { setStatus(e && e.status === 401 ? EXPIRED : String(e.message || e), 'err'); }
   };
 
-  // Finalize — federated-mark loader + progress while we poll for the decision, then
-  // an HONEST outcome: verified → confirm proof-of-life + citizenship and auto-advance;
-  // rejected → say so; still pending → "submitted for review" (never a fabricated pass).
+  // Finalize: federated-mark loader + progress while we poll for the decision, then an
+  // HONEST outcome: verified (confirm and auto-advance), rejected (say so), or still
+  // pending ("submitted for review", never a made-up pass).
   function finalize() {
+    // Capture is over (here or on the phone): cameras off, no photo left in the page.
+    stopIdCamera(); dropIdPending(); clearUploadPhotos(); frontBlob = null; backBlob = null;
+    stopLiveCamera(); dropLivePending();
     step('done');
     const bar = qs('fin-bar');
     if (window.startCitrateLoader) { try { window.startCitrateLoader(qs('kyc-loader')); } catch {} }
@@ -437,17 +601,17 @@ ${CITRATE_LOADER_SCRIPT}
           setTimeout(() => qs('chk-id').classList.add('on'), 650);
           setTimeout(() => { location.href = '/kyc/return'; }, 2400);
         } else if (j.status === 'rejected') {
-          // Rare — a manual compliance decision. Keep it gentle + retryable.
+          // Rare: a manual compliance decision. Keep it gentle and retryable.
           stop(); bar.style.width = '100%';
           qs('fin-title').textContent = "Let's try that again"; qs('fin-title').className = '';
-          qs('fin-sub').textContent = 'We weren\\'t able to confirm your identity from these photos. Please try again with a clear, well-lit photo of your ID and your face — or contact support if this keeps happening.';
+          qs('fin-sub').textContent = "We weren't able to confirm your identity from these photos. Please try again with a clear, well-lit photo of your ID and your face, or contact support if this keeps happening.";
           qs('fin-actions').classList.remove('hidden');
         } else if (j.decision === 'needs-review' || polls >= 8) {
-          // Couldn't auto-verify (e.g. a low-res ID photo) — NOT a failure. Confirm receipt
-          // and promise the email once a human confirms it. Offer a retry with clearer photos.
+          // Could not auto-verify (for example a low-resolution ID photo). NOT a failure:
+          // confirm receipt and promise the email once a person confirms it. Offer a retry.
           stop(); bar.style.width = '100%';
-          qs('fin-title').textContent = '✓ Received — almost there'; qs('fin-title').className = 'ok';
-          qs('fin-sub').innerHTML = 'Thanks! We just need a moment to finish confirming your identity. <strong>We\\'ll email you the second it\\'s approved</strong> — usually shortly. You can retry with clearer photos, or head back and we\\'ll take it from here.';
+          qs('fin-title').textContent = '✓ Received. Almost there'; qs('fin-title').className = 'ok';
+          qs('fin-sub').innerHTML = "Thanks! We just need a moment to finish confirming your identity. <strong>We'll email you as soon as it's approved</strong>, usually shortly. You can retry with clearer photos, or head back and we'll take it from here.";
           qs('fin-actions').classList.remove('hidden');
         }
       } catch {}

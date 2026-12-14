@@ -15,6 +15,15 @@
  *   GET  /verify/dek            — return the case DEK (client seals artifacts with it).
  *   POST /verify/consent        — Step 1: BIPA/terms consent + sealed identity fields.
  *   POST /verify/evidence       — Step 2/3: an encrypted document / liveness artifact.
+ *                                 Data source: the client-sealed envelope in the request
+ *                                 body (the person pressed "Use this photo"). Storage:
+ *                                 Postgres `kyc_evidence.ciphertext`, one row per upload.
+ *                                 A RETAKE REPLACES: the earlier rows of the same capture
+ *                                 step have their ciphertext destroyed first (row kept,
+ *                                 `destroyed_at` stamped, `evidence.supersede` appended to
+ *                                 `kyc_audit`), so one readable photo per step exists at a
+ *                                 time. Refused for a closed case (409) and above the
+ *                                 hourly cap per step (429).
  *   POST /verify/complete       — mark capture done (decision is VERI-S3's engine).
  *   GET  /verify/status         — desktop polls: {status, captureComplete}.
  *   POST /verify/handoff        — mint a fresh phone-scoped token → QR-able mobile URL.
@@ -35,6 +44,8 @@ import {
   type CaptureTokenClaims,
 } from './kyc-providers/inhouse.js';
 import { renderCaptureUI } from './verify-ui.js';
+import { getKycAuditLog } from './kyc-audit-pg.js';
+import type { EvidenceKind } from './kyc-cases-pg.js';
 import { buildVerificationEngine } from './kyc-inference-client.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
 import { getSanctionsScreener } from './kyc-sanctions.js';
@@ -55,6 +66,19 @@ async function deliverDecision(signed: { body: Buffer; headers: Record<string, s
 
 /** Max encrypted-artifact upload (a base64 ID/selfie image + envelope overhead). */
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
+/**
+ * Uploads accepted per capture step, per case, per hour. Retakes on the device are free
+ * (nothing is sent until "Use this photo"); this only bounds how often a stored photo can
+ * be replaced, so a capture token cannot be used to churn storage.
+ */
+const MAX_UPLOADS_PER_STEP = 10;
+const UPLOAD_WINDOW_MS = 60 * 60 * 1000;
+
+/** The kinds one capture step fills: a new face photo replaces `liveness` and `selfie` alike. */
+function captureStepKinds(kind: 'document' | 'document-back' | 'liveness' | 'selfie'): EvidenceKind[] {
+  return kind === 'liveness' || kind === 'selfie' ? ['liveness', 'selfie'] : [kind];
+}
+
 /** Hand-off token TTL (seconds) — short, single verification hop. */
 const HANDOFF_TTL_SEC = 600;
 
@@ -215,14 +239,42 @@ export function mountVerifyRoutes(provider: Provider): void {
       // Liveness/selfie = Tier-2 biometric → destroy right after the match (BIPA); the
       // engine sets the exact instant, but seed a short backstop window now.
       const isBiometric = kind === 'liveness' || kind === 'selfie';
+      const tier = isBiometric ? 2 : 3;
+      const now = Date.now();
+
+      // A decided or held case keeps the photos it was decided on: no replacement.
+      const c = await store.getCase(claims.caseId);
+      if (!c) return sendJson(ctx.res, 404, { error: 'case_not_found' });
+      if (c.status === 'verified' || c.status === 'revoked' || c.legalHold || c.tombstonedAt !== undefined) {
+        return sendJson(ctx.res, 409, { error: 'case_closed', reason: 'this verification is closed, so its photos can no longer be changed' });
+      }
+      const stepKinds = captureStepKinds(kind);
+      if ((await store.countEvidenceSince(claims.caseId, stepKinds, now - UPLOAD_WINDOW_MS)) >= MAX_UPLOADS_PER_STEP) {
+        return sendJson(ctx.res, 429, { error: 'too_many_captures', reason: 'too many photos were sent for this step; wait a while, then try again' });
+      }
+
+      // RETAKE: destroy the capture this one replaces BEFORE storing the new one. If the
+      // insert then fails the step has no photo (the engine sends that to review, and the
+      // page tells the person to send it again); it never has two, and never the old one.
+      const destroyed = await store.supersedeEvidence(claims.caseId, stepKinds, now);
+      if (destroyed > 0) {
+        // PII-free: who replaced what, and how many blobs were destroyed.
+        await getKycAuditLog()
+          ?.record({ actor: claims.sub, action: 'evidence.supersede', caseId: claims.caseId, detail: { kind, tier, destroyed } }, now)
+          .catch((e: unknown) => {
+            // The rows' `destroyed_at` stamps remain the record; do not strand the person.
+            // eslint-disable-next-line no-console
+            console.error(`[kyc] audit append failed for evidence.supersede on ${claims.caseId}:`, (e as Error).message);
+          });
+      }
       await store.addEvidence({
         caseId: claims.caseId,
         kind,
-        tier: isBiometric ? 2 : 3,
+        tier,
         ciphertext,
-        ...(isBiometric ? { destroyAfter: Date.now() + 24 * 60 * 60 * 1000 } : {}),
+        ...(isBiometric ? { destroyAfter: now + 24 * 60 * 60 * 1000 } : {}),
       });
-      return sendJson(ctx.res, 200, { ok: true, kind });
+      return sendJson(ctx.res, 200, { ok: true, kind, replaced: destroyed });
     }
 
     // POST /verify/complete — capture finished; decision is the S3 engine's job.
