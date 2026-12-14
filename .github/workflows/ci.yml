@@ -28,6 +28,26 @@ jobs:
       # repo has no `lint` script — skip lint, keep build + test
       lint-script: ''
 
+  verify-ui-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - name: Install dependencies
+        run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Verify DEK readiness in Chromium
+        run: npm run test:browser
+
   public-runbook:
     # Public-claims accuracy tripwire: no ops topology or stale money-contract
     # addresses in public READMEs and service runbooks.

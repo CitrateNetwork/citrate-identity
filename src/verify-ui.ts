@@ -20,8 +20,8 @@
  * uploaded ciphertext, not here.
  */
 
-import { COUNTRIES, US_STATES, renderOptions } from './verify-geo.js';
-import { citrateLoaderSvg, CITRATE_LOADER_SCRIPT } from './verify-loader.js';
+import { COUNTRIES, renderOptions, US_STATES } from './verify-geo.js';
+import { CITRATE_LOADER_SCRIPT, citrateLoaderSvg } from './verify-loader.js';
 
 export function renderCaptureUI(): string {
   return `<!doctype html>
@@ -82,6 +82,7 @@ a { color:var(--success); }
 video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#0002; margin-top:.5rem; }
 .muted { color:var(--text-3); font-size:.82rem; }
 .err { color:var(--danger); } .ok { color:var(--success); }
+.dek-retry { margin:.5rem 0 0; }
 .steps { display:flex; gap:.35rem; font-family:var(--font-mono); font-size:10px; letter-spacing:.06em; text-transform:uppercase; margin:1rem 0 .25rem; }
 .steps span { flex:1; text-align:center; padding:.4rem .25rem; border-radius:var(--r-1); background:var(--surface-sunk); color:var(--text-3); }
 .steps span.active { background:var(--accent); color:var(--accent-fg); }
@@ -121,6 +122,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 <p class="lede">We use this only to confirm your identity and that you're a real person, and to respond if lawfully subpoenaed. Your ID and face are <strong>encrypted on this device before upload</strong> — our servers can't read them. Your face is deleted right after the match.</p>
 <div class="steps"><span id="s1" class="active">1 · Consent</span><span id="s2">2 · Document</span><span id="s3">3 · Liveness</span></div>
 <div id="status" class="muted"></div>
+<p id="dek-retry" class="dek-retry hidden"><button id="btn-dek-retry" class="secondary">Retry secure setup</button></p>
 
 <div id="step-consent" class="card">
   <h2>Step 1 — Consent &amp; details</h2>
@@ -148,7 +150,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
     <label><input type="checkbox" id="c-bipa"> I consent to Citrate capturing a photo of my face for a one-time liveness/identity match. I understand it is <strong>deleted immediately after the match</strong>, never sold, and never reused. (Biometric consent — BIPA)</label>
     <label><input type="checkbox" id="c-terms"> I agree to the identity-verification <a href="/verify/terms" target="_blank">terms</a>.</label>
   </div>
-  <p style="margin-top:1rem"><button id="btn-consent">Continue</button></p>
+  <p style="margin-top:1rem"><button id="btn-consent" disabled>Continue</button></p>
 </div>
 
 <div id="step-document" class="card hidden">
@@ -224,11 +226,24 @@ ${CITRATE_LOADER_SCRIPT}
   if (!session) { setStatus('Missing or invalid session link.', 'err'); return; }
 
   let dek = null;
+  let dekState = 'loading';
+  let dekLoadInFlight = null;
+  let documentReady = false;
+  let livenessReady = false;
   let needsBack = false;
+  const hasReadyDek = () => dekState === 'ready' && dek instanceof CryptoKey;
+  function syncEncryptionControls() {
+    const ready = hasReadyDek();
+    qs('btn-consent').disabled = !ready;
+    qs('btn-document').disabled = !ready || !documentReady;
+    qs('btn-liveness').disabled = !ready || !livenessReady;
+  }
   async function importKey(raw) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt']); }
   async function sealBytes(bytes) {
+    if (!hasReadyDek()) throw new Error('Secure encryption is not ready. Retry secure setup.');
+    const key = dek;
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const out = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv, tagLength:128 }, dek, bytes));
+    const out = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv, tagLength:128 }, key, bytes));
     const ct = out.slice(0, out.length - 16), tag = out.slice(out.length - 16);
     const env = new Uint8Array(1 + 12 + 16 + ct.length);
     env[0] = 1; env.set(iv, 1); env.set(tag, 13); env.set(ct, 29);
@@ -244,15 +259,36 @@ ${CITRATE_LOADER_SCRIPT}
     return j;
   }
 
-  (async () => {
-    try {
-      const r = await fetch('/verify/dek?session=' + encodeURIComponent(session));
-      if (!r.ok) throw new Error('session expired — reopen the link');
-      const { dek: b64 } = await r.json();
-      const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      dek = await importKey(raw);
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
-  })();
+  function loadDek() {
+    if (dekLoadInFlight) return dekLoadInFlight;
+    dekLoadInFlight = (async () => {
+      dek = null;
+      dekState = 'loading';
+      qs('dek-retry').classList.add('hidden');
+      setStatus('Preparing secure encryption…');
+      syncEncryptionControls();
+      try {
+        const r = await fetch('/verify/dek?session=' + encodeURIComponent(session));
+        if (!r.ok) throw new Error('session expired — reopen the link');
+        const { dek: b64 } = await r.json();
+        const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const key = await importKey(raw);
+        if (!(key instanceof CryptoKey)) throw new Error('invalid encryption key');
+        dek = key;
+        dekState = 'ready';
+        setStatus('');
+      } catch (e) {
+        dek = null;
+        dekState = 'error';
+        setStatus('Secure setup failed: ' + String(e.message || e), 'err');
+        qs('dek-retry').classList.remove('hidden');
+      }
+      syncEncryptionControls();
+    })().finally(() => { dekLoadInFlight = null; });
+    return dekLoadInFlight;
+  }
+  qs('btn-dek-retry').onclick = () => { void loadDek(); };
+  void loadDek();
 
   // Step 1 — structured identity
   qs('btn-consent').onclick = async () => {
@@ -343,12 +379,12 @@ ${CITRATE_LOADER_SCRIPT}
   }
   function finishIdScan() {
     stopIdScan(); qs('id-scan').classList.add('hidden'); qs('btn-id-capture').classList.add('hidden');
-    qs('btn-document').disabled = false; setStatus('ID captured ✓', 'ok');
+    documentReady = true; syncEncryptionControls(); setStatus('ID captured ✓', 'ok');
   }
   qs('btn-id-capture').onclick = () => { if (idStream && qs('id-cam').videoWidth) captureIdSide(); };
   qs('id-upload-toggle').onclick = (e) => { e.preventDefault(); revealUpload(); };
   const docFile = qs('doc-file'), backFile = qs('doc-back-file');
-  const uploadReady = () => { qs('btn-document').disabled = !(frontBlob && (!needsBack || backBlob)); };
+  const uploadReady = () => { documentReady = Boolean(frontBlob && (!needsBack || backBlob)); syncEncryptionControls(); };
   docFile.onchange = () => { const f = docFile.files && docFile.files[0]; if (!f) return; frontBlob = f; const im = qs('doc-preview'); im.src = URL.createObjectURL(f); im.classList.remove('hidden'); uploadReady(); };
   backFile.onchange = () => { const f = backFile.files && backFile.files[0]; if (!f) return; backBlob = f; const im = qs('doc-back-preview'); im.src = URL.createObjectURL(f); im.classList.remove('hidden'); uploadReady(); };
 
@@ -384,7 +420,7 @@ ${CITRATE_LOADER_SCRIPT}
       fg.style.strokeDashoffset = String(C - C * ((i + 1) / total));
     }
     qs('live-prompt').textContent = 'Looks good ✓';
-    qs('btn-liveness').disabled = false;
+    livenessReady = Boolean(liveCenterBlob); syncEncryptionControls();
   }
   qs('btn-liveness').onclick = async () => {
     if (!liveCenterBlob) return;
