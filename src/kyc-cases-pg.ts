@@ -128,6 +128,21 @@ CREATE TABLE IF NOT EXISTS kyc_adult_checks (
   result     text   NOT NULL,
   checked_at bigint NOT NULL
 )`;
+/**
+ * What the verification engine decided on, per case: the ids of the capture evidence rows that
+ * existed when it decided, which document row it read, and whether its face match against that
+ * document passed. Ids and enums only. A hand approval is accepted only while this still
+ * describes what is stored (admin-kyc-actions.ts).
+ */
+const CREATE_DECISION_EVIDENCE_SQL = `
+CREATE TABLE IF NOT EXISTS kyc_decision_evidence (
+  case_id      text   PRIMARY KEY,
+  evidence_ids text   NOT NULL,
+  document_id  text,
+  face_match   text   NOT NULL,
+  decided_at   bigint NOT NULL
+)`;
+const DECISION_EVIDENCE_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_decision_evidence' LIMIT 1`;
 const ADULT_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_adult_checks' LIMIT 1`;
 
 const DSAR_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_dsar_requests' LIMIT 1`;
@@ -154,6 +169,109 @@ export interface DsarRequest {
   approvedBy?: string;
   createdAt: number;
   consumedAt?: number;
+}
+
+/** Whether the engine's face match against the document it read passed, failed, or did not run. */
+export type FaceMatch = 'pass' | 'fail' | 'none';
+
+export interface DecisionEvidence {
+  /** Ids of the capture evidence rows (document, document back, face) present at the decision, sorted. */
+  evidenceIds: string[];
+  /** The document row the engine read, if any. */
+  documentId?: string;
+  faceMatch: FaceMatch;
+  decidedAt: number;
+}
+
+const CAPTURE_KINDS: ReadonlySet<string> = new Set(['document', 'document-back', 'liveness', 'selfie']);
+
+/** True for the evidence kinds a decision is made on (the document and the face capture). */
+export function isCaptureKind(kind: string): boolean {
+  return CAPTURE_KINDS.has(kind);
+}
+
+/** The ids of a case's capture evidence rows (destroyed or not), sorted: the set a decision is bound to. */
+export function captureEvidenceIds(evidence: { evidenceId: string; kind: string }[]): string[] {
+  return evidence
+    .filter((e) => isCaptureKind(e.kind))
+    .map((e) => e.evidenceId)
+    .sort();
+}
+
+/**
+ * A case-bound unit could not start in time: another unit holds the case (or the database did
+ * not answer). Nothing was written; the caller may try again.
+ */
+export class CaseBusyError extends Error {
+  constructor(message = 'the case is busy; try again') {
+    super(message);
+    this.name = 'CaseBusyError';
+  }
+}
+
+/** Limits of a case-bound unit (milliseconds). */
+export interface CaseLockLimits {
+  /** Longest wait for the case row lock. */
+  lockTimeoutMs: number;
+  /** Longest single statement inside the unit. */
+  statementTimeoutMs: number;
+  /** Longest wait behind earlier units of the same case in this process. */
+  queueTimeoutMs: number;
+}
+export const DEFAULT_CASE_LOCK_LIMITS: CaseLockLimits = { lockTimeoutMs: 5_000, statementTimeoutMs: 15_000, queueTimeoutMs: 20_000 };
+
+/** A pooled connection (`pg.PoolClient`): one session, handed back with `release`. */
+type Releasable = PgLike & { release(destroy?: boolean): void };
+
+/** True for a connection pool (`pg.Pool`): it hands out sessions; it is not one itself. */
+function isPool(p: PgLike): p is PgLike & { connect(): Promise<Releasable> } {
+  const o = p as { connect?: unknown; release?: unknown };
+  return typeof o.connect === 'function' && typeof o.release !== 'function' && 'totalCount' in (p as object);
+}
+
+/**
+ * Units of work queue per key in this process: per case on a connection pool (two different
+ * cases never wait for each other), and per connection on a single shared session (which can
+ * hold only one transaction). The row lock taken inside the transaction is what serialises two
+ * processes (the server and an operator tool). A unit that waits longer than `queueTimeoutMs`
+ * behind earlier ones is refused with {@link CaseBusyError} and never runs.
+ */
+const unitTails = new WeakMap<object, Map<string, Promise<unknown>>>();
+function serialised<T>(owner: object, key: string, queueTimeoutMs: number, fn: () => Promise<T>): Promise<T> {
+  let tails = unitTails.get(owner);
+  if (!tails) unitTails.set(owner, (tails = new Map()));
+  const prev = tails.get(key) ?? Promise.resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let gaveUp = false;
+  const turn = new Promise<void>((resolve, reject) => {
+    timer = setTimeout(() => {
+      gaveUp = true;
+      reject(new CaseBusyError());
+    }, queueTimeoutMs);
+    const go = () => resolve();
+    prev.then(go, go);
+  });
+  const run = turn.then(() => {
+    clearTimeout(timer);
+    return fn();
+  });
+  // The next unit waits for this one to finish; a unit that gave up waiting holds nobody up
+  // beyond the units it was itself waiting for.
+  const tail: Promise<unknown> = run.then(
+    () => undefined,
+    () => (gaveUp ? prev.then(() => undefined, () => undefined) : undefined),
+  );
+  tails.set(key, tail);
+  void tail.then(() => {
+    if (tails.get(key) === tail) tails.delete(key);
+  });
+  return run;
+}
+
+/** Postgres: lock_not_available (lock_timeout) and query_canceled (statement_timeout). */
+function isTimeoutError(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  return code === '55P03' || code === '57014';
 }
 
 function num(v: unknown): number | undefined {
@@ -202,7 +320,14 @@ function rowToEvidence(r: Record<string, unknown>): EvidenceRow {
 }
 
 export class KycCaseStore {
-  constructor(private readonly pool: PgLike) {}
+  private readonly limits: CaseLockLimits;
+
+  constructor(
+    private readonly pool: PgLike,
+    limits: Partial<CaseLockLimits> = {},
+  ) {
+    this.limits = { ...DEFAULT_CASE_LOCK_LIMITS, ...limits };
+  }
 
   static async connect(databaseUrl: string): Promise<KycCaseStore> {
     const { Pool } = await import('pg');
@@ -210,6 +335,53 @@ export class KycCaseStore {
     const store = new KycCaseStore(pool);
     await store.ensureSchema();
     return store;
+  }
+
+  /** This store over another connection: the session of a {@link withCaseLock} transaction. */
+  on(q: PgLike): KycCaseStore {
+    return new KycCaseStore(q, this.limits);
+  }
+
+  /**
+   * Run `fn` as ONE transaction that holds the case's row lock. Everything `fn` writes through
+   * the session it is given (`store.on(q)`, `audit.on(q)`, `gate.on(q)`) is committed together
+   * when it returns `commit: true`, and none of it otherwise (also when it throws). Two units
+   * for the same case never overlap: the second starts after the first has committed or rolled
+   * back, and so reads what the first left. Units of different cases do not wait for each other.
+   *
+   * Bounded: the wait for the row lock, each statement, and the wait behind earlier units of the
+   * same case all have a limit ({@link CaseLockLimits}). When one is exceeded the unit is rolled
+   * back (or never starts) and {@link CaseBusyError} is thrown; nothing is written.
+   */
+  async withCaseLock<T>(caseId: string, fn: (q: PgLike) => Promise<{ commit: boolean; value: T }>): Promise<T> {
+    const pool = this.pool;
+    const pooled = isPool(pool);
+    const { lockTimeoutMs, statementTimeoutMs, queueTimeoutMs } = this.limits;
+    return serialised(pool, pooled ? caseId : '*', queueTimeoutMs, async () => {
+      const session = pooled ? await pool.connect() : undefined;
+      const q: PgLike = session ?? pool;
+      let broken = false;
+      try {
+        await q.query('BEGIN');
+        // Whole milliseconds, built from numbers only (SET takes no parameters).
+        await q.query(`SET LOCAL lock_timeout = '${Math.max(1, Math.floor(lockTimeoutMs))}ms'`);
+        await q.query(`SET LOCAL statement_timeout = '${Math.max(1, Math.floor(statementTimeoutMs))}ms'`);
+        await q.query('SELECT case_id FROM kyc_cases WHERE case_id = $1 FOR UPDATE', [caseId]);
+        const r = await fn(q);
+        await q.query(r.commit ? 'COMMIT' : 'ROLLBACK');
+        return r.value;
+      } catch (e) {
+        try {
+          await q.query('ROLLBACK');
+        } catch {
+          broken = true; // the session is unusable: drop it instead of returning it to the pool
+        }
+        if (isTimeoutError(e)) throw new CaseBusyError();
+        throw e;
+      } finally {
+        session?.release(broken);
+      }
+    });
   }
 
   async ensureSchema(): Promise<void> {
@@ -228,6 +400,46 @@ export class KycCaseStore {
     if ((await this.pool.query(ADULT_EXISTS_SQL)).rows.length === 0) {
       await this.pool.query(CREATE_ADULT_SQL);
     }
+    if ((await this.pool.query(DECISION_EVIDENCE_EXISTS_SQL)).rows.length === 0) {
+      await this.pool.query(CREATE_DECISION_EVIDENCE_SQL);
+    }
+  }
+
+  /** Record what the engine decided on for a case (latest decision wins). */
+  async setDecisionEvidence(caseId: string, d: Omit<DecisionEvidence, 'decidedAt'>, now: number): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
+    await this.pool.query(
+      `INSERT INTO kyc_decision_evidence (case_id, evidence_ids, document_id, face_match, decided_at) VALUES ($1, $2, $3, $4, $5)`,
+      [caseId, JSON.stringify([...d.evidenceIds].sort()), d.documentId ?? null, d.faceMatch, now],
+    );
+  }
+
+  /** What the engine decided on for a case, or null when no engine decision is on record. */
+  async getDecisionEvidence(caseId: string): Promise<DecisionEvidence | null> {
+    const r = await this.pool.query(
+      `SELECT evidence_ids, document_id, face_match, decided_at FROM kyc_decision_evidence WHERE case_id = $1`,
+      [caseId],
+    );
+    const row = r.rows[0] as Record<string, unknown> | undefined;
+    if (!row) return null;
+    let ids: unknown;
+    try {
+      ids = JSON.parse(String(row.evidence_ids));
+    } catch {
+      return null; // an unreadable record is no record (fail closed)
+    }
+    if (!Array.isArray(ids) || ids.some((x) => typeof x !== 'string')) return null;
+    const fm = String(row.face_match);
+    return {
+      evidenceIds: (ids as string[]).slice().sort(),
+      documentId: str(row.document_id),
+      faceMatch: fm === 'pass' || fm === 'fail' ? fm : 'none',
+      decidedAt: num(row.decided_at) ?? 0,
+    };
+  }
+
+  async clearDecisionEvidence(caseId: string): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
   }
 
   /** Record the engine's adult-check result for a case (latest run wins). */
@@ -542,9 +754,11 @@ export class KycCaseStore {
         [caseId, now],
       );
       await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+      await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
       return 'tombstoned';
     }
     await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
+    await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
     return 'deleted';
@@ -566,6 +780,7 @@ export class KycCaseStore {
     const ids = (due.rows as Record<string, unknown>[]).map((r) => String(r.case_id));
     for (const id of ids) {
       await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [id]);
+      await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [id]);
     }
