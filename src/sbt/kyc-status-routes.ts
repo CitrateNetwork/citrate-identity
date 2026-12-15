@@ -34,7 +34,10 @@ import { getAddress, isAddress } from 'viem';
 
 import { getWalletRegistry } from '../identity-registry.js';
 import { presentedSecret, resolveKycStatusSecrets, secretMatches } from '../kyc-routes.js';
+import { createRateLimiter } from '../auth/rate-limit.js';
+import type { RedisLike } from '../redis.js';
 import { checkKycPerson, type KycPersonDeps } from './eligibility.js';
+import { accountSubjects, mountMembershipStandingRoute } from './standing-routes.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -122,11 +125,7 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
     }
     const acct = getAddress(account);
     try {
-      const subs = new Set<string>();
-      const bound = await deps.bindings.getByAccount(acct);
-      if (bound) subs.add(bound.sub);
-      const owner = await deps.registry.ownerOf(acct);
-      if (owner) subs.add(owner);
+      const subs = await accountSubjects(deps, acct);
       if (subs.size === 0) return respond(ctx.res, 404, { error: 'no_identity' });
       if (subs.size > 1) return respond(ctx.res, 409, { error: 'ambiguous_identity' });
       const [sub] = [...subs] as [string];
@@ -145,12 +144,23 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
   });
 }
 
-/** Production wiring: Postgres stores behind DATABASE_URL; without it the endpoint answers 503. */
-export async function mountMembershipKycStatusFromEnv(provider: Provider, env: NodeJS.ProcessEnv): Promise<void> {
+/**
+ * Production wiring: Postgres stores behind DATABASE_URL; without it both endpoints answer 503.
+ *
+ * It also mounts the member's own read, GET /membership/standing (`standing-routes.ts`), on the
+ * same stores: that route is authenticated by the member's access token and needs no service
+ * secret, so it is live whenever the stores are. Its limiter is shared through `redis` when one
+ * is passed, and per process otherwise.
+ */
+export async function mountMembershipKycStatusFromEnv(
+  provider: Provider,
+  env: NodeJS.ProcessEnv,
+  opts: { redis?: RedisLike } = {},
+): Promise<void> {
   assertMembershipSecretsDistinct(env);
   const db = (env.DATABASE_URL ?? '').trim();
   let deps: MembershipKycStatusDeps | undefined;
-  if (db && (env.MEMBERSHIP_KYC_STATUS_SECRETS ?? '').trim()) {
+  if (db) {
     try {
       const { Pool } = await import('pg');
       const pool = new Pool({ connectionString: db });
@@ -183,4 +193,5 @@ export async function mountMembershipKycStatusFromEnv(provider: Provider, env: N
     }
   }
   mountMembershipKycStatusRoute(provider, { ...(deps ? { deps } : {}) });
+  mountMembershipStandingRoute(provider, { ...(deps ? { deps } : {}), limiter: createRateLimiter(opts.redis) });
 }
