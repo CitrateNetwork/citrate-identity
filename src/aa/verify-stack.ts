@@ -43,10 +43,10 @@
 
 import {
   createPublicClient,
-  http,
   type Address,
   type PublicClient,
 } from 'viem';
+import { pqHttp } from '../pq-tls.js';
 
 /** Minimal ABI: the factory view that names its own implementation. */
 const FACTORY_ABI = [
@@ -96,7 +96,7 @@ export async function verifyAaStackOnChain(
 ): Promise<AaStackProblem[]> {
   const client =
     opts.client ??
-    (createPublicClient({ transport: http(opts.rpcUrl) }) as PublicClient);
+    (createPublicClient({ transport: pqHttp(opts.rpcUrl) }) as PublicClient);
   const problems: AaStackProblem[] = [];
 
   if (opts.chainId !== undefined) {

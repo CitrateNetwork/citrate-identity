@@ -72,10 +72,13 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { timingSafeEqual, createHash } from "node:crypto";
+import { pqFetch, checkPqEndpointUrl, fetchFor } from "./pq-tls.mjs";
 
 const need = (k) => { const v = process.env[k]; if (!v || !v.trim()) throw new Error(`${k} is required`); return v.trim(); };
 
-const RPC_URL = need("CITRATE_RPC_URL");
+// https must negotiate the hybrid TLS group; plain http only to a local address (pq-tls.mjs).
+// A value the transport would refuse stops the start here, by name.
+const RPC_URL = checkPqEndpointUrl(need("CITRATE_RPC_URL"), "CITRATE_RPC_URL");
 const CHAIN_ID = Number(process.env.CITRATE_CHAIN_ID ?? "40204");
 const VAULT = getAddress(need("MEMBERSHIP_STAKE_VAULT_ADDRESS"));
 const SBT = getAddress(need("CITRATE_MEMBER_SBT_ADDRESS"));
@@ -142,8 +145,8 @@ const KYC_AUDIT_FILE = process.env.KYC_ATTEST_AUDIT_FILE ?? join(dirname(STATE_F
 
 const account = privateKeyToAccount((need("TREASURY_SIGNER_KEY").startsWith("0x") ? "" : "0x") + need("TREASURY_SIGNER_KEY"));
 const chain = defineChain({ id: CHAIN_ID, name: "Citrate", nativeCurrency: { name: "SALT", symbol: "SALT", decimals: 18 }, rpcUrls: { default: { http: [RPC_URL] } } });
-const publicClient = createPublicClient({ chain, transport: http(RPC_URL) });
-const walletClient = createWalletClient({ account, chain, transport: http(RPC_URL) });
+const publicClient = createPublicClient({ chain, transport: http(RPC_URL, { fetchFn: pqFetch }) });
+const walletClient = createWalletClient({ account, chain, transport: http(RPC_URL, { fetchFn: pqFetch }) });
 
 const VAULT_ABI = [
   // Bond-clone grant: payable, msg.value == amount, deploys + funds the member's
@@ -485,7 +488,10 @@ function kycCapToday() {
 async function requireStoredKycVerified(sub) {
   let res, j;
   try {
-    res = await fetch(`${KYC_STATUS.base}/kyc/status?sub=${encodeURIComponent(sub)}`, {
+    // https goes through the hybrid-required transport; plain http is only ever loopback or an
+    // in-network service name (kycStatusConfig), which has no TLS to negotiate.
+    const statusFetch = fetchFor(KYC_STATUS.base);
+    res = await statusFetch(`${KYC_STATUS.base}/kyc/status?sub=${encodeURIComponent(sub)}`, {
       headers: { authorization: `Bearer ${KYC_STATUS.secret}`, accept: "application/json" },
       redirect: "error", signal: AbortSignal.timeout(KYC_STATUS_TIMEOUT_MS),
     });

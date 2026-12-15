@@ -19,7 +19,6 @@
  */
 import {
   createPublicClient,
-  http,
   isAddressEqual,
   getAddress,
   parseSignature,
@@ -29,6 +28,8 @@ import {
   type Hex,
   type PublicClient,
 } from 'viem';
+
+import { pqHttp } from './pq-tls.js';
 import { SiweMessage, generateNonce } from 'siwe';
 
 /** Citrate L2 chain id. SIWE messages MUST be bound to this chain. */
@@ -354,9 +355,12 @@ function mapSiweError(error: unknown): SiweVerificationError {
  * Build a viem PublicClient for EIP-1271 verification against a chain RPC.
  * Production passes the Citrate RPC URL; tests can inject their own client
  * (e.g. pointed at an anvil/mock node) instead of calling this.
+ *
+ * Transport: pq-tls.ts. An https RPC must negotiate the hybrid X25519MLKEM768 TLS group
+ * (no classical fallback); plain http is accepted only for a loopback or private address.
  */
 export function createCitratePublicClient(rpcUrl: string, opts: { timeoutMs?: number } = {}): PublicClient {
-  return createPublicClient({ transport: http(rpcUrl, opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) }) as PublicClient;
+  return createPublicClient({ transport: pqHttp(rpcUrl, opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) }) as PublicClient;
 }
 
 /**

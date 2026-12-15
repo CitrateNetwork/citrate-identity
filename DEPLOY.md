@@ -209,3 +209,51 @@ Names only; values live in the deploy books and 1Password, never here.
 **Bottom line:** provision the droplet + DNS + firewall, fill `.env` (4 secrets +
 the issuer/origins), `docker compose up -d --build`, verify `/health` + discovery
 over HTTPS. Then the demos are unblocked. Ping the app team with the live issuer URL.
+
+## 9. Outbound TLS: the hybrid post-quantum group is required
+
+The server's own calls to the chain RPC (`CITRATE_RPC_URL`, `CITRATE_PQ_ACCOUNT_RPC_URL`,
+`CITRATE_AA_RPC_URL`, `PQ_RECOVERY_RPC_URL`), to the bundler and sponsor
+(`SBT_MINT_BUNDLER_URL`, `SBT_MINT_SPONSOR_URL`) and to AWS STS and KMS (the recovery guardian
+keys) go through `src/pq-tls.ts`: TLS 1.3 offering only the `X25519MLKEM768` group. An endpoint
+that does not offer it is refused; there is no classical fallback and no setting that enables
+one. Plain http is accepted only for a loopback, link-local or private address (a local devnet
+node, the AWS metadata endpoints).
+
+A setting the transport would refuse (plain http to a host that is not loopback, link-local or
+private; another scheme) stops the start with a message that names the setting.
+
+Before deploying a build that carries this, and after any change of region or endpoint, run the
+read-only probe where the service runs (handshake only; it sends no request and reads no
+credential):
+
+```bash
+docker compose exec identity node dist/pq-tls-probe.js
+# PASS    sts.<region>.amazonaws.com:443 TLSv1.3 X25519MLKEM768
+# PLAIN   <SETTING> 127.0.0.1 (plain http to a local address: allowed, nothing to negotiate)
+# REFUSED <SETTING> is plain http to <host>, ...          (only when a setting is wrong)
+# RESULT: PASS (n of n endpoints will be accepted by the transport: ...)
+```
+
+Exit 0 means every endpoint the environment names will be accepted by the transport. Exit 1
+names the endpoint or the setting that would be refused: do not deploy until it is fixed (for
+one of our own hosts, its TLS configuration; for a vendor endpoint, its region or address; for
+a setting, its URL).
+
+If an endpoint stops offering the group after the deploy, the feature behind it refuses and
+says so in the log (`PqTlsError`, with the host): account recovery for STS and KMS; contract
+wallet sign-in checks, PQ account reads, minting and the attestor for the chain RPC, the
+bundler and the sponsor. Sign-in itself stays up. There is no setting that turns the
+requirement off. The two ways back are: fix the endpoint (ours: restore its TLS configuration;
+a vendor's: move to a region or address that offers the group, then run the probe), or run the
+previous image until it is fixed (`docker tag <rollback tag> ...; docker compose up -d identity`).
+
+To notice before members do, run the probe on a schedule on the host and alert on a non-zero
+exit, for example every 15 minutes from cron:
+
+```bash
+*/15 * * * * cd <deploy dir> && docker compose exec -T identity node dist/pq-tls-probe.js >/var/log/citrate-pq-probe.log 2>&1 || logger -p user.err -t citrate-pq-probe "hybrid TLS probe failed: see /var/log/citrate-pq-probe.log"
+```
+
+The treasury signer (`services/treasury-signer`, its own image) follows the same rule for its
+chain RPC through `pq-tls.mjs`.
