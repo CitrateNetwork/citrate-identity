@@ -34,6 +34,7 @@ import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
+import { mountStarterClaimFromEnv } from './faucet/starter-routes.js';
 import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
 import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
@@ -83,6 +84,7 @@ function readPackageVersion(): string {
   }
 }
 import { createCitratePublicClient, CITRATE_CHAIN_ID, InMemoryNonceStore, type NonceStore } from './siwe.js';
+import { assertPqEndpointSettings } from './pq-tls.js';
 import { getWalletRegistry, mountIdentityRegistryRoutes, setWalletRegistry } from './identity-registry.js';
 import { initWalletRegistryFromEnv } from './wallet-registry-pg.js';
 import { mountDirectoryRoutes, setDirectoryStore } from './directory.js';
@@ -669,6 +671,12 @@ export async function createProvider(
   // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
   await mountMembershipKycStatusFromEnv(provider, process.env);
 
+  // Owner decision D1 (2026-12-14): starter SALT for testing the network (/faucet/starter), one
+  // claim per verified person, sent from the faucet's own PQAccount as a sponsored UserOp. Off
+  // unless FAUCET_STARTER=on with every limit set; answers 503 otherwise. Never awaits the chain:
+  // the boot checks run in the background.
+  mountStarterClaimFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
+
   // EW-S1 WP-5: /aa/* — smart-wallet address prediction + deploy-permit
   // signing for the Citrate ERC-4337 stack. Only enabled when the AA env
   // is set (CITRATE_AA_FACTORY etc.); production refuses to boot via
@@ -766,6 +774,9 @@ async function main(): Promise<void> {
     // eslint-disable-next-line no-console
     console.warn(`[citrate-identity] config warning: ${w}`);
   }
+  // An endpoint the hybrid-required transport would refuse (plain http to a non-local host)
+  // is refused here, by name, in every environment, not at the first call (pq-tls.ts).
+  assertPqEndpointSettings(process.env);
 
   // TD-2: install the KYC store for this environment. With DATABASE_URL set this
   // connects Postgres and ensures the schema; without it (dev) it warns and uses

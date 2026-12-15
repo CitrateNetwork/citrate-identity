@@ -12,7 +12,7 @@ import { generatePrivateKey } from 'viem/accounts';
 
 import { loadFileAttestorBackend, type AttestorKeyBackend } from '../../src/sbt/attestor-key.js';
 import type { AttestorAccountView } from '../../src/sbt/attestor-key.js';
-import { MODE_ATTESTOR, type GasEstimate, type SbtChain, type SponsorFields, type UserOpReceipt, type UserOpTransport } from '../../src/sbt/chain.js';
+import { MODE_ATTESTOR, RpcError, type GasEstimate, type SbtChain, type SponsorFields, type UserOpReceipt, type UserOpTransport } from '../../src/sbt/chain.js';
 
 export const SBT = getAddress('0x5b70000000000000000000000000000000000001');
 export const ENTRY_POINT = getAddress('0x0000000071727De22E5E9d8BAf0edAc6f37da032');
@@ -114,20 +114,32 @@ export class FakeSbtChain implements SbtChain {
 export class RecordingTransport implements UserOpTransport {
   stubs: { op: Record<string, unknown>; ctx: unknown }[] = [];
   signs: { op: Record<string, unknown>; ctx: unknown }[] = [];
+  estimates: Record<string, unknown>[] = [];
   sent: Record<string, unknown>[] = [];
   receipts = new Map<string, UserOpReceipt>();
+  /** What the bundler answers to a receipt read of one hash, or of every hash, instead of a receipt or null. */
+  receiptErrors = new Map<string, Error>();
+  receiptError: Error | undefined;
+  /** Every hash a receipt was asked for, in order. */
+  receiptReads: Hex[] = [];
   failSend: Error | undefined;
   wrongHash = false;
+  paymaster: Address = PAYMASTER;
+  pmVerificationGas = 150_000n;
+  pmPostOpGas = 0n;
+  /** 8 bytes, 4 of them zero (the real sponsor's stub is hex, mostly zero). */
+  stubData = '0x00ff00ff00ff00ff' as Hex;
   constructor(private readonly hashOf: (op: Record<string, unknown>) => Hex) {}
   async sponsorStub(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
     this.stubs.push({ op, ctx });
-    return { paymaster: PAYMASTER, paymasterData: '0xstub' as Hex, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
+    return { paymaster: this.paymaster, paymasterData: this.stubData, paymasterVerificationGasLimit: this.pmVerificationGas, paymasterPostOpGasLimit: this.pmPostOpGas };
   }
   async sponsorSign(op: Record<string, unknown>, ctx: unknown): Promise<SponsorFields> {
     this.signs.push({ op, ctx });
-    return { paymaster: PAYMASTER, paymasterData: `0x${'ab'.repeat(40)}` as Hex, paymasterVerificationGasLimit: 150_000n, paymasterPostOpGasLimit: 0n };
+    return { paymaster: this.paymaster, paymasterData: `0x${'ab'.repeat(40)}` as Hex, paymasterVerificationGasLimit: this.pmVerificationGas, paymasterPostOpGasLimit: this.pmPostOpGas };
   }
-  async estimate(): Promise<GasEstimate> {
+  async estimate(op: Record<string, unknown>): Promise<GasEstimate> {
+    this.estimates.push(op);
     return { callGasLimit: 200_000n, verificationGasLimit: 400_000n, preVerificationGas: 60_000n };
   }
   async send(op: Record<string, unknown>): Promise<Hex> {
@@ -136,6 +148,25 @@ export class RecordingTransport implements UserOpTransport {
     return this.wrongHash ? (`0x${'00'.repeat(32)}` as Hex) : this.hashOf(op);
   }
   async receipt(h: Hex): Promise<UserOpReceipt | null> {
+    this.receiptReads.push(h);
+    const e = this.receiptErrors.get(h.toLowerCase()) ?? this.receiptError;
+    if (e) throw e;
     return this.receipts.get(h.toLowerCase()) ?? null;
   }
+}
+
+/**
+ * The JSON-RPC error a bundler answers to a receipt read when it has no receipt to give, as the
+ * identity JSON-RPC client raises it (the method name, then the bundler's message; the bundler's
+ * `data` kept). `word` is the first word of the bundler's message.
+ */
+export function bundlerNoReceipt(word: string, text = 'the node said no'): RpcError {
+  const known = word !== 'op_unknown';
+  return new RpcError(-32004, `eth_getUserOperationReceipt: ${word}: ${text}`, {
+    userOpHash: `0x${'11'.repeat(32)}`,
+    reason: known ? text : word,
+    dropped: word === 'op_dropped',
+    failures: word === 'bundle_refused' ? 1 : 0,
+    known,
+  });
 }

@@ -32,7 +32,7 @@ import type { PqAccountBindingStore } from '../pq-account/service.js';
 import type { AttestorKeyBackend } from './attestor-key.js';
 import { sendAttestorOp } from './attestor-op.js';
 import { checkKycPerson } from './eligibility.js';
-import { MODE_ATTESTOR, type SbtChain, type UserOpTransport } from './chain.js';
+import { MODE_ATTESTOR, readReceipt, type SbtChain, type UserOpTransport } from './chain.js';
 import type { MintRow, MintStore } from './mint-store-pg.js';
 import { attestorNullifier, personTagRef } from './person-tag.js';
 import { attestorMintCallData, mintNonceKey } from './userop.js';
@@ -73,8 +73,6 @@ export interface AttestorMintConfig {
   signerIndex: number;
   /** UserOps per hour this service submits; at most the registry's mint cap per epoch. */
   maxMintsPerHour: number;
-  /** Gas margin in percent over the bundler estimate. */
-  gasMarginPct?: number;
   /** A submitted op without a receipt after this long is re-evaluated and may be resent. */
   resubmitAfterMs?: number;
   leaseMs?: number;
@@ -226,18 +224,24 @@ export class AttestorMintService {
 
     // A previous submission: wait for it or settle it from its receipt.
     if (row.status === 'submitted' && row.userOpHash) {
-      const rc = await transport.receipt(row.userOpHash);
-      if (rc?.success) {
-        const id = await chain.mintedTokenIn(rc.txHash, member);
-        if (id !== null) return this.finish(row, { status: 'minted', tokenId: id, txHash: rc.txHash, reason: undefined }, tag);
-      }
-      if (!rc && now - (row.submittedAt ?? 0) < (config.resubmitAfterMs ?? 10 * 60_000)) {
+      const rc = await readReceipt(transport, row.userOpHash);
+      const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(row.attempts, 20));
+      if (rc.kind === 'included') {
+        if (rc.success) {
+          const id = await chain.mintedTokenIn(rc.txHash, member);
+          if (id !== null) return this.finish(row, { status: 'minted', tokenId: id, txHash: rc.txHash, reason: undefined }, tag);
+        } else {
+          // Reverted on chain: back off before any resend (the chain is re-read then).
+          return this.finish(row, { status: 'pending', txHash: rc.txHash, nextAttemptAt: now + wait, reason: 'reverted' }, tag);
+        }
+      } else if (rc.kind === 'dropped') {
+        // The bundler will not send this operation again: back off, then the chain below decides
+        // (a token there settles the mint; otherwise a new operation goes out on the same lane).
+        return this.finish(row, { status: 'pending', nextAttemptAt: now + wait, reason: 'op_dropped' }, tag);
+      } else if (now - (row.submittedAt ?? 0) < (config.resubmitAfterMs ?? 10 * 60_000)) {
+        // Waiting, held by the bundler after a refused send, or no record of it at the bundler:
+        // none is a failure or a success. The operation keeps its window.
         return this.finish(row, { nextAttemptAt: now + BACKOFF_BASE_MS }, tag);
-      }
-      if (rc && !rc.success) {
-        // Reverted on chain: back off before any resend (the chain is re-read then).
-        const wait = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.min(row.attempts, 20));
-        return this.finish(row, { status: 'pending', txHash: rc.txHash, nextAttemptAt: now + wait, reason: 'reverted' }, tag);
       }
       // Lost: the chain below decides.
     }

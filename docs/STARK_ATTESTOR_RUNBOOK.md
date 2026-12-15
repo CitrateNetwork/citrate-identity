@@ -48,7 +48,7 @@ Restart procedure (any halt, after the cause is resolved):
 4. The pending queue drains on the next ticks; overdue revocations alert after 1 h.
 
 ### `degraded`
-Usually the sponsor or bundler. Check both are up and that the sponsor has the `attestor-registry` allow rule (selectors `0xa8df4682`, `0xa2d6c973`, senders = the attestor). `registry_paused` clears when the emergency pause expires (at most 72 h); revocations are not paused on chain.
+Usually the sponsor or bundler. Check both are up and that the sponsor has the `attestor-registry` allow rule (selectors `0xa8df4682`, `0xa2d6c973`, senders = the attestor). The sponsor and gate settings the attestor depends on (`SPONSOR_ATTESTOR_*`, the paymaster gas fields, the creation proof) are listed by name in [`DEPLOY.md` section 9](../DEPLOY.md#9-sponsored-operations-what-the-sponsor-and-the-gate-must-be-set-to). `registry_paused` clears when the emergency pause expires (at most 72 h); revocations are not paused on chain.
 
 ## KYC expiry (owner decision 2026-12-09)
 An expired KYC blocks new commitments and renewals only. The member keeps their leaf and any SBT; `GET` returns `kycStatus: "kyc_expired"` and withholds the path until they re-verify. A dedup or fraud revoke still removes the leaf at the next tick.

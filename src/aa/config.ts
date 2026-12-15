@@ -10,6 +10,7 @@
 import type { Address, Hex } from 'viem';
 
 import { type ConfigEnv } from '../config.js';
+import { isProductionEnv } from '../production-env.js';
 
 /** AA-specific env surface this module reads. */
 export interface AaConfigEnv extends ConfigEnv {
@@ -73,7 +74,7 @@ export interface AaConfig {
  */
 export function loadAaConfig(env: AaConfigEnv): AaConfig {
   const isProd =
-    env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+    isProductionEnv(env);
 
   const factory = (env.CITRATE_AA_FACTORY ?? '').trim();
   const kernelImpl = (env.CITRATE_AA_KERNEL_IMPL ?? '').trim();

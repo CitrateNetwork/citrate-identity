@@ -16,6 +16,7 @@ import {
   type PublicClient,
 } from 'viem';
 
+import { pqFetch } from '../pq-tls.js';
 import type { AttestorAccountView } from './attestor-key.js';
 
 export const SBT_READ_ABI = [
@@ -65,6 +66,16 @@ export const MODE_ATTESTOR = 2;
 /** AttestorRegistry.SCOPE_KYC_INDIVIDUAL. */
 export const SCOPE_KYC_INDIVIDUAL = 1;
 
+/**
+ * The fee fields of every sponsored operation identity sends: the node's gas price for both, as
+ * the member app does (citrate-core `pq_member_account`). One source, so the sponsor's fee
+ * ceiling for a service account is compared with one predictable number.
+ */
+export async function networkFees(client: { getGasPrice(): Promise<bigint> }): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
+  const p = await client.getGasPrice();
+  return { maxFeePerGas: p, maxPriorityFeePerGas: p };
+}
+
 export interface SbtChain {
   membershipMode(): Promise<number>;
   isSealed(): Promise<boolean>;
@@ -96,10 +107,7 @@ export function viemSbtChain(client: PublicClient, addrs: { sbt: Address; entryP
     ownerOf: async (id) => getAddress(await read<Address>('ownerOf', [id])),
     balanceOf: (a) => read<bigint>('balanceOf', [a]),
     getNonce: (sender, key) => client.readContract({ address: ep, abi: ENTRY_POINT_ABI, functionName: 'getNonce', args: [sender, key] }),
-    async fees() {
-      const f = await client.estimateFeesPerGas();
-      return { maxFeePerGas: f.maxFeePerGas ?? 0n, maxPriorityFeePerGas: f.maxPriorityFeePerGas ?? 0n };
-    },
+    fees: () => networkFees(client),
     async attestorAccount(account) {
       const r = (fn: 'signers' | 'signerCosigners' | 'threshold' | 'mode') =>
         client.readContract({ address: account, abi: ACCOUNT_ABI, functionName: fn } as never);
@@ -133,6 +141,8 @@ export class RpcError extends Error {
   constructor(
     readonly code: number,
     message: string,
+    /** The `data` member of a JSON-RPC error answer, when the peer sent one. */
+    readonly data?: unknown,
   ) {
     super(message);
     this.name = 'RpcError';
@@ -156,7 +166,8 @@ export function checkRpcUrl(url: string, what: string): string {
 export type JsonRpc = (method: string, params: unknown[]) => Promise<unknown>;
 
 export function jsonRpc(url: string, opts: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}): JsonRpc {
-  const f = opts.fetchImpl ?? fetch;
+  // Bundler and sponsor JSON-RPC: https must negotiate the hybrid TLS group (pq-tls.ts).
+  const f = opts.fetchImpl ?? pqFetch;
   let id = 0;
   return async (method, params) => {
     const res = await f(url, {
@@ -166,8 +177,10 @@ export function jsonRpc(url: string, opts: { timeoutMs?: number; fetchImpl?: typ
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
     });
     if (!res.ok) throw new RpcError(-32000, `${method}: HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
-    if (body.error) throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`);
+    const body = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string; data?: unknown } };
+    if (body.error) {
+      throw new RpcError(Number(body.error.code ?? -32000), `${method}: ${String(body.error.message ?? 'error').slice(0, 200)}`, body.error.data);
+    }
     return body.result;
   };
 }
@@ -197,6 +210,56 @@ export interface UserOpTransport {
   estimate(op: Record<string, unknown>): Promise<GasEstimate>;
   send(op: Record<string, unknown>): Promise<Hex>;
   receipt(opHash: Hex): Promise<UserOpReceipt | null>;
+}
+
+/**
+ * The JSON-RPC error code of a receipt read the bundler answers without a receipt. Its message
+ * starts with one word: `bundle_refused`, `op_dropped` or `op_unknown`.
+ */
+export const RECEIPT_NO_RECEIPT_CODE = -32004;
+
+/**
+ * What one receipt read says about an operation. Only `included` is an outcome; none of the
+ * others is a failure or a success of the operation.
+ *   included   the operation executed: its outcome and transaction
+ *   waiting    no answer yet (null): with the bundler, or mined and not visible yet
+ *   held       `bundle_refused`: a send was refused and the bundler still holds the operation
+ *   dropped    `op_dropped`: the operation left the bundler, which will not send it again
+ *   no_record  `op_unknown`, or a word this service does not know: the bundler has no record of
+ *              the hash (its record does not outlive a restart). The operation may still have
+ *              executed, or may never execute; the chain decides.
+ */
+export type ReceiptReading =
+  | { kind: 'included'; success: boolean; txHash: Hex }
+  | { kind: 'waiting' }
+  | { kind: 'held' }
+  | { kind: 'dropped' }
+  | { kind: 'no_record' };
+
+const NO_RECEIPT_WORD = /^(?:eth_getUserOperationReceipt: )?(bundle_refused|op_dropped|op_unknown)(?![0-9A-Za-z_])/;
+
+/**
+ * Reads the receipt of one operation, with one meaning for each answer (every caller that acts
+ * on a receipt reads it here). The first word of a no-receipt answer decides; without a known
+ * word the answer's `data` does; with neither it is `no_record`. Any other error is thrown as it
+ * came: a failed read is never an answer.
+ */
+export async function readReceipt(transport: Pick<UserOpTransport, 'receipt'>, opHash: Hex): Promise<ReceiptReading> {
+  let rc: UserOpReceipt | null;
+  try {
+    rc = await transport.receipt(opHash);
+  } catch (e) {
+    if (!(e instanceof RpcError) || e.code !== RECEIPT_NO_RECEIPT_CODE) throw e;
+    const word = NO_RECEIPT_WORD.exec(e.message)?.[1];
+    if (word === 'bundle_refused') return { kind: 'held' };
+    if (word === 'op_dropped') return { kind: 'dropped' };
+    if (word === undefined && typeof e.data === 'object' && e.data !== null) {
+      const d = e.data as { dropped?: unknown; known?: unknown };
+      if (d.dropped === true && d.known === true) return { kind: 'dropped' };
+    }
+    return { kind: 'no_record' };
+  }
+  return rc ? { kind: 'included', success: rc.success, txHash: rc.txHash } : { kind: 'waiting' };
 }
 
 const big = (x: unknown, what: string): bigint => {

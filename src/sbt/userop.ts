@@ -159,14 +159,6 @@ export function encodeHybridSignature(index: number, mldsaPk: Hex, mldsaSig: Hex
   return encodeAbiParameters(SIGNATURE_PARAMS, [[{ index, pk: mldsaPk, sig: mldsaSig }], [ecdsaSig]]);
 }
 
-/**
- * A signature of the right shape (one hybrid signer, real key, zero signature bytes), for gas
- * estimation and the paymaster stub only. It never validates.
- */
-export function dummyHybridSignature(index: number, mldsaPk: Hex): Hex {
-  return encodeHybridSignature(index, mldsaPk, toHex(new Uint8Array(3309)), toHex(new Uint8Array(65)));
-}
-
 const q = (x: bigint) => toHex(x);
 
 /** The op in ERC-4337 v0.7 JSON-RPC form (eth_sendUserOperation, ERC-7677). */

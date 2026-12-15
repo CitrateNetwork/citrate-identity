@@ -23,6 +23,7 @@ import { getWalletRegistry } from './identity-registry.js';
 import { createRedisAdapterFactory } from './redis-adapter.js';
 import { DUAL_JWS_DISCOVERY } from './dual-jws.js';
 import type { RedisLike } from './redis.js';
+import { isProductionEnv } from './production-env.js';
 
 /**
  * Public issuer URL. In production: https://auth.citrate.ai
@@ -40,8 +41,7 @@ export const PORT = Number(process.env.PORT ?? 3000);
  * `http://localhost:*`. Outside production the localhost default keeps dev
  * working. A blank value (e.g. compose `${X:-}`) counts as unset.
  */
-const IS_PRODUCTION_ENV =
-  process.env.NODE_ENV === 'production' || process.env.CITRATE_ENV === 'production';
+const IS_PRODUCTION_ENV = isProductionEnv(process.env);
 
 function rpOrigin(value: string | undefined, devDefault: string): string | undefined {
   const v = value?.trim();
@@ -745,7 +745,7 @@ function isLocalUrl(url: string | undefined): boolean {
  */
 export function assertProductionConfig(env: ConfigEnv): { warnings: string[] } {
   const isProd =
-    env.NODE_ENV === 'production' || env.CITRATE_ENV === 'production';
+    isProductionEnv(env);
 
   const problems: string[] = [];
   /** Non-fatal production notices (PBA-L3a-007: unset RP origins). */

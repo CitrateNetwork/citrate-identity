@@ -46,7 +46,7 @@ beforeAll(async () => {
   probe.close();
   baseUrl = `http://127.0.0.1:${port}`;
   provider = await createProvider(baseUrl, { googleEnabled: false, handoffStore: new InMemoryHandoffStore() });
-  mountAaRoutes(provider, { config, rpcUrl: 'http://127.0.0.1:9' });
+  mountAaRoutes(provider, { config, rpcUrl: 'http://127.0.0.1:9', stack: 'kernel' });
   mountGuardianRoutes(provider);
   server = createServer(provider.callback());
   await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));

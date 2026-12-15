@@ -33,6 +33,7 @@ import {
 
 import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
 import { sendAttestorOp, type AttestorOpConfig } from '../sbt/attestor-op.js';
+import { networkFees } from '../sbt/sponsored-op.js';
 import type { UserOpTransport } from '../sbt/chain.js';
 import { ACCOUNT_EXECUTE_ABI } from '../sbt/userop.js';
 import type {
@@ -147,10 +148,7 @@ export function userOpAttestorRegistry(
   const chain = {
     getNonce: (sender: Address, k: bigint) =>
       pub.readContract({ address: getAddress(cfg.entryPoint), abi: ENTRY_POINT_NONCE_ABI, functionName: 'getNonce', args: [sender, k] }),
-    async fees() {
-      const f = await pub.estimateFeesPerGas();
-      return { maxFeePerGas: f.maxFeePerGas ?? 0n, maxPriorityFeePerGas: f.maxPriorityFeePerGas ?? 0n };
-    },
+    fees: () => networkFees(pub),
   };
 
   const callOf = (call: RegistryCall) =>
