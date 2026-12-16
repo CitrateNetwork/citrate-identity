@@ -40,7 +40,7 @@ const TABLES = [
   'kyc_dedup_sbt_tags',
   'pq_account_binding',
 ];
-const ROUNDS = 12;
+const ROUNDS = 24;
 
 type Mw = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
 type Pool = { query(sql: string): Promise<unknown>; end(): Promise<void> };
@@ -82,9 +82,16 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
         DATABASE_URL: URL,
       } as NodeJS.ProcessEnv;
       // The one-person gate and the STARK attestor boot, each on its own pool, at the same time.
-      // Which one reaches the catalog first is timing: alternate who starts first.
-      const gateBoot = async (): Promise<void> => new DedupIndex(await newPool()).ensureSchema();
+      // Which one reaches the catalog first is timing: alternate who starts first, and sweep the
+      // background tasks' start across the routes' schema step (0 to 66 ms, 6 ms apart).
+      const lagMs = round % 2 === 0 ? (round / 2) * 6 : 0;
+      const lag = (): Promise<void> => new Promise((r) => setTimeout(r, lagMs));
+      const gateBoot = async (): Promise<void> => {
+        await lag();
+        await new DedupIndex(await newPool()).ensureSchema();
+      };
       const starkBoot = async (): Promise<void> => {
+        await lag();
         const pool = await newPool();
         await new DedupIndex(pool).ensureSchema();
         await new KycCaseStore(pool as never).ensureSchema();
