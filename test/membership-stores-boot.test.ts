@@ -12,7 +12,7 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type Provider from 'oidc-provider';
 
 const h = vi.hoisted(() => ({
@@ -52,6 +52,19 @@ const raceLoss = (): Error =>
     constraint: 'pg_type_typname_nsp_index',
   });
 const starting = (): Error => Object.assign(new Error('the database system is starting up'), { code: '57P03' });
+
+// The route reads its secret list from the process environment, as the server does.
+const saved = { m: process.env.MEMBERSHIP_KYC_STATUS_SECRETS, w: process.env.KYC_WEBHOOK_SECRET };
+beforeAll(() => {
+  process.env.MEMBERSHIP_KYC_STATUS_SECRETS = ENV.MEMBERSHIP_KYC_STATUS_SECRETS;
+  process.env.KYC_WEBHOOK_SECRET = ENV.KYC_WEBHOOK_SECRET;
+});
+afterAll(() => {
+  process.env.MEMBERSHIP_KYC_STATUS_SECRETS = saved.m;
+  process.env.KYC_WEBHOOK_SECRET = saved.w;
+  if (saved.m === undefined) delete process.env.MEMBERSHIP_KYC_STATUS_SECRETS;
+  if (saved.w === undefined) delete process.env.KYC_WEBHOOK_SECRET;
+});
 
 beforeEach(() => {
   const db = newDb();

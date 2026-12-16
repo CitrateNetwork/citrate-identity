@@ -16,7 +16,7 @@
  * Run: TEST_DATABASE_URL=postgres://postgres:x@127.0.0.1:55432/postgres npx vitest run test/membership-schema-race-real-pg.test.ts
  * (files that use the scratch database share its tables: run them with --no-file-parallelism)
  */
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type Provider from 'oidc-provider';
 
 import { KycCaseStore } from '../src/kyc-cases-pg.js';
@@ -53,7 +53,17 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
     pools.push(p);
     return p;
   };
+  // The route reads its secret list from the process environment, as the server does.
+  const saved = { m: process.env.MEMBERSHIP_KYC_STATUS_SECRETS, w: process.env.KYC_WEBHOOK_SECRET };
+  beforeAll(() => {
+    process.env.MEMBERSHIP_KYC_STATUS_SECRETS = `paymaster-sponsor:${SECRET}`;
+    process.env.KYC_WEBHOOK_SECRET = 'webhook-secret-0123456789';
+  });
   afterAll(async () => {
+    process.env.MEMBERSHIP_KYC_STATUS_SECRETS = saved.m;
+    process.env.KYC_WEBHOOK_SECRET = saved.w;
+    if (saved.m === undefined) delete process.env.MEMBERSHIP_KYC_STATUS_SECRETS;
+    if (saved.w === undefined) delete process.env.KYC_WEBHOOK_SECRET;
     await Promise.all(pools.map((p) => p.end().catch(() => undefined)));
   });
 
