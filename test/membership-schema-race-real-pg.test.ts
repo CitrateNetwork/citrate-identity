@@ -82,13 +82,25 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
         DATABASE_URL: URL,
       } as NodeJS.ProcessEnv;
       // The one-person gate and the STARK attestor boot, each on its own pool, at the same time.
-      const gate = (async () => new DedupIndex(await newPool()).ensureSchema())();
-      const stark = (async () => {
+      // Which one reaches the catalog first is timing: alternate who starts first.
+      const gateBoot = async (): Promise<void> => new DedupIndex(await newPool()).ensureSchema();
+      const starkBoot = async (): Promise<void> => {
         const pool = await newPool();
         await new DedupIndex(pool).ensureSchema();
         await new KycCaseStore(pool as never).ensureSchema();
-      })();
-      const routes = mountMembershipKycStatusFromEnv(provider, env);
+      };
+      let gate: Promise<void>;
+      let stark: Promise<void>;
+      let routes: Promise<unknown>;
+      if (round % 2 === 0) {
+        routes = mountMembershipKycStatusFromEnv(provider, env);
+        gate = gateBoot();
+        stark = starkBoot();
+      } else {
+        gate = gateBoot();
+        stark = starkBoot();
+        routes = mountMembershipKycStatusFromEnv(provider, env);
+      }
       const settled = await Promise.allSettled([gate, stark, routes]);
       for (const s of settled.slice(0, 2)) if (s.status === 'rejected') creatorFailures.push(String((s.reason as Error).message));
       if (settled[2]!.status === 'rejected') throw (settled[2] as PromiseRejectedResult).reason;
