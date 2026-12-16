@@ -24,7 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Pool, QueryResult } from 'pg';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<QueryResult>;
@@ -127,7 +127,7 @@ export class KycAuditLog {
 
   static async connect(databaseUrl: string): Promise<KycAuditLog> {
     const { Pool } = await import('pg');
-    const pool: Pool = new Pool({ connectionString: databaseUrl });
+    const pool: Pool = new Pool(pgPoolOptions(databaseUrl));
     const log = new KycAuditLog(pool);
     await log.ensureSchema();
     return log;

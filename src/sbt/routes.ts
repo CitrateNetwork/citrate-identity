@@ -46,6 +46,7 @@ import { AttestorMintService, MintRefused, type AttestorMintConfig } from './att
 import { MODE_ATTESTOR, checkRpcUrl, viemSbtChain } from './chain.js';
 import { PgMintStore } from './mint-store-pg.js';
 import { serviceOpTransport } from './sponsored-op.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -196,7 +197,7 @@ export async function mountSbtMintFromEnv(
     if (keyProblems.length > 0) throw new Error(keyProblems.join('; '));
 
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: db });
+    const pool = new Pool(pgPoolOptions(db));
     const store = new PgMintStore(pool);
     await store.ensureSchema();
     const index = new DedupIndex(pool);

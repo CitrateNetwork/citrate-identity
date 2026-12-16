@@ -19,6 +19,10 @@
  * key files) and no guardian or recovery setting, its configuration on chain is still the one it
  * was created with, and its keys are not a signer of the attestor account. The boot runs in the
  * background and never delays the server (the 2026-12-13 lesson of the STARK attestor).
+ * A refused boot (a config error or a check the chain does not pass) leaves the faucet off with
+ * its reason logged; a boot that could not read the chain or the database is retried in the
+ * background with backoff (1 s doubling to 60 s) until it passes (N-1, #115). /health shows the
+ * state as `faucetStarter` (`starterFaucetHealth`).
  *
  *   FAUCET_STARTER=on                     explicit opt-in
  *   FAUCET_STARTER_ACCOUNT                the faucet's PQAccount (never the attestor's)
@@ -65,6 +69,7 @@ import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/rou
 import { networkFees, serviceOpTransport } from '../sbt/sponsored-op.js';
 import { MAX_AMOUNT_WEI, MAX_CLAIMS_PER_DAY_CEILING, StarterClaimService, type StarterChain, type StarterClaimConfig } from './starter-claim.js';
 import { PgStarterClaimStore } from './starter-store-pg.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -327,29 +332,53 @@ const CURRENT_CONFIG_HASH_ABI = [
   { type: 'function', name: 'currentConfigHash', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes32' }] },
 ] as const;
 
-async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: StarterClaimService; workerIntervalSec: number }> {
-  const pq = parsePqAccountEnv(env);
-  const db = env.DATABASE_URL?.trim();
-  if (!pq || !db) throw new Error('needs the PQAccount env (CITRATE_PQ_ACCOUNT_*) and DATABASE_URL');
-  if (!mldsaSupported()) throw new Error('this Node build has no ML-DSA-65 (needs Node >= 24.7)');
-  const audit = getKycAuditLog();
-  if (!audit) throw new Error('no KYC audit log (KYC_PROVIDER=inhouse boots it); refusing to pay unaudited');
-  checkPauseFolder(m.pauseFile);
-  if (checkAttestorOrigin(pq.factory, pq.implementation, m.faucet, m.faucetFactoryData)) {
-    throw new Error('FAUCET_STARTER_FACTORY_DATA is not the createAccount(cfg, userSalt) calldata of FAUCET_STARTER_ACCOUNT');
+/**
+ * A boot refusal: a config error or a boot check the chain does not pass. The faucet stays off
+ * (with this reason logged) until the operator fixes it and restarts. Any other boot failure
+ * (an RPC or database error) is retried in the background (N-1, #115).
+ */
+export class StarterBootRefused extends Error {
+  override name = 'StarterBootRefused';
+}
+
+/** Run a config step; whatever it throws is a refusal. */
+function asRefusal<T>(step: () => T): T {
+  try {
+    return step();
+  } catch (e) {
+    if (e instanceof StarterBootRefused) throw e;
+    throw new StarterBootRefused(e instanceof Error ? e.message : 'config refused');
   }
+}
+
+async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: StarterClaimService; workerIntervalSec: number }> {
+  // Config: everything here is local and deterministic, so a failure is a refusal.
+  const { pq, db, audit } = asRefusal(() => {
+    const pq = parsePqAccountEnv(env);
+    const db = env.DATABASE_URL?.trim();
+    if (!pq || !db) throw new Error('needs the PQAccount env (CITRATE_PQ_ACCOUNT_*) and DATABASE_URL');
+    if (!mldsaSupported()) throw new Error('this Node build has no ML-DSA-65 (needs Node >= 24.7)');
+    const audit = getKycAuditLog();
+    if (!audit) throw new Error('no KYC audit log (KYC_PROVIDER=inhouse boots it); refusing to pay unaudited');
+    checkPauseFolder(m.pauseFile);
+    if (checkAttestorOrigin(pq.factory, pq.implementation, m.faucet, m.faucetFactoryData)) {
+      throw new Error('FAUCET_STARTER_FACTORY_DATA is not the createAccount(cfg, userSalt) calldata of FAUCET_STARTER_ACCOUNT');
+    }
+    return { pq, db, audit };
+  });
+  // Chain checks: a check the chain does not pass is a refusal; a failed read is retried.
 
   const client = createCitratePublicClient(pq.rpcUrl);
   const problems = await verifyPqStackOnChain(client, pq);
-  if (problems.length > 0) throw new Error(problems.join('; '));
+  if (problems.length > 0) throw new StarterBootRefused(problems.join('; '));
   const sbtChain = viemSbtChain(client, { sbt: m.sbt, entryPoint: m.entryPoint });
   const code = (await client.getCode({ address: m.faucet })) ?? '0x';
-  if (/^0x0*$/.test(code)) throw new Error('FAUCET_STARTER_ACCOUNT has no code (deploy the account first)');
+  if (/^0x0*$/.test(code)) throw new StarterBootRefused('FAUCET_STARTER_ACCOUNT has no code (deploy the account first)');
   let key;
   try {
     key = loadFileAttestorBackend(m.seedFile, m.secpKeyFile);
   } catch {
-    throw new Error('the faucet key files could not be loaded (FAUCET_STARTER_MLDSA_SEED_FILE, FAUCET_STARTER_SECP_KEY_FILE: 32 bytes each, mode 0400 or 0600, owned by the service user)');
+    throw new StarterBootRefused('the faucet key files could not be loaded (FAUCET_STARTER_MLDSA_SEED_FILE, FAUCET_STARTER_SECP_KEY_FILE: 32 bytes each, mode 0400 or 0600, owned by the service user)');
   }
   // The attestor account is read whenever one is configured; a failed read fails the boot.
   const faucetProblems = checkFaucetAccount({
@@ -360,15 +389,24 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     signerIndex: m.signerIndex,
     ...(m.attestorAccount ? { attestor: await sbtChain.attestorAccount(m.attestorAccount) } : {}),
   });
-  if (faucetProblems.length > 0) throw new Error(`FAUCET_STARTER_ACCOUNT failed its boot check: ${faucetProblems.join('; ')}`);
+  if (faucetProblems.length > 0) throw new StarterBootRefused(`FAUCET_STARTER_ACCOUNT failed its boot check: ${faucetProblems.join('; ')}`);
 
+  // Stores: one pool, closed again if a schema step fails (the boot is then retried).
   const { Pool } = await import('pg');
-  const pool = new Pool({ connectionString: db });
+  const pool = new Pool(pgPoolOptions(db));
   const store = new PgStarterClaimStore(pool);
-  await store.ensureSchema();
   const index = new DedupIndex(pool);
-  await index.ensureSchema();
-  const cases = await KycCaseStore.connect(db);
+  const cases = new KycCaseStore(pool);
+  const accounts = new PgPqAccountBindingStore(pool);
+  try {
+    await store.ensureSchema();
+    await index.ensureSchema();
+    await cases.ensureSchema();
+    await accounts.ensureSchema();
+  } catch (e) {
+    await pool.end().catch(() => undefined);
+    throw e;
+  }
   const chain: StarterChain = {
     memberTokens: (a) => sbtChain.balanceOf(a),
     getCode: async (a) => ((await client.getCode({ address: a })) ?? '0x') as Hex,
@@ -399,7 +437,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
         return p ? { personId, status: p.status } : null;
       },
     },
-    accounts: await PgPqAccountBindingStore.connect(db),
+    accounts,
     store,
     chain,
     transport: serviceOpTransport({
@@ -425,10 +463,38 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
  * Mounts the routes and starts the boot in the background. Returns the holder and a promise that
  * settles when the boot has finished either way (tests await it; the server does not).
  */
+/**
+ * The starter faucet's state, shown on /health as `faucetStarter` (N-1, #115). Informational:
+ * /health still answers 200.
+ *   unconfigured  FAUCET_STARTER unset (not shown on /health);
+ *   starting      the boot checks are running;
+ *   retrying      a boot check could not be read (an RPC or database error): the routes answer
+ *                 503 faucet_starting and the boot is retried with backoff until it passes;
+ *   on            the faucet serves claims;
+ *   off           refused (a config error or a boot check the chain does not pass): the reason is
+ *                 in the log; fix it and restart.
+ */
+export interface StarterFaucetHealth {
+  ready: boolean;
+  state: 'unconfigured' | 'starting' | 'retrying' | 'on' | 'off';
+  reason?: 'refused';
+  /** Failed boot attempts so far (retrying, or on after a retry). */
+  failures?: number;
+}
+
+let faucetHealth: StarterFaucetHealth = { ready: false, state: 'unconfigured' };
+
+/** A snapshot for /health; never throws. */
+export function starterFaucetHealth(): StarterFaucetHealth {
+  return { ...faucetHealth };
+}
+
+const why = (err: unknown): string => (err instanceof Error ? err.message : 'setup failed');
+
 export function mountStarterClaimFromEnv(
   provider: Provider,
   env: NodeJS.ProcessEnv,
-  deps: { redis?: RedisLike; boot?: typeof boot } = {},
+  deps: { redis?: RedisLike; boot?: typeof boot; retry?: { baseMs: number; maxMs: number } } = {},
 ): { holder: StarterHolder; ready: Promise<void> } {
   const holder: StarterHolder = {};
   mountStarterClaimRoutes(provider, { holder, limiter: createRateLimiter(deps.redis) });
@@ -436,38 +502,75 @@ export function mountStarterClaimFromEnv(
   try {
     m = parseStarterEnv(env);
   } catch (err) {
+    faucetHealth = { ready: false, state: 'off', reason: 'refused' };
     // eslint-disable-next-line no-console
-    console.error(`[faucet-starter] disabled: ${err instanceof Error ? err.message : 'setup failed'}`);
+    console.error(`[faucet-starter] disabled: ${why(err)}`);
+    return { holder, ready: Promise.resolve() };
   }
-  if (!m) return { holder, ready: Promise.resolve() };
+  if (!m) {
+    faucetHealth = { ready: false, state: 'unconfigured' };
+    return { holder, ready: Promise.resolve() };
+  }
   holder.starting = true;
+  faucetHealth = { ready: false, state: 'starting' };
   const parsed = m;
-  const ready = (deps.boot ?? boot)(parsed, env)
-    .then(({ service, workerIntervalSec }) => {
-      holder.service = service;
-      let running = false;
-      const timer = setInterval(() => {
-        if (running) return; // never two overlapping worker passes in one process
-        running = true;
-        void service
-          .processDue()
-          .catch(() => {
-            // eslint-disable-next-line no-console
-            console.error('[faucet-starter] worker step failed');
-          })
-          .finally(() => {
-            running = false;
-          });
-      }, workerIntervalSec * 1000);
-      timer.unref();
-    })
-    .catch((err: unknown) => {
+  const run = deps.boot ?? boot;
+  const baseMs = deps.retry?.baseMs ?? 1_000;
+  const maxMs = deps.retry?.maxMs ?? 60_000;
+  let failures = 0;
+
+  const start = (service: StarterClaimService, workerIntervalSec: number): void => {
+    holder.service = service;
+    faucetHealth = { ready: true, state: 'on', ...(failures > 0 ? { failures } : {}) };
+    if (failures > 0) {
       // eslint-disable-next-line no-console
-      console.error(`[faucet-starter] disabled: ${err instanceof Error ? err.message : 'setup failed'}`);
-    })
-    .finally(() => {
-      holder.starting = false;
-    });
+      console.log(`[faucet-starter] boot checks passed after ${failures} failed attempt(s)`);
+    }
+    let running = false;
+    const timer = setInterval(() => {
+      if (running) return; // never two overlapping worker passes in one process
+      running = true;
+      void service
+        .processDue()
+        .catch(() => {
+          // eslint-disable-next-line no-console
+          console.error('[faucet-starter] worker step failed');
+        })
+        .finally(() => {
+          running = false;
+        });
+    }, workerIntervalSec * 1000);
+    timer.unref();
+  };
+
+  const ready = new Promise<void>((resolve) => {
+    const attempt = (): void => {
+      run(parsed, env)
+        .then(({ service, workerIntervalSec }) => {
+          start(service, workerIntervalSec);
+          holder.starting = false;
+          resolve();
+        })
+        .catch((err: unknown) => {
+          if (err instanceof StarterBootRefused) {
+            faucetHealth = { ready: false, state: 'off', reason: 'refused' };
+            holder.starting = false;
+            // eslint-disable-next-line no-console
+            console.error(`[faucet-starter] disabled: ${why(err)}`);
+            resolve();
+            return;
+          }
+          failures += 1;
+          faucetHealth = { ready: false, state: 'retrying', failures };
+          const delay = Math.min(maxMs, baseMs * 2 ** Math.min(30, failures - 1));
+          // eslint-disable-next-line no-console
+          console.error(`[faucet-starter] boot checks could not complete (attempt ${failures}): ${why(err)}; retrying in ${Math.round(delay / 1000)} s`);
+          const t = setTimeout(attempt, delay);
+          t.unref?.();
+        });
+    };
+    attempt();
+  });
   return { holder, ready };
 }
 

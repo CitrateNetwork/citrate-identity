@@ -21,7 +21,7 @@ import type {
   UpsertOutcome,
 } from './directory.js';
 import { getAddress } from 'ethers';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 /** The slice of `pg.Pool` this store needs (keeps tests off a real driver). */
 export interface PgLike {
@@ -55,7 +55,7 @@ export class PgDirectoryStore implements DirectoryStore {
 
   static async connect(databaseUrl: string): Promise<PgDirectoryStore> {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool(pgPoolOptions(databaseUrl));
     const store = new PgDirectoryStore(pool as unknown as PgLike);
     await store.ensureSchema();
     return store;

@@ -72,3 +72,16 @@ export function serializeSchema<T>(fn: () => Promise<T>, opts: SerializeSchemaOp
   tail = run.catch(() => undefined);
   return run;
 }
+
+/**
+ * How long a pool waits for a new Postgres connection before it fails (#118). Without it a
+ * connect that never answers waits forever, and with schema steps serialized one hung boot
+ * step would hold every later one. A failed connect fails the step, and the caller's own
+ * handling (the background retry of the membership routes and the starter faucet) takes over.
+ */
+export const PG_CONNECT_TIMEOUT_MS = 10_000;
+
+/** Options for a service pool: the connection string plus the bounded connect timeout. */
+export function pgPoolOptions(connectionString: string): { connectionString: string; connectionTimeoutMillis: number } {
+  return { connectionString, connectionTimeoutMillis: PG_CONNECT_TIMEOUT_MS };
+}

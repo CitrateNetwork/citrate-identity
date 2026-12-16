@@ -33,7 +33,7 @@
 
 import type { LinkedWallet, WalletRegistry } from './identity-registry.js';
 import { WalletRegistryError } from './identity-registry.js';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 /** The slice of `pg.Pool` this store needs (keeps tests off a real driver). */
 export interface PgLike {
@@ -135,7 +135,7 @@ export class PgWalletRegistry implements WalletRegistry {
 
   static async connect(databaseUrl: string): Promise<PgWalletRegistry> {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool(pgPoolOptions(databaseUrl));
     const store = new PgWalletRegistry(pool as unknown as PgLike);
     await store.ensureSchema();
     return store;

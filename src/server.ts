@@ -34,7 +34,7 @@ import { mountOAuthBounce } from './oauth-bounce.js';
 import { mountAaRoutes, parseAaStack } from './aa/aa-routes.js';
 import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
-import { mountStarterClaimFromEnv } from './faucet/starter-routes.js';
+import { mountStarterClaimFromEnv, starterFaucetHealth } from './faucet/starter-routes.js';
 import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
 import { membershipStoresHealth, mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
@@ -304,9 +304,12 @@ export async function createProvider(
     // (no DATABASE_URL), like starkAttestor when unconfigured.
     components: () => {
       const membershipStores = membershipStoresHealth();
+      const faucetStarter = starterFaucetHealth();
       return {
         starkAttestor: starkAttestorMonitor.health(),
         ...(membershipStores.state === 'off' ? {} : { membershipStores }),
+        // N-1 (#115): the starter faucet's boot state; omitted when FAUCET_STARTER is unset.
+        ...(faucetStarter.state === 'unconfigured' ? {} : { faucetStarter }),
       };
     },
   });

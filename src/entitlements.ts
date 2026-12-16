@@ -64,7 +64,7 @@
  */
 
 import type { KycStatus } from './kyc.js';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 /** The claim body, matching the RP `Entitlement` shape Atlas consumes. */
 export interface EntitlementClaim {
@@ -150,7 +150,7 @@ export class EntitlementStore {
   /** Connect to `databaseUrl`, ensure the schema, return a ready store. */
   static async connect(databaseUrl: string): Promise<EntitlementStore> {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl }) as unknown as PgLike;
+    const pool = new Pool(pgPoolOptions(databaseUrl)) as unknown as PgLike;
     const store = new EntitlementStore(pool);
     await store.ensureSchema();
     return store;

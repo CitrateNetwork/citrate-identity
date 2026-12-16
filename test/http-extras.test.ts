@@ -116,6 +116,14 @@ describe('/health: membership stores component (R-2)', () => {
   });
 });
 
+describe('/health: starter faucet component (N-1)', () => {
+  it('omits faucetStarter when FAUCET_STARTER is unset', async () => {
+    const body = (await (await fetch(`${baseUrl}/health`)).json()) as Record<string, unknown>;
+    expect(body.status).toBe('ok');
+    expect('faucetStarter' in body).toBe(false);
+  });
+});
+
 describe('CORS (RP cross-origin)', () => {
   it('echoes an allow-listed RP origin with credentials', async () => {
     const res = await fetch(`${baseUrl}/health`, {

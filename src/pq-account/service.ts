@@ -22,7 +22,7 @@ import {
   verifyCounterfactual1271,
   type NewAccountRefusal,
 } from './account.js';
-import { serializeSchema } from '../pg-schema.js';
+import { pgPoolOptions, serializeSchema } from '../pg-schema.js';
 
 export interface PqAccountBinding {
   sub: string;
@@ -106,7 +106,7 @@ export class PgPqAccountBindingStore implements PqAccountBindingStore {
 
   static async connect(databaseUrl: string): Promise<PgPqAccountBindingStore> {
     const { Pool } = await import('pg');
-    const s = new PgPqAccountBindingStore(new Pool({ connectionString: databaseUrl }));
+    const s = new PgPqAccountBindingStore(new Pool(pgPoolOptions(databaseUrl)));
     await s.ensureSchema();
     return s;
   }

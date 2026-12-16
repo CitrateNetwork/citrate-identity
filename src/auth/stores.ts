@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 
 import { type PgLike, type UserRecord } from './users-pg.js';
 import { type WebAuthnCredentialRecord } from './webauthn-pg.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 /** User store shape used by the password + webauthn + google HTTP routes. */
 export interface UserStore {
@@ -409,7 +410,7 @@ export async function initAuthStoresFromEnv(
     const { Pool } = await import('pg');
     const { PgUserStore } = await import('./users-pg.js');
     const { PgWebAuthnCredentialStore } = await import('./webauthn-pg.js');
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool(pgPoolOptions(databaseUrl));
     const u = new PgUserStore(pool as unknown as PgLike);
     const w = new PgWebAuthnCredentialStore(pool as unknown as PgLike);
     await u.ensureSchema();

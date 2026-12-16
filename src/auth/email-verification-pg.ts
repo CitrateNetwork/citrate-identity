@@ -21,7 +21,7 @@
  */
 
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
-import { serializeSchema } from '../pg-schema.js';
+import { pgPoolOptions, serializeSchema } from '../pg-schema.js';
 
 export const CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const MAX_ATTEMPTS = 5; // verify tries per issued code
@@ -325,7 +325,7 @@ export async function initEmailVerificationStoreFromEnv(
   const databaseUrl = env.DATABASE_URL;
   if (databaseUrl && databaseUrl.trim() !== '') {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool(pgPoolOptions(databaseUrl));
     const s = new PgEmailVerificationStore(pool as unknown as PgLike);
     await s.ensureSchema();
     setEmailVerificationStore(s);

@@ -15,6 +15,7 @@ import {
   CREATION_HEADER,
   STARTER_PATH,
   mountStarterClaimFromEnv,
+  StarterBootRefused,
   mountStarterClaimRoutes,
   parseStarterEnv,
   pauseSwitch,
@@ -254,7 +255,8 @@ describe('boot: in the background, fail closed', () => {
     const p1 = fakeProvider('http://127.0.0.1', () => undefined);
     const failed = mountStarterClaimFromEnv(p1 as never, goodEnv(), {
       boot: (async () => {
-        throw new Error('FAUCET_STARTER_ACCOUNT has no code (deploy the account first)');
+        // A refusal (N-1, #115: any other failure is retried in the background).
+        throw new StarterBootRefused('FAUCET_STARTER_ACCOUNT has no code (deploy the account first)');
       }) as never,
     });
     await failed.ready;
