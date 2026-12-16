@@ -5,6 +5,7 @@
  * no person tag (the tag lives with the dedup index, kyc_dedup_sbt_tags).
  */
 import type { Address, Hex } from 'viem';
+import { serializeSchema } from '../pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
@@ -109,8 +110,10 @@ export class PgMintStore implements MintStore {
   constructor(private readonly pool: PgLike) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
-    await this.pool.query(SUBMISSIONS);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+      await this.pool.query(SUBMISSIONS);
+    });
   }
 
   async recordSubmission(userOpHash: Hex, personId: string, at: number): Promise<void> {

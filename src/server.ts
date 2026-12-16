@@ -36,7 +36,7 @@ import { mountPqAccountFromEnv } from './pq-account/routes.js';
 import { mountSbtMintFromEnv } from './sbt/routes.js';
 import { mountStarterClaimFromEnv } from './faucet/starter-routes.js';
 import { mountStarkMembershipFromEnv, type StarkBoot } from './attestor/stark-routes.js';
-import { mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
+import { membershipStoresHealth, mountMembershipKycStatusFromEnv } from './sbt/kyc-status-routes.js';
 import { starkAttestorMonitor } from './attestor/stark-health.js';
 import { mountGuardianRoutes } from './aa/guardian-routes.js';
 import { mountPqRecoveryFromEnv } from './pq-recovery/routes.js';
@@ -299,7 +299,16 @@ export async function createProvider(
   mountHttpExtras(provider, {
     ...(pingRedis ? { pingRedis } : {}),
     ...(pingDb ? { pingDb } : {}),
-    components: () => ({ starkAttestor: starkAttestorMonitor.health() }),
+    // R-2: membershipStores is not ready while /membership/kyc-status and /membership/standing
+    // wait on their stores (retried in the background, no restart needed); omitted when off
+    // (no DATABASE_URL), like starkAttestor when unconfigured.
+    components: () => {
+      const membershipStores = membershipStoresHealth();
+      return {
+        starkAttestor: starkAttestorMonitor.health(),
+        ...(membershipStores.state === 'off' ? {} : { membershipStores }),
+      };
+    },
   });
 
   // PBA-L3a-008: account-wide revocation epoch (password reset / log out

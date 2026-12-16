@@ -13,6 +13,7 @@
  * `faucet_starter_submissions`, written only by `starter-claim.ts`.
  */
 import type { Address, Hex } from 'viem';
+import { serializeSchema } from '../pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
@@ -172,11 +173,13 @@ export class PgStarterClaimStore implements StarterClaimStore {
   constructor(private readonly pool: PgPoolLike) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
-    await this.pool.query(SUBMISSIONS);
-    // A database that held these tables in their first shape (a rehearsal network) gains the two later columns.
-    await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS day_slot_at bigint');
-    await this.pool.query('ALTER TABLE faucet_starter_submissions ADD COLUMN IF NOT EXISTS accepted_at bigint');
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+      await this.pool.query(SUBMISSIONS);
+      // A database that held these tables in their first shape (a rehearsal network) gains the two later columns.
+      await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS day_slot_at bigint');
+      await this.pool.query('ALTER TABLE faucet_starter_submissions ADD COLUMN IF NOT EXISTS accepted_at bigint');
+    });
   }
 
   private async one(sql: string, params: unknown[]): Promise<ClaimRow | null> {

@@ -18,6 +18,7 @@
 
 import { Pool } from 'pg';
 import { SanctionsScreener, loadSanctionsList, type SanctionsEntry } from './kyc-screening.js';
+import { serializeSchema } from './pg-schema.js';
 
 const CSL_URL_DEFAULT =
   'https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.csv';
@@ -127,13 +128,15 @@ export async function fetchCsl(
 
 // ── snapshot store (one row) ──
 async function ensureSchema(p: Pool): Promise<void> {
-  await p.query(`CREATE TABLE IF NOT EXISTS sanctions_snapshot (
+  await serializeSchema(() =>
+    p.query(`CREATE TABLE IF NOT EXISTS sanctions_snapshot (
     id int PRIMARY KEY DEFAULT 1,
     version text NOT NULL,
     entries jsonb NOT NULL,
     ingested_at bigint NOT NULL,
     CONSTRAINT sanctions_snapshot_singleton CHECK (id = 1)
-  )`);
+  )`),
+  );
 }
 
 async function saveSnapshot(p: Pool, entries: SanctionsEntry[], version: string, now: number): Promise<void> {

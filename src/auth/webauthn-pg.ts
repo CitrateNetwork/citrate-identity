@@ -25,6 +25,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { type PgLike } from './users-pg.js';
+import { serializeSchema } from '../pg-schema.js';
 
 export interface WebAuthnCredentialRecord {
   id: string;
@@ -97,10 +98,12 @@ export class PgWebAuthnCredentialStore {
   }
 
   async ensureSchema(): Promise<void> {
-    const probe = await this.pool.query(TABLE_EXISTS_SQL);
-    if (probe.rows.length === 0) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    }
+    await serializeSchema(async () => {
+      const probe = await this.pool.query(TABLE_EXISTS_SQL);
+      if (probe.rows.length === 0) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      }
+    });
   }
 
   /** Insert a new credential after a successful registration. */

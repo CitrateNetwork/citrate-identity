@@ -11,6 +11,7 @@
 import type { Hex } from 'viem';
 
 import type { PgLike } from '../sbt/mint-store-pg.js';
+import { serializeSchema } from '../pg-schema.js';
 
 export type StarkRowStatus = 'active' | 'revoked';
 
@@ -73,7 +74,9 @@ export class PgStarkCommitmentStore {
   constructor(private readonly pool: PgLike) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+    });
   }
 
   async getByPerson(personId: string): Promise<StarkCommitmentRow | null> {

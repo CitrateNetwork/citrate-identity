@@ -29,6 +29,7 @@ import {
   type KycStatus,
   type KycStore,
 } from './kyc.js';
+import { serializeSchema } from './pg-schema.js';
 
 /**
  * The minimal `pg`-compatible surface this store needs. `pg.Pool` satisfies it,
@@ -160,13 +161,15 @@ export class PgKycStore implements KycStore {
 
   /** CREATE TABLE IF NOT EXISTS — safe to run on every boot (idempotent). */
   async ensureSchema(): Promise<void> {
-    const probe = await this.pool.query(TABLE_EXISTS_SQL);
-    const exists = probe.rows.length > 0;
-    if (!exists) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    }
-    const col = await this.pool.query(CHECKS_COLUMN_EXISTS_SQL);
-    if (col.rows.length === 0) await this.pool.query(ADD_CHECKS_COLUMN_SQL);
+    await serializeSchema(async () => {
+      const probe = await this.pool.query(TABLE_EXISTS_SQL);
+      const exists = probe.rows.length > 0;
+      if (!exists) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      }
+      const col = await this.pool.query(CHECKS_COLUMN_EXISTS_SQL);
+      if (col.rows.length === 0) await this.pool.query(ADD_CHECKS_COLUMN_SQL);
+    });
   }
 
   async get(address: string): Promise<KycClaim | undefined> {

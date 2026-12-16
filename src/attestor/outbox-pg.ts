@@ -17,6 +17,7 @@ import type { PgLike } from '../kyc-cases-pg.js';
 import type { AttestorOutbox } from './attestor-client.js';
 import { canonicalCommitment } from './stark-tree.js';
 import type { RegistryCall, Scope } from './registry-port.js';
+import { serializeSchema } from '../pg-schema.js';
 
 const SCHEMA = `CREATE TABLE IF NOT EXISTS attestor_outbox (
   seq         bigserial,
@@ -42,7 +43,9 @@ export class PgAttestorOutbox implements AttestorOutbox {
   }
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+    });
   }
 
   async pending(scope: Scope): Promise<{ adds: Hex[]; revokes: Hex[] }> {

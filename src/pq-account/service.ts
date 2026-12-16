@@ -22,6 +22,7 @@ import {
   verifyCounterfactual1271,
   type NewAccountRefusal,
 } from './account.js';
+import { serializeSchema } from '../pg-schema.js';
 
 export interface PqAccountBinding {
   sub: string;
@@ -111,8 +112,10 @@ export class PgPqAccountBindingStore implements PqAccountBindingStore {
   }
 
   async ensureSchema(): Promise<void> {
-    const exists = await this.pool.query('SELECT 1 FROM information_schema.tables WHERE table_name = $1 LIMIT 1', ['pq_account_binding']);
-    if (exists.rows.length === 0) await this.pool.query(TABLE);
+    await serializeSchema(async () => {
+      const exists = await this.pool.query('SELECT 1 FROM information_schema.tables WHERE table_name = $1 LIMIT 1', ['pq_account_binding']);
+      if (exists.rows.length === 0) await this.pool.query(TABLE);
+    });
   }
 
   async get(sub: string) {

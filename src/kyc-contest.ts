@@ -27,6 +27,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { PgLike } from './kyc-cases-pg.js';
+import { serializeSchema } from './pg-schema.js';
 
 export const REFUSAL_CODES = Object.freeze({
   ADULT_UNDER_18: { overturnable: true, reviewersToOverturn: 1 },
@@ -121,9 +122,11 @@ export class ContestStore {
   constructor(private readonly pool: PgLike) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
-    await this.pool.query(SCHEMA_REFUSALS);
-    await this.pool.query(SCHEMA_OPEN);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+      await this.pool.query(SCHEMA_REFUSALS);
+      await this.pool.query(SCHEMA_OPEN);
+    });
   }
 
   /** The engine records a coded refusal for a case (latest wins). */

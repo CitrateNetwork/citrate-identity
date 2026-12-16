@@ -22,6 +22,7 @@ import { createHash } from 'node:crypto';
 import type { KycCaseStore, PgLike } from './kyc-cases-pg.js';
 import { openField } from './kyc-crypto.js';
 import type { SanctionsEntry, SanctionsScreener } from './kyc-screening.js';
+import { serializeSchema } from './pg-schema.js';
 
 export class RescreenError extends Error {
   constructor(message: string) {
@@ -96,7 +97,9 @@ export class RevocationQueue {
   ) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+    });
   }
 
   async get(caseId: string): Promise<RevocationItem | null> {

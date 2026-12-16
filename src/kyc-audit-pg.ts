@@ -24,6 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import type { Pool, QueryResult } from 'pg';
+import { serializeSchema } from './pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<QueryResult>;
@@ -138,18 +139,20 @@ export class KycAuditLog {
   }
 
   async ensureSchema(): Promise<void> {
-    if ((await this.pool.query(EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_SQL);
-    }
-    if ((await this.pool.query(LOCK_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_LOCK_SQL);
-    }
-    try {
-      await this.pool.query('INSERT INTO kyc_audit_lock (id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM kyc_audit_lock WHERE id = 1)');
-    } catch (e) {
-      // Another process inserted the row at the same moment: it exists, which is all that is needed.
-      if ((await this.pool.query('SELECT 1 FROM kyc_audit_lock WHERE id = 1')).rows.length === 0) throw e;
-    }
+    await serializeSchema(async () => {
+      if ((await this.pool.query(EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_SQL);
+      }
+      if ((await this.pool.query(LOCK_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_LOCK_SQL);
+      }
+      try {
+        await this.pool.query('INSERT INTO kyc_audit_lock (id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM kyc_audit_lock WHERE id = 1)');
+      } catch (e) {
+        // Another process inserted the row at the same moment: it exists, which is all that is needed.
+        if ((await this.pool.query('SELECT 1 FROM kyc_audit_lock WHERE id = 1')).rows.length === 0) throw e;
+      }
+    });
   }
 
   /**

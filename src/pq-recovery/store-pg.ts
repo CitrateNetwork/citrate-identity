@@ -22,6 +22,7 @@
  * (information_schema probe, like the other stores).
  */
 import { createHash, randomBytes } from 'node:crypto';
+import { serializeSchema } from '../pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[]; rowCount?: number | null }>;
@@ -172,10 +173,12 @@ export class PgPqRecoveryStore {
   }
 
   async ensureSchema(): Promise<void> {
-    for (const t of PQ_RECOVERY_TABLES) {
-      const exists = await this.pool.query('SELECT 1 FROM information_schema.tables WHERE table_name = $1 LIMIT 1', [t]);
-      if (exists.rows.length === 0) await this.pool.query(SCHEMA[t]);
-    }
+    await serializeSchema(async () => {
+      for (const t of PQ_RECOVERY_TABLES) {
+        const exists = await this.pool.query('SELECT 1 FROM information_schema.tables WHERE table_name = $1 LIMIT 1', [t]);
+        if (exists.rows.length === 0) await this.pool.query(SCHEMA[t]);
+      }
+    });
   }
 
   // ── challenges ──

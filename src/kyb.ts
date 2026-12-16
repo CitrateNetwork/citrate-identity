@@ -30,6 +30,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { PgLike } from './kyc-cases-pg.js';
 import type { SanctionsScreener } from './kyc-screening.js';
 import { COUNTRIES } from './verify-geo.js';
+import { serializeSchema } from './pg-schema.js';
 
 /** FATF / EU AMLD beneficial-ownership threshold: 25%, in basis points. */
 export const BENEFICIAL_OWNER_THRESHOLD_BP = 2500;
@@ -273,13 +274,15 @@ export class KybStore {
   constructor(private readonly pool: PgLike) {}
 
   async ensureSchema(): Promise<void> {
-    await this.pool.query(SCHEMA);
-    await this.pool.query(SCHEMA_OWNERS);
-    await this.pool.query(SCHEMA_STAFF);
-    await this.pool.query(SCHEMA_GROUPS);
-    await this.pool.query(SCHEMA_ORG_GROUP);
-    await this.pool.query(SCHEMA_RELABELS);
-    await this.pool.query(SCHEMA_GROUP_LOCK);
+    await serializeSchema(async () => {
+      await this.pool.query(SCHEMA);
+      await this.pool.query(SCHEMA_OWNERS);
+      await this.pool.query(SCHEMA_STAFF);
+      await this.pool.query(SCHEMA_GROUPS);
+      await this.pool.query(SCHEMA_ORG_GROUP);
+      await this.pool.query(SCHEMA_RELABELS);
+      await this.pool.query(SCHEMA_GROUP_LOCK);
+    });
   }
 
   async findByTag(orgTag: string): Promise<string | null> {

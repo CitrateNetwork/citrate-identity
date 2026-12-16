@@ -24,6 +24,7 @@
 
 import type { Pool, PoolClient, QueryResult } from 'pg';
 import { randomUUID } from 'node:crypto';
+import { serializeSchema } from './pg-schema.js';
 
 /** Minimal `pg`-compatible surface (satisfied by `pg.Pool` and pg-mem). */
 export interface PgLike {
@@ -385,24 +386,26 @@ export class KycCaseStore {
   }
 
   async ensureSchema(): Promise<void> {
-    if ((await this.pool.query(CASES_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_CASES_SQL);
-    }
-    if ((await this.pool.query(EVIDENCE_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_EVIDENCE_SQL);
-    }
-    if ((await this.pool.query(UNLOCK_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_UNLOCK_SQL);
-    }
-    if ((await this.pool.query(DSAR_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_DSAR_SQL);
-    }
-    if ((await this.pool.query(ADULT_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_ADULT_SQL);
-    }
-    if ((await this.pool.query(DECISION_EVIDENCE_EXISTS_SQL)).rows.length === 0) {
-      await this.pool.query(CREATE_DECISION_EVIDENCE_SQL);
-    }
+    await serializeSchema(async () => {
+      if ((await this.pool.query(CASES_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_CASES_SQL);
+      }
+      if ((await this.pool.query(EVIDENCE_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_EVIDENCE_SQL);
+      }
+      if ((await this.pool.query(UNLOCK_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_UNLOCK_SQL);
+      }
+      if ((await this.pool.query(DSAR_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_DSAR_SQL);
+      }
+      if ((await this.pool.query(ADULT_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_ADULT_SQL);
+      }
+      if ((await this.pool.query(DECISION_EVIDENCE_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_DECISION_EVIDENCE_SQL);
+      }
+    });
   }
 
   /** Record what the engine decided on for a case (latest decision wins). */
