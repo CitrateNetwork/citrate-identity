@@ -108,7 +108,8 @@ export async function memberKycStanding(
 export type StandingCallerResolver = (provider: Provider, ctx: Ctx) => Promise<{ accountId: string; clientId: string } | null>;
 
 export interface MembershipStandingOptions {
-  deps?: MembershipStandingDeps;
+  /** The stores, or a getter read on every request (the boot sets them once they are up). */
+  deps?: MembershipStandingDeps | (() => MembershipStandingDeps | undefined);
   resolve?: StandingCallerResolver;
   limiter?: RateLimiter;
   now?: () => number;
@@ -131,7 +132,7 @@ export function mountMembershipStandingRoute(provider: Provider, opts: Membershi
     const bare = ctx.path === MEMBERSHIP_STANDING_PATH;
     if (!bare && !ctx.path.startsWith(prefix)) return next();
     if (ctx.method !== 'GET') return respond(ctx.res, 405, { error: 'method_not_allowed' });
-    const deps = opts.deps;
+    const deps = typeof opts.deps === 'function' ? opts.deps() : opts.deps;
     if (!deps) return respond(ctx.res, 503, { error: 'membership_standing_unconfigured' });
     const caller = await resolve(provider, ctx);
     if (!caller) return respond(ctx.res, 401, { error: 'unauthorized', reason: 'access token required' });

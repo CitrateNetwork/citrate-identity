@@ -108,6 +108,14 @@ describe('/health: STARK attestor component', () => {
   });
 });
 
+describe('/health: membership stores component (R-2)', () => {
+  it('omits membershipStores without DATABASE_URL (the membership routes are off by configuration)', async () => {
+    const body = (await (await fetch(`${baseUrl}/health`)).json()) as Record<string, unknown>;
+    expect(body.status).toBe('ok');
+    expect('membershipStores' in body).toBe(false);
+  });
+});
+
 describe('CORS (RP cross-origin)', () => {
   it('echoes an allow-listed RP origin with credentials', async () => {
     const res = await fetch(`${baseUrl}/health`, {

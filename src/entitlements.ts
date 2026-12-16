@@ -64,6 +64,7 @@
  */
 
 import type { KycStatus } from './kyc.js';
+import { serializeSchema } from './pg-schema.js';
 
 /** The claim body, matching the RP `Entitlement` shape Atlas consumes. */
 export interface EntitlementClaim {
@@ -157,13 +158,15 @@ export class EntitlementStore {
 
   /** Idempotent — safe on every boot. */
   async ensureSchema(): Promise<void> {
-    const exists = await this.pool.query(TABLE_EXISTS_SQL);
-    if (exists.rows.length === 0) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    }
-    for (const sql of CREATE_IDX_SQL) {
-      await this.pool.query(sql);
-    }
+    await serializeSchema(async () => {
+      const exists = await this.pool.query(TABLE_EXISTS_SQL);
+      if (exists.rows.length === 0) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      }
+      for (const sql of CREATE_IDX_SQL) {
+        await this.pool.query(sql);
+      }
+    });
   }
 
   async lookup(

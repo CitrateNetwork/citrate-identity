@@ -33,6 +33,7 @@
 
 import type { LinkedWallet, WalletRegistry } from './identity-registry.js';
 import { WalletRegistryError } from './identity-registry.js';
+import { serializeSchema } from './pg-schema.js';
 
 /** The slice of `pg.Pool` this store needs (keeps tests off a real driver). */
 export interface PgLike {
@@ -141,13 +142,15 @@ export class PgWalletRegistry implements WalletRegistry {
   }
 
   async ensureSchema(): Promise<void> {
-    const probe = await this.pool.query(TABLE_EXISTS_SQL);
-    if (probe.rows.length === 0) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    }
-    await this.pool.query(CREATE_INDEX_SQL);
-    await this.pool.query(ADD_CANONICAL_COLUMN_SQL);
-    await this.pool.query(CREATE_CANONICAL_UNIQUE_SQL);
+    await serializeSchema(async () => {
+      const probe = await this.pool.query(TABLE_EXISTS_SQL);
+      if (probe.rows.length === 0) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      }
+      await this.pool.query(CREATE_INDEX_SQL);
+      await this.pool.query(ADD_CANONICAL_COLUMN_SQL);
+      await this.pool.query(CREATE_CANONICAL_UNIQUE_SQL);
+    });
   }
 
   async link(sub: string, address: string): Promise<LinkedWallet> {

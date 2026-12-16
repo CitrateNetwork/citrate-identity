@@ -23,6 +23,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { serializeSchema } from '../pg-schema.js';
 
 /** The minimal `pg`-compatible surface this store needs. */
 export interface PgLike {
@@ -134,24 +135,26 @@ export class PgUserStore {
   }
 
   async ensureSchema(): Promise<void> {
-    const probe = await this.pool.query(TABLE_EXISTS_SQL);
-    if (probe.rows.length === 0) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    } else {
-      // Existing table: bring it up to the current shape. Column probe
-      // (instead of `ADD COLUMN IF NOT EXISTS`) keeps pg-mem-driven tests
-      // on the portable SQL subset.
-      const col = await this.pool.query(COLUMN_EXISTS_SQL);
-      if (col.rows.length === 0) {
-        await this.pool.query(ADD_COLUMN_SQL);
+    await serializeSchema(async () => {
+      const probe = await this.pool.query(TABLE_EXISTS_SQL);
+      if (probe.rows.length === 0) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      } else {
+        // Existing table: bring it up to the current shape. Column probe
+        // (instead of `ADD COLUMN IF NOT EXISTS`) keeps pg-mem-driven tests
+        // on the portable SQL subset.
+        const col = await this.pool.query(COLUMN_EXISTS_SQL);
+        if (col.rows.length === 0) {
+          await this.pool.query(ADD_COLUMN_SQL);
+        }
       }
-    }
-    // FWA #87.3: the generic federated-identity table (probe-guarded, no
-    // IF NOT EXISTS, for pg-mem portability), regardless of the users branch.
-    const fed = await this.pool.query(FEDERATED_TABLE_EXISTS_SQL);
-    if (fed.rows.length === 0) {
-      await this.pool.query(FEDERATED_TABLE_SQL);
-    }
+      // FWA #87.3: the generic federated-identity table (probe-guarded, no
+      // IF NOT EXISTS, for pg-mem portability), regardless of the users branch.
+      const fed = await this.pool.query(FEDERATED_TABLE_EXISTS_SQL);
+      if (fed.rows.length === 0) {
+        await this.pool.query(FEDERATED_TABLE_SQL);
+      }
+    });
   }
 
   // ── Create ──────────────────────────────────────────────────────────

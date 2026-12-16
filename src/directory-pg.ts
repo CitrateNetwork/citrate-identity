@@ -21,6 +21,7 @@ import type {
   UpsertOutcome,
 } from './directory.js';
 import { getAddress } from 'ethers';
+import { serializeSchema } from './pg-schema.js';
 
 /** The slice of `pg.Pool` this store needs (keeps tests off a real driver). */
 export interface PgLike {
@@ -61,11 +62,13 @@ export class PgDirectoryStore implements DirectoryStore {
   }
 
   async ensureSchema(): Promise<void> {
-    const probe = await this.pool.query(TABLE_EXISTS_SQL);
-    if (probe.rows.length === 0) {
-      await this.pool.query(CREATE_TABLE_SQL);
-    }
-    await this.pool.query(CREATE_INDEX_SQL);
+    await serializeSchema(async () => {
+      const probe = await this.pool.query(TABLE_EXISTS_SQL);
+      if (probe.rows.length === 0) {
+        await this.pool.query(CREATE_TABLE_SQL);
+      }
+      await this.pool.query(CREATE_INDEX_SQL);
+    });
   }
 
   async upsert(rec: BindingRecord): Promise<UpsertOutcome> {

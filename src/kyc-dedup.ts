@@ -24,6 +24,7 @@
 
 import { createHmac, randomUUID } from 'node:crypto';
 import type { PgLike } from './kyc-cases-pg.js';
+import { serializeSchema } from './pg-schema.js';
 
 const KEY_LEN = 32;
 const DOMAIN = 'citrate-identity/dedup/v1';
@@ -287,7 +288,9 @@ export class DedupIndex {
   }
 
   async ensureSchema(): Promise<void> {
-    for (const sql of SCHEMA) await this.pool.query(sql);
+    await serializeSchema(async () => {
+      for (const sql of SCHEMA) await this.pool.query(sql);
+    });
   }
 
   /** tag -> person id, for the tags already bound. */

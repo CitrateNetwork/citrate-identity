@@ -21,6 +21,7 @@
  */
 
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
+import { serializeSchema } from '../pg-schema.js';
 
 export const CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const MAX_ATTEMPTS = 5; // verify tries per issued code
@@ -185,22 +186,24 @@ export class PgEmailVerificationStore implements EmailVerificationStore {
   constructor(private readonly pg: PgLike) {}
 
   async ensureSchema(): Promise<void> {
-    // Probe first (the kyc-cases-pg pattern): pg-mem cannot re-plan a
-    // CREATE TABLE IF NOT EXISTS against an existing table.
-    const exists = await this.pg.query(
-      `SELECT 1 FROM information_schema.tables
-        WHERE table_schema = current_schema() AND table_name = 'email_verification_codes'`,
-    );
-    if (exists.rows.length === 0) await this.pg.query(CREATE_TABLE_SQL);
-    // PBA-L3a-003: tables created before the requester binding existed. Probed
-    // via information_schema (pg-mem cannot plan ADD COLUMN IF NOT EXISTS).
-    const { rows } = await this.pg.query(
-      `SELECT 1 FROM information_schema.columns
-        WHERE table_schema = current_schema() AND table_name = 'email_verification_codes' AND column_name = 'binding'`,
-    );
-    if (rows.length === 0) {
-      await this.pg.query('ALTER TABLE email_verification_codes ADD COLUMN binding text');
-    }
+    await serializeSchema(async () => {
+      // Probe first (the kyc-cases-pg pattern): pg-mem cannot re-plan a
+      // CREATE TABLE IF NOT EXISTS against an existing table.
+      const exists = await this.pg.query(
+        `SELECT 1 FROM information_schema.tables
+          WHERE table_schema = current_schema() AND table_name = 'email_verification_codes'`,
+      );
+      if (exists.rows.length === 0) await this.pg.query(CREATE_TABLE_SQL);
+      // PBA-L3a-003: tables created before the requester binding existed. Probed
+      // via information_schema (pg-mem cannot plan ADD COLUMN IF NOT EXISTS).
+      const { rows } = await this.pg.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'email_verification_codes' AND column_name = 'binding'`,
+      );
+      if (rows.length === 0) {
+        await this.pg.query('ALTER TABLE email_verification_codes ADD COLUMN binding text');
+      }
+    });
   }
 
   /**
