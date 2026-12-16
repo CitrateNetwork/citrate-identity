@@ -33,10 +33,10 @@ import { newDb } from 'pg-mem';
 import { membershipStoresHealth, mountMembershipKycStatusFromEnv } from '../src/sbt/kyc-status-routes.js';
 
 type Mw = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
-const SECRET = 'sponsor-secret-0123456789abcdef';
+const SPONSOR_FIXTURE = 'sponsor-secret-0123456789abcdef';
 const ACCOUNT = '0x5aD411c52aF440461aDC66C13078aFb6801Ba843';
 const ENV = {
-  MEMBERSHIP_KYC_STATUS_SECRETS: `paymaster-sponsor:${SECRET}`,
+  MEMBERSHIP_KYC_STATUS_SECRETS: `paymaster-sponsor:${SPONSOR_FIXTURE}`,
   KYC_WEBHOOK_SECRET: 'webhook-secret-0123456789',
   DATABASE_URL: 'postgres://test/fresh',
 } as NodeJS.ProcessEnv;
@@ -101,7 +101,7 @@ async function boot() {
 }
 
 async function kycStatus(): Promise<{ status: number; body: Record<string, unknown> }> {
-  const res = await fetch(`${base}/membership/kyc-status?account=${ACCOUNT}`, { headers: { authorization: `Bearer ${SECRET}` } });
+  const res = await fetch(`${base}/membership/kyc-status?account=${ACCOUNT}`, { headers: { authorization: `Bearer ${SPONSOR_FIXTURE}` } });
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
 }
 

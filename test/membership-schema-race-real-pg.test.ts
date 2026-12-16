@@ -24,7 +24,7 @@ import { DedupIndex } from '../src/kyc-dedup.js';
 import { mountMembershipKycStatusFromEnv } from '../src/sbt/kyc-status-routes.js';
 
 const URL = process.env.TEST_DATABASE_URL;
-const SECRET = 'sponsor-secret-0123456789abcdef';
+const SPONSOR_FIXTURE = 'sponsor-secret-0123456789abcdef';
 const ACCOUNT = '0x5aD411c52aF440461aDC66C13078aFb6801Ba843';
 const TABLES = [
   'kyc_cases',
@@ -56,7 +56,7 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
   // The route reads its secret list from the process environment, as the server does.
   const saved = { m: process.env.MEMBERSHIP_KYC_STATUS_SECRETS, w: process.env.KYC_WEBHOOK_SECRET };
   beforeAll(() => {
-    process.env.MEMBERSHIP_KYC_STATUS_SECRETS = `paymaster-sponsor:${SECRET}`;
+    process.env.MEMBERSHIP_KYC_STATUS_SECRETS = `paymaster-sponsor:${SPONSOR_FIXTURE}`;
     process.env.KYC_WEBHOOK_SECRET = 'webhook-secret-0123456789';
   });
   afterAll(async () => {
@@ -77,7 +77,7 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
       const mws: Mw[] = [];
       const provider = { use: (fn: Mw) => { mws.push(fn); } } as unknown as Provider;
       const env = {
-        MEMBERSHIP_KYC_STATUS_SECRETS: `paymaster-sponsor:${SECRET}`,
+        MEMBERSHIP_KYC_STATUS_SECRETS: `paymaster-sponsor:${SPONSOR_FIXTURE}`,
         KYC_WEBHOOK_SECRET: 'webhook-secret-0123456789',
         DATABASE_URL: URL,
       } as NodeJS.ProcessEnv;
@@ -123,7 +123,7 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
         method: 'GET',
         path: '/membership/kyc-status',
         query: { account: ACCOUNT },
-        req: { headers: { authorization: `Bearer ${SECRET}` } },
+        req: { headers: { authorization: `Bearer ${SPONSOR_FIXTURE}` } },
         res,
       };
       await mws[0]!(ctx, async () => undefined);

@@ -6,3 +6,8 @@
 # the "status secret equals webhook secret" refusal). They authorize nothing anywhere.
 e7432f12f5db07f2291a247d121dfc7b68282a1e:test/kyc-status-secrets.test.ts:generic-api-key:63
 e7432f12f5db07f2291a247d121dfc7b68282a1e:test/kyc-status-secrets.test.ts:generic-api-key:70
+# test/membership-schema-race-real-pg.test.ts and test/membership-stores-boot.test.ts (#117, R-2):
+# 'sponsor-secret-0123456789abcdef' is the fake membership kyc-status caller secret the existing
+# membership-kyc-status.test.ts fixture uses; inert. The constant was renamed in a later commit.
+95735222005f144fdf069ac2aae17e77a037b963:test/membership-schema-race-real-pg.test.ts:generic-api-key:27
+95735222005f144fdf069ac2aae17e77a037b963:test/membership-stores-boot.test.ts:generic-api-key:36
