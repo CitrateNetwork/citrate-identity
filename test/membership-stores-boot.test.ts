@@ -23,7 +23,7 @@ vi.mock('pg', () => {
   class Pool {
     constructor() {
       if (!h.db) throw new Error('test: no database');
-      return new (h.db.adapters.createPg().Pool)();
+      return new (h.db.adapters.createPg().Pool)() as Pool;
     }
   }
   return { Pool, default: { Pool } };

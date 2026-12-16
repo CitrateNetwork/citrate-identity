@@ -88,12 +88,12 @@ describe.skipIf(!URL)('R-2 on real Postgres: the membership routes boot beside t
       const lag = (): Promise<void> => new Promise((r) => setTimeout(r, lagMs));
       const gateBoot = async (): Promise<void> => {
         await lag();
-        await new DedupIndex(await newPool()).ensureSchema();
+        await new DedupIndex((await newPool()) as never).ensureSchema();
       };
       const starkBoot = async (): Promise<void> => {
         await lag();
         const pool = await newPool();
-        await new DedupIndex(pool).ensureSchema();
+        await new DedupIndex(pool as never).ensureSchema();
         await new KycCaseStore(pool as never).ensureSchema();
       };
       let gate: Promise<void>;
