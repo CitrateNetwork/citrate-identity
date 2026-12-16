@@ -342,7 +342,7 @@ export class StarterBootRefused extends Error {
 }
 
 /** Run a config step; whatever it throws is a refusal. */
-function config<T>(step: () => T): T {
+function asRefusal<T>(step: () => T): T {
   try {
     return step();
   } catch (e) {
@@ -353,7 +353,7 @@ function config<T>(step: () => T): T {
 
 async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: StarterClaimService; workerIntervalSec: number }> {
   // Config: everything here is local and deterministic, so a failure is a refusal.
-  const { pq, db, audit } = config(() => {
+  const { pq, db, audit } = asRefusal(() => {
     const pq = parsePqAccountEnv(env);
     const db = env.DATABASE_URL?.trim();
     if (!pq || !db) throw new Error('needs the PQAccount env (CITRATE_PQ_ACCOUNT_*) and DATABASE_URL');
