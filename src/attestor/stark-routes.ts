@@ -64,6 +64,7 @@ import { probeCallFromAttestor, userOpAttestorRegistry } from './registry-userop
 import { starkAttestorMonitor, type StarkAttestorMonitor } from './stark-health.js';
 import { PgStarkCommitmentStore } from './stark-commitment-store.js';
 import { StarkMembershipService, StarkRefused } from './stark-membership.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -332,7 +333,7 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
   if (keyProblems.length > 0) throw new Error(keyProblems.join('; '));
 
   const { Pool } = await import('pg');
-  const pool = new Pool({ connectionString: db });
+  const pool = new Pool(pgPoolOptions(db));
   const outbox = new PgAttestorOutbox(pool, m.attestor);
   await outbox.ensureSchema();
   const store = new PgStarkCommitmentStore(pool);

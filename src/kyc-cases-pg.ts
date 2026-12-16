@@ -24,7 +24,7 @@
 
 import type { Pool, PoolClient, QueryResult } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 /** Minimal `pg`-compatible surface (satisfied by `pg.Pool` and pg-mem). */
 export interface PgLike {
@@ -332,7 +332,7 @@ export class KycCaseStore {
 
   static async connect(databaseUrl: string): Promise<KycCaseStore> {
     const { Pool } = await import('pg');
-    const pool: Pool = new Pool({ connectionString: databaseUrl });
+    const pool: Pool = new Pool(pgPoolOptions(databaseUrl));
     const store = new KycCaseStore(pool);
     await store.ensureSchema();
     return store;

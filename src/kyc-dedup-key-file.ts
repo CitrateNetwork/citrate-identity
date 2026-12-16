@@ -22,6 +22,7 @@ import { isAbsolute } from 'node:path';
 import { DedupGate, DedupIndex, DedupKeyError, resolveDedupKeySource, type SecretResolver } from './kyc-dedup.js';
 import type { PgLike } from './kyc-cases-pg.js';
 import { isProductionEnv } from './production-env.js';
+import { pgPoolOptions } from './pg-schema.js';
 
 const KEY_LEN = 32;
 const HEX_RE = /^(0x)?[0-9a-fA-F]{64}$/;
@@ -116,7 +117,7 @@ export function getDedupGate(env: NodeJS.ProcessEnv = process.env): Promise<Dedu
     const db = env.DATABASE_URL?.trim();
     if (!db) throw new DedupKeyError('KYC_DEDUP_KEY_REF is set but DATABASE_URL is not (the dedup index lives there)');
     const { Pool } = await import('pg');
-    return dedupGateFromEnv(env, { pool: new Pool({ connectionString: db }) });
+    return dedupGateFromEnv(env, { pool: new Pool(pgPoolOptions(db)) });
   })().catch((e: unknown) => {
     cached = undefined; // retry on the next case (the operator may fix the file)
     throw e;

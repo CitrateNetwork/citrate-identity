@@ -22,7 +22,7 @@
  * (information_schema probe, like the other stores).
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { serializeSchema } from '../pg-schema.js';
+import { pgPoolOptions, serializeSchema } from '../pg-schema.js';
 
 export interface PgLike {
   query(text: string, params?: unknown[]): Promise<{ rows: unknown[]; rowCount?: number | null }>;
@@ -167,7 +167,7 @@ export class PgPqRecoveryStore {
 
   static async connect(databaseUrl: string): Promise<PgPqRecoveryStore> {
     const { Pool } = await import('pg');
-    const store = new PgPqRecoveryStore(new Pool({ connectionString: databaseUrl }));
+    const store = new PgPqRecoveryStore(new Pool(pgPoolOptions(databaseUrl)));
     await store.ensureSchema();
     return store;
   }

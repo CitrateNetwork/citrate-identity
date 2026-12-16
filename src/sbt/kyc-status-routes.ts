@@ -38,6 +38,7 @@ import { createRateLimiter } from '../auth/rate-limit.js';
 import type { RedisLike } from '../redis.js';
 import { checkKycPerson, type KycPersonDeps } from './eligibility.js';
 import { accountSubjects, mountMembershipStandingRoute } from './standing-routes.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -181,7 +182,7 @@ export function storesRetryDelayMs(n: number, baseMs: number, maxMs: number): nu
  */
 async function openMembershipStores(db: string): Promise<MembershipKycStatusDeps> {
   const { Pool } = await import('pg');
-  const pool = new Pool({ connectionString: db });
+  const pool = new Pool(pgPoolOptions(db));
   try {
     const { KycCaseStore } = await import('../kyc-cases-pg.js');
     const { DedupIndex } = await import('../kyc-dedup.js');

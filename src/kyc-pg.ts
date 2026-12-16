@@ -29,7 +29,7 @@ import {
   type KycStatus,
   type KycStore,
 } from './kyc.js';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 /**
  * The minimal `pg`-compatible surface this store needs. `pg.Pool` satisfies it,
@@ -153,7 +153,7 @@ export class PgKycStore implements KycStore {
    */
   static async connect(databaseUrl: string): Promise<PgKycStore> {
     const { Pool } = await import('pg');
-    const pool: Pool = new Pool({ connectionString: databaseUrl });
+    const pool: Pool = new Pool(pgPoolOptions(databaseUrl));
     const store = new PgKycStore(pool);
     await store.ensureSchema();
     return store;

@@ -69,6 +69,7 @@ import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/rou
 import { networkFees, serviceOpTransport } from '../sbt/sponsored-op.js';
 import { MAX_AMOUNT_WEI, MAX_CLAIMS_PER_DAY_CEILING, StarterClaimService, type StarterChain, type StarterClaimConfig } from './starter-claim.js';
 import { PgStarterClaimStore } from './starter-store-pg.js';
+import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -392,7 +393,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
 
   // Stores: one pool, closed again if a schema step fails (the boot is then retried).
   const { Pool } = await import('pg');
-  const pool = new Pool({ connectionString: db });
+  const pool = new Pool(pgPoolOptions(db));
   const store = new PgStarterClaimStore(pool);
   const index = new DedupIndex(pool);
   const cases = new KycCaseStore(pool);

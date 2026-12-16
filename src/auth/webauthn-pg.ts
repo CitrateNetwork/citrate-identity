@@ -25,7 +25,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { type PgLike } from './users-pg.js';
-import { serializeSchema } from '../pg-schema.js';
+import { pgPoolOptions, serializeSchema } from '../pg-schema.js';
 
 export interface WebAuthnCredentialRecord {
   id: string;
@@ -91,7 +91,7 @@ export class PgWebAuthnCredentialStore {
 
   static async connect(databaseUrl: string): Promise<PgWebAuthnCredentialStore> {
     const { Pool } = await import('pg');
-    const pool = new Pool({ connectionString: databaseUrl });
+    const pool = new Pool(pgPoolOptions(databaseUrl));
     const store = new PgWebAuthnCredentialStore(pool);
     await store.ensureSchema();
     return store;

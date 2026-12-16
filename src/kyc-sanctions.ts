@@ -18,7 +18,7 @@
 
 import { Pool } from 'pg';
 import { SanctionsScreener, loadSanctionsList, type SanctionsEntry } from './kyc-screening.js';
-import { serializeSchema } from './pg-schema.js';
+import { pgPoolOptions, serializeSchema } from './pg-schema.js';
 
 const CSL_URL_DEFAULT =
   'https://data.trade.gov/downloadable_consolidated_screening_list/v1/consolidated.csv';
@@ -185,7 +185,7 @@ export async function initSanctionsFromEnv(
   databaseUrl: string,
   now: number = Date.now(),
 ): Promise<void> {
-  pool = new Pool({ connectionString: databaseUrl });
+  pool = new Pool(pgPoolOptions(databaseUrl));
   try {
     await ensureSchema(pool);
     const snap = await loadSnapshot(pool);
