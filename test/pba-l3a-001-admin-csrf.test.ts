@@ -29,6 +29,7 @@ import { Jar, openConsole, sameOriginJson, siweLogin } from './helpers/admin-ses
 /** Every admin POST route. The source-scan test below keeps this list honest. */
 const ROUTES = [
   '/admin/kyc/adjudicate',
+  '/admin/kyc/reopen',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',

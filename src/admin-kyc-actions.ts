@@ -111,8 +111,10 @@ export type AdjudicationRefusal =
   | 'case_not_found'
   | 'case_tombstoned'
   | 'case_revoked'
-  /** A rejected case is not approved afterwards; the member starts a new verification. */
+  /** A rejected case is not approved afterwards; an admin can reopen it (reopenRejectedCase). */
   | 'case_rejected'
+  /** The case is already rejected; a second rejection writes nothing. */
+  | 'case_already_rejected'
   | 'case_expired_reverify_required'
   | 'self_adjudication_refused'
   /** The records that say which subjects belong to one member could not be read. */
@@ -480,6 +482,8 @@ export async function adjudicateCase(
     const wasVerified = c.status === 'verified';
     let person: OnePersonOutcome['outcome'] | undefined;
     let readingSource: ReadingSource | undefined;
+    // A second rejection (a double click) would re-date the decision and add a second row.
+    if (!verify && c.status === 'rejected') return stop({ ok: false, error: 'case_already_rejected' });
     if (verify) {
       if (c.status === 'revoked') return stop({ ok: false, error: 'case_revoked' });
       if (c.status === 'rejected') return stop({ ok: false, error: 'case_rejected' });
@@ -561,6 +565,143 @@ export async function adjudicateCase(
   );
   const sig = createHmac('sha256', opts.webhookSecret).update(body).digest('hex');
   return { ok: true, alreadyVerified: done.alreadyVerified, signedWebhook: { body, headers: { 'x-citrate-kyc-sig': sig } } };
+}
+
+/** Shortest and longest written reason a reopen accepts (trimmed). */
+export const REOPEN_REASON_MIN = 10;
+export const REOPEN_REASON_MAX = 1000;
+
+export type ReopenRefusal =
+  | 'case_not_found'
+  | 'case_tombstoned'
+  | 'case_legal_hold'
+  | 'reason_required'
+  /** Only a rejected case is reopened. */
+  | 'case_not_rejected'
+  /** The member has a newer case; that one is the member's verification now. */
+  | 'case_superseded'
+  /** A screening hit is a compliance decision, not reopened here. */
+  | 'screening_hit_not_reopenable'
+  /** The rejection on record was not written by an admin (the engine's automatic rejection). */
+  | 'not_a_manual_rejection'
+  | 'self_reopen_refused'
+  | 'self_reopen_check_unavailable'
+  | 'case_busy_try_again';
+
+/**
+ * Whether the rejection now on a case was written by an admin, read from the audit log: the newest
+ * row among the case's admin rejections (`case.adjudicate`, decision `rejected`) and its reopens
+ * (`case.reopen`) must be an admin rejection, written at or after the case's decision time.
+ *
+ * The engine writes no audit row when it rejects (its only automatic rejection is a corroborated
+ * sanctions hit, kyc-engine.ts decide), so a rejection with no admin row after the last reopen is
+ * the engine's. Returns the admin rejection row, or null.
+ */
+function manualRejectionOf(rows: Awaited<ReturnType<KycAuditLog['list']>>, decisionAt: number | undefined) {
+  // `list` is newest first.
+  const newest = rows.find(
+    (r) => r.action === 'case.reopen' || (r.action === 'case.adjudicate' && r.detail?.['decision'] === 'rejected'),
+  );
+  if (!newest || newest.action !== 'case.adjudicate') return null;
+  if (decisionAt === undefined || newest.at < decisionAt) return null;
+  return newest;
+}
+
+/**
+ * Admin "Reopen case": take a case an admin REJECTED by hand back to capture, so the member can
+ * do the ID capture again. For a rejection made by mistake.
+ *
+ * What this guarantees:
+ *   - it never approves anything: the case goes back to `created` with no decision, no record of
+ *     what a decision was made on and no adult result, so the engine decides it afresh once the
+ *     member finishes a new capture, and a hand approval afterwards needs everything it needs
+ *     today (adjudicateCase: the engine's decision, a passing face match, the one-person step);
+ *   - only a rejection written by an admin is reopened ({@link manualRejectionOf}). The engine's
+ *     automatic rejection and any case with a screening hit are refused;
+ *   - only the member's latest case, not deleted, not under a legal hold;
+ *   - an admin never reopens their own case (the same own-case rule as adjudicateCase);
+ *   - a written reason is required;
+ *   - the state change and the audit row (`case.reopen`: who, when, the reason, the prior status,
+ *     decision, screening result and decision time, and which admin rejection it undoes) are ONE
+ *     transaction under the case lock. The audit log is append-only and hash-chained; the
+ *     rejection row stays in it. A refusal for an existing case is audited
+ *     (`case.reopen.refused`, code only).
+ *
+ * The capture evidence already stored is kept; a new capture replaces it step by step
+ * (kyc-capture.ts). The rejection's entitlement record (`revoked`) is not changed here: it moves
+ * when the case is decided again.
+ */
+export async function reopenRejectedCase(
+  store: KycCaseStore,
+  audit: KycAuditLog,
+  opts: { actor: string; caseId: string; reason: string; linkage?: SubjectLinkage; now?: number },
+): Promise<{ ok: true; caseId: string; status: 'created' } | { ok: false; error: ReopenRefusal }> {
+  const reason = (opts.reason ?? '').trim();
+  const c0 = await store.getCase(opts.caseId);
+  if (!c0) return { ok: false, error: 'case_not_found' };
+  const refused = async (error: ReopenRefusal) => {
+    // PII-free: the refusal code only.
+    await audit.record({ actor: opts.actor, action: 'case.reopen.refused', caseId: opts.caseId, detail: { error } });
+    return { ok: false as const, error };
+  };
+  if (c0.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
+  if (reason.length < REOPEN_REASON_MIN || reason.length > REOPEN_REASON_MAX) return refused('reason_required');
+  // Who the case belongs to does not change: checked before the lock (other tables, other pools).
+  const actorIs = await sameMember(opts.actor, c0.externalUserId, opts.linkage);
+  if (actorIs === 'same') return refused('self_reopen_refused');
+  if (actorIs === 'unknown') return refused('self_reopen_check_unavailable');
+
+  type Done = { ok: true } | { ok: false; error: ReopenRefusal };
+  const unit = store.withCaseLock<Done>(opts.caseId, async (q) => {
+    const s = store.on(q);
+    const a = audit.on(q);
+    const stop = (error: ReopenRefusal) => ({ commit: false, value: { ok: false as const, error } });
+    const c = await s.getCase(opts.caseId);
+    if (!c) return stop('case_not_found');
+    if (c.tombstonedAt) return stop('case_tombstoned');
+    if (c.legalHold) return stop('case_legal_hold');
+    if (c.status !== 'rejected') return stop('case_not_rejected');
+    if (c.screeningResult === 'hit') return stop('screening_hit_not_reopenable');
+    if ((await s.getLatestCaseForUser(c.externalUserId))?.caseId !== c.caseId) return stop('case_superseded');
+    const rejection = manualRejectionOf(await a.list({ caseId: c.caseId, limit: 1000 }), c.decisionAt);
+    if (!rejection) return stop('not_a_manual_rejection');
+
+    if (!(await s.reopenRejected(c.caseId))) return stop('case_not_rejected');
+    await s.clearDecisionEvidence(c.caseId);
+    await s.clearAdultCheck(c.caseId);
+    // Last write of the transaction: the audit row commits with the change or not at all.
+    await a.record(
+      {
+        actor: opts.actor,
+        action: 'case.reopen',
+        caseId: c.caseId,
+        detail: {
+          reason,
+          priorStatus: c.status,
+          priorDecision: c.decision ?? null,
+          priorScreeningResult: c.screeningResult ?? null,
+          priorDecisionAt: c.decisionAt ?? null,
+          rejectedBy: rejection.actor,
+          rejectionAuditId: rejection.auditId,
+          newStatus: 'created',
+        },
+      },
+      opts.now,
+    );
+    return { commit: true, value: { ok: true } };
+  });
+  let done: Done;
+  try {
+    done = await unit;
+  } catch (e) {
+    if (e instanceof CaseBusyError) return { ok: false, error: 'case_busy_try_again' };
+    throw e;
+  }
+  if (!done.ok) {
+    if (done.error === 'case_not_found' || done.error === 'case_tombstoned') return { ok: false, error: done.error };
+    return refused(done.error);
+  }
+  return { ok: true, caseId: opts.caseId, status: 'created' };
 }
 
 /** Step 1 of dual control: an admin requests a subpoena/dispute unlock. */

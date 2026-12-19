@@ -14,6 +14,9 @@
  *                                  stored document (TOK1B I1-2). `documentReading` (a reviewer's
  *                                  reading) is refused unless KYC_REVIEWER_READING=on, which
  *                                  production refuses. An admin cannot decide their own case.
+ *   POST /reopen                   {caseId, reason} take a case an admin rejected by hand back to
+ *                                  capture (never an approval; audited `case.reopen`). The engine's
+ *                                  automatic rejection and a screening hit are refused.
  *   POST /unlock/request           {caseId, reason} dual-control step 1
  *   POST /unlock/approve           {unlockId} dual-control step 2 → decrypt once
  *   POST /delete                   {sub} delete/tombstone a user (D3)
@@ -47,6 +50,7 @@ import {
   approveDsar,
   deleteUser,
   listCases,
+  reopenRejectedCase,
   requestDsar,
   requestUnlock,
 } from './admin-kyc-actions.js';
@@ -60,6 +64,7 @@ import {
  */
 export const ADMIN_STATE_CHANGING_ROUTES: readonly string[] = [
   '/admin/kyc/adjudicate',
+  '/admin/kyc/reopen',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',
@@ -408,6 +413,16 @@ export function mountAdminKycRoutes(provider: Provider): void {
           return sendJson(ctx.res, 200, { ok: true, decision, entitlementDelivered: granted, ...(r.alreadyVerified ? { alreadyVerified: true } : {}) });
         }
         return sendJson(ctx.res, 400, r);
+      }
+      if (ctx.path === '/admin/kyc/reopen') {
+        const caseId = str(body['caseId']);
+        const reason = typeof body['reason'] === 'string' ? body['reason'] : '';
+        if (!caseId) return sendJson(ctx.res, 400, { ok: false, error: 'caseId_required' });
+        // Same own-case rule as an adjudication: the links the service holds between subjects.
+        const linkage = subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() });
+        const r = await reopenRejectedCase(store, audit, { actor, caseId, reason, linkage });
+        if (r.ok) return sendJson(ctx.res, 200, r);
+        return sendJson(ctx.res, r.error === 'case_not_found' ? 404 : r.error === 'case_busy_try_again' ? 409 : 400, r);
       }
       if (
         ctx.path === '/admin/kyc/unlock/request' ||

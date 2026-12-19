@@ -37,7 +37,7 @@ import { getUserStore } from './auth/stores.js';
 import { predictedWalletForAccount } from './aa/wallet-claims.js';
 import type { HandoffStore } from './handoff-store.js';
 import { randomBytes } from 'node:crypto';
-import { CAPTURE_BINDING_COOKIE } from './kyc-providers/inhouse.js';
+import { CAPTURE_BINDING_COOKIE, InhouseKycProvider } from './kyc-providers/inhouse.js';
 import { CaseBusyError } from './kyc-cases-pg.js';
 
 function toArray(h: number | string | string[] | undefined): string[] {
@@ -779,14 +779,19 @@ export function mountKycStartRoute(
     }
 
     try {
-      let applicantId = cache.get(accountId);
+      // The in-house provider reads its case store on every call and opens a new case once the
+      // last one is decided, so it is never cached here: a process-local cache kept handing a
+      // member their REJECTED case after the decision (until a restart), and every capture on
+      // it was refused as closed. Only a vendor round-trip is worth caching.
+      const cacheable = !(kycProvider instanceof InhouseKycProvider);
+      let applicantId = cacheable ? cache.get(accountId) : undefined;
       if (!applicantId) {
         const created = await kycProvider.createApplicant({
           externalUserId: accountId,
           levelHint,
         });
         applicantId = created.applicantId;
-        cache.set(accountId, applicantId);
+        if (cacheable) cache.set(accountId, applicantId);
       }
       // PBA-L3a-009: bind the capture session to THIS browser. The cookie is
       // scoped to the capture API and lives as long as the capture token.
