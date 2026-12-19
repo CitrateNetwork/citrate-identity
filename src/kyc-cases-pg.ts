@@ -468,6 +468,23 @@ export class KycCaseStore {
     );
   }
 
+  /**
+   * Take a REJECTED case back to capture (the admin "Reopen case" action, admin-kyc-actions.ts
+   * reopenRejectedCase): status `created`, the decision, its time, the screening result and the
+   * verified/expiry dates removed. Changes only a row that is still `rejected` and not deleted;
+   * returns whether it did. The retention window is kept. Run it inside the case lock, together
+   * with the audit row.
+   */
+  async reopenRejected(caseId: string): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE kyc_cases SET status = 'created', decision = NULL, decision_at = NULL, screening_result = NULL,
+         verified_at = NULL, expires_at = NULL, updated_at = $2
+       WHERE case_id = $1 AND status = 'rejected' AND tombstoned_at IS NULL`,
+      [caseId, Date.now()],
+    );
+    return (r.rowCount ?? 0) === 1;
+  }
+
   async getAdultCheck(caseId: string): Promise<'adult' | 'minor' | 'unknown' | null> {
     const r = await this.pool.query(`SELECT result FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     const row = r.rows[0] as { result: string } | undefined;

@@ -61,6 +61,7 @@ tbody tr:last-child td { border-bottom:0; }
 .act button { height:32px; padding:0 12px; border-radius:var(--r-1); font-family:var(--font-sans); font-weight:600; font-size:12.5px; cursor:pointer; border:1px solid; }
 .act .approve { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
 .act .reject { background:var(--surface-2); color:var(--danger); border-color:var(--border-strong); margin-left:.35rem; }
+.act .reopen { background:var(--surface-2); color:var(--text-1); border-color:var(--border-strong); }
 .act button:hover { filter:brightness(1.04); }
 .empty { padding:2.5rem 1rem; text-align:center; color:var(--text-3); }
 .foot { color:var(--text-3); font-size:12px; margin-top:1rem; }
@@ -96,7 +97,16 @@ tbody tr:last-child td { border-bottom:0; }
     reviewer_reading_disabled: 'A typed document reading is not accepted here. Nothing was changed.',
     self_adjudication_refused: 'You cannot decide your own case. Another admin has to.',
     self_adjudication_check_unavailable: 'The check that this is not your own case could not be completed, so nothing was changed. Try again.',
-    case_rejected: 'This case was rejected. It cannot be approved afterwards; the member starts a new verification.',
+    case_rejected: 'This case was rejected. It cannot be approved afterwards. If the rejection was a mistake, use Reopen on the Rejected tab so the member can capture again.',
+    case_already_rejected: 'This case is already rejected. Nothing was changed.',
+    reason_required: 'Write a reason (at least 10 characters). Nothing was changed.',
+    case_not_rejected: 'Only a rejected case can be reopened. Nothing was changed.',
+    case_superseded: 'The member has a newer case, so this one is not reopened. Nothing was changed.',
+    case_legal_hold: 'This case is under a legal hold and cannot be reopened. Nothing was changed.',
+    screening_hit_not_reopenable: 'This case has a screening hit. It is not reopened here. Nothing was changed.',
+    not_a_manual_rejection: 'This rejection was made by the automatic checks, not by an admin, so it is not reopened here. Nothing was changed.',
+    self_reopen_refused: 'You cannot reopen your own case. Another admin has to.',
+    self_reopen_check_unavailable: 'The check that this is not your own case could not be completed, so nothing was changed. Try again.',
     engine_decision_required: 'The automatic checks have not decided this case yet, so there is nothing to review. The member must finish the capture. Nothing was changed.',
     engine_never_ran: 'The automatic checks never ran on this case. The member must verify again. Nothing was changed.',
     evidence_changed_since_decision: 'What is stored for this case changed after it was decided. The member must finish the capture again so it is checked again. Nothing was changed.',
@@ -122,10 +132,14 @@ tbody tr:last-child td { border-bottom:0; }
       if (!cases || !cases.length) { rows.innerHTML = '<tr><td colspan="6" class="empty">No ' + esc(filter || '') + ' cases.</td></tr>'; foot.textContent = ''; return; }
       rows.innerHTML = cases.map((c) => {
         const canAct = c.status === 'pending';
+        // A rejection made by mistake: the server reopens only a rejection an admin wrote.
+        const canReopen = c.status === 'rejected' && c.screeningResult !== 'hit';
         const act = canAct
           ? '<div class="act"><button class="approve" data-id="' + esc(c.caseId) + '" data-d="verified">Approve</button>'
             + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button></div>'
-          : '<span class="mono">—</span>';
+          : canReopen
+            ? '<div class="act"><button class="reopen" data-reopen="' + esc(c.caseId) + '" title="Send this case back to capture. This does not approve it.">Reopen</button></div>'
+            : '<span class="mono">—</span>';
         return '<tr><td class="mono" title="' + esc(c.caseId) + '">' + esc((c.externalUserId || '').slice(0, 12)) + '…</td>'
           + '<td>' + badge(c.status) + '</td>'
           + '<td class="mono">' + esc(c.decision || '—') + '</td>'
@@ -137,7 +151,24 @@ tbody tr:last-child td { border-bottom:0; }
     } catch (e) { rows.innerHTML = '<tr><td colspan="6" class="empty">Error: ' + esc(e.message || e) + '</td></tr>'; }
   }
 
+  // Reopen: back to capture so the member can do the ID capture again. Never an approval.
+  async function reopen(b) {
+    const caseId = b.getAttribute('data-reopen');
+    const reason = prompt('Reopen this rejected case? The member will be able to do the ID capture again and the automatic checks will decide it afresh. This does NOT approve the case. Why are you reopening it? (required, at least 10 characters)');
+    if (reason === null) return;
+    b.disabled = true;
+    try {
+      const r = await fetch('/admin/kyc/reopen', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify({ caseId, reason }) });
+      const j = await r.json();
+      if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); b.disabled = false; return; }
+      if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
+      alert('Reopened. The member can now start the verification again from the app or the website.');
+      load();
+    } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
+  }
+
   rows.addEventListener('click', async (ev) => {
+    const ro = ev.target.closest('button[data-reopen]'); if (ro) { await reopen(ro); return; }
     const b = ev.target.closest('button[data-id]'); if (!b) return;
     const caseId = b.getAttribute('data-id'), decision = b.getAttribute('data-d');
     const reason = decision === 'rejected' ? (prompt('Reason for rejection?') || 'rejected by admin') : 'approved by admin';
