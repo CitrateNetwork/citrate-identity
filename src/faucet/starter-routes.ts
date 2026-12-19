@@ -1,8 +1,9 @@
 /**
  * HTTP surface + wiring of the starter claim (`starter-claim.ts`; owner decision D1, 2026-12-14):
  *
- *   GET  /faucet/starter  -> { state, amountWei, account?, userOpHash?, txHash?, reason? }
- *        Where the caller stands. Sends nothing, records nothing.
+ *   GET  /faucet/starter  -> { state, amountWei, account?, userOpHash?, txHash?, reason?, period?, nextEligibleAt? }
+ *        Where the caller stands. Sends nothing, records nothing. `period: "daily"` and, after a
+ *        closed round, `nextEligibleAt` (ISO 8601, while still ahead) appear in daily mode only.
  *   POST /faucet/starter  -> the same view after recording the claim (idempotent) and one step.
  *        No body: the caller names neither a recipient nor an amount.
  *
@@ -31,6 +32,8 @@
  *   FAUCET_STARTER_MLDSA_SEED_FILE, FAUCET_STARTER_SECP_KEY_FILE   key files (0400/0600), never env values
  *   FAUCET_STARTER_AMOUNT_WEI             required; what one claim pays (at most 1,000 SALT)
  *   FAUCET_STARTER_MAX_PER_DAY            required; claims per rolling 24 hours, 1..10000
+ *   FAUCET_STARTER_PERIOD                 optional; "once" (default: one claim per verified person, ever) or
+ *                                         "daily" (one claim per verified person per rolling 24 hours)
  *   FAUCET_STARTER_TOTAL_BUDGET_WEI       required; the most the faucet ever pays
  *   FAUCET_STARTER_PAUSED                 "true" pauses (read at boot)
  *   FAUCET_STARTER_PAUSE_FILE             optional path; while anything exists at it, claims are paused (no
@@ -67,7 +70,7 @@ import { loadFileAttestorBackend, type AttestorAccountView, type AttestorKeyBack
 import { checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
 import { networkFees, serviceOpTransport } from '../sbt/sponsored-op.js';
-import { MAX_AMOUNT_WEI, MAX_CLAIMS_PER_DAY_CEILING, StarterClaimService, type StarterChain, type StarterClaimConfig } from './starter-claim.js';
+import { MAX_AMOUNT_WEI, MAX_CLAIMS_PER_DAY_CEILING, StarterClaimService, type StarterChain, type StarterClaimConfig, type StarterPeriod } from './starter-claim.js';
 import { PgStarterClaimStore } from './starter-store-pg.js';
 import { pgPoolOptions } from '../pg-schema.js';
 
@@ -129,6 +132,7 @@ export interface StarterEnv {
   amountWei: bigint;
   maxPerDay: number;
   totalBudgetWei: bigint;
+  period: StarterPeriod;
   paused: boolean;
   pauseFile?: string;
   /** The attestor account, when one is configured: the faucet keys must not be a signer of it. */
@@ -169,6 +173,8 @@ export function parseStarterEnv(env: NodeJS.ProcessEnv): StarterEnv | null {
   if (amountWei > MAX_AMOUNT_WEI) throw new Error('FAUCET_STARTER_AMOUNT_WEI is above the 1,000 SALT ceiling');
   const totalBudgetWei = wei(env, 'FAUCET_STARTER_TOTAL_BUDGET_WEI');
   if (totalBudgetWei < amountWei) throw new Error('FAUCET_STARTER_TOTAL_BUDGET_WEI must cover at least one claim');
+  const periodRaw = env.FAUCET_STARTER_PERIOD?.trim() || 'once';
+  if (periodRaw !== 'once' && periodRaw !== 'daily') throw new Error('FAUCET_STARTER_PERIOD must be "once" or "daily"');
   const pausedRaw = env.FAUCET_STARTER_PAUSED?.trim();
   if (pausedRaw !== undefined && pausedRaw !== '' && pausedRaw !== 'true' && pausedRaw !== 'false') {
     throw new Error('FAUCET_STARTER_PAUSED must be "true" or "false"');
@@ -191,6 +197,7 @@ export function parseStarterEnv(env: NodeJS.ProcessEnv): StarterEnv | null {
     amountWei,
     maxPerDay: envInt(env, 'FAUCET_STARTER_MAX_PER_DAY', undefined, 1, MAX_CLAIMS_PER_DAY_CEILING),
     totalBudgetWei,
+    period: periodRaw,
     paused: pausedRaw === 'true',
     ...(pauseFile ? { pauseFile } : {}),
     ...(attestor ? { attestorAccount: getAddress(attestor) } : {}),
@@ -425,6 +432,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
     amountWei: m.amountWei,
     maxPerDay: m.maxPerDay,
     totalBudgetWei: m.totalBudgetWei,
+    period: m.period,
   };
   const service = new StarterClaimService({
     config,
@@ -453,7 +461,7 @@ async function boot(m: StarterEnv, env: NodeJS.ProcessEnv): Promise<{ service: S
   });
   // eslint-disable-next-line no-console
   console.log(
-    `[faucet-starter] on: account ${getAddress(m.faucet)}, ${m.amountWei} wei per claim, ${m.maxPerDay} per day, budget ${m.totalBudgetWei} wei` +
+    `[faucet-starter] on: account ${getAddress(m.faucet)}, ${m.amountWei} wei per claim, ${m.period === 'daily' ? 'one claim per person per 24 h' : 'one claim per person'}, ${m.maxPerDay} per day, budget ${m.totalBudgetWei} wei` +
       (paused() ? ' (PAUSED)' : ''),
   );
   return { service, workerIntervalSec: m.workerIntervalSec };

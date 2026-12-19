@@ -29,6 +29,18 @@
  *
  * Audit: one hash-chained KYC audit row per transition, carrying only hashes and public values
  * (keccak of the person id, keccak of the member account, the UserOp and transaction hashes).
+ *
+ * Daily mode (`period: 'daily'`, FAUCET_STARTER_PERIOD=daily; lane FAUCET-064): the same claim,
+ * once per person per rolling 24 hours instead of once ever. A person's claims are numbered
+ * rounds; each round has its own nonce lane (`claimLaneKey`, round 0 being the first-claim lane
+ * above), used at sequence 0 only, so one round never pays twice. A new round starts only when
+ * the previous one is closed (paid, or closed for review) and 24 hours have passed since its
+ * latest send (or since it was recorded, when it never sent); a request then turns the person's
+ * row into the next round in one conditional write, so two requests start one round. The daily
+ * cap, the lifetime budget (which keeps counting earlier rounds) and the pause switch apply to
+ * every round. Every daily view carries `period: 'daily'`; a closed round also names
+ * `nextEligibleAt` (ISO 8601) while it is still in the future. The once-per-person mode is the
+ * default and its answers do not change.
  */
 import { getAddress, isAddressEqual, keccak256, toHex, type Address, type Hex } from 'viem';
 
@@ -37,7 +49,7 @@ import type { PqAccountBindingStore } from '../pq-account/service.js';
 import type { AttestorKeyBackend } from '../sbt/attestor-key.js';
 import { readReceipt, type UserOpTransport } from '../sbt/chain.js';
 import { checkKycPerson } from '../sbt/eligibility.js';
-import { AmountOutOfBounds, LaneUsed, MAX_AMOUNT_WEI, SponsorBusy, buildStarterOp, laneSequence, starterLaneKey, submitStarterOp } from './starter-op.js';
+import { AmountOutOfBounds, LaneUsed, MAX_AMOUNT_WEI, SponsorBusy, buildStarterOp, claimLaneKey, laneSequence, submitStarterOp } from './starter-op.js';
 import type { ClaimPatch, ClaimRow, StarterClaimStore } from './starter-store-pg.js';
 
 /** What the member's app shows. `eligible`, `paused` and `empty` exist only before a claim is recorded. */
@@ -53,8 +65,15 @@ export type StarterState =
   | 'paused'
   | 'empty';
 
+/** How often a person may claim: once ever (the default), or once per rolling 24 hours. */
+export type StarterPeriod = 'once' | 'daily';
+
 export interface StarterView {
   state: StarterState;
+  /** Present in daily mode only. */
+  period?: 'daily';
+  /** Daily mode, after a closed round: when the next claim opens (ISO 8601), while that is still ahead. */
+  nextEligibleAt?: string;
   /** The amount one claim pays (a recorded claim: the amount it was recorded with), decimal wei. */
   amountWei: string;
   account?: Address;
@@ -100,6 +119,8 @@ export interface StarterClaimConfig {
   maxPerDay: number;
   /** The most this faucet ever pays in total. */
   totalBudgetWei: bigint;
+  /** Once per person (default), or once per person per rolling 24 hours. */
+  period?: StarterPeriod;
   /** A sent op without a receipt, on a lane still at sequence 0, is resent after this long. */
   resubmitAfterMs?: number;
   /** A lane that moved without a visible receipt is closed for review after this long. */
@@ -169,6 +190,31 @@ export class StarterClaimService {
     }
     if (c.totalBudgetWei < c.amountWei) throw new Error('totalBudgetWei must cover at least one claim');
     if (!Number.isInteger(c.signerIndex) || c.signerIndex < 0 || c.signerIndex > 15) throw new Error('signerIndex out of range');
+    if (c.period !== undefined && c.period !== 'once' && c.period !== 'daily') throw new Error('period must be "once" or "daily"');
+  }
+
+  private get daily(): boolean {
+    return this.deps.config.period === 'daily';
+  }
+
+  /** A round that will not change on its own any more: paid, or closed for something other than the member's standing. */
+  private static closedRound(r: ClaimRow): boolean {
+    return r.status === 'sent' || (r.status === 'refused' && !ELIGIBILITY_REASONS.has(r.reason ?? ''));
+  }
+
+  /** Daily mode: when the person may claim again after this closed round (24 hours after its latest send or its start). */
+  private static nextAt(r: ClaimRow): number {
+    return Math.max(r.roundAt ?? r.createdAt, r.daySlotAt ?? 0, r.submittedAt ?? 0) + DAY;
+  }
+
+  /** Daily mode: the row is a closed round whose 24 hours have passed, so a request may start the next one. */
+  private roundOver(r: ClaimRow): boolean {
+    return this.daily && StarterClaimService.closedRound(r) && this.now() >= StarterClaimService.nextAt(r);
+  }
+
+  /** Marks a view as daily (daily mode only; the once-per-person answers stay as they were). */
+  private tag(v: StarterView): StarterView {
+    return this.daily ? { ...v, period: 'daily' } : v;
   }
 
   private now(): number {
@@ -181,28 +227,30 @@ export class StarterClaimService {
       // that closed it as on every later read, never "refused".
       const reason = r.reason as string;
       const amountWei = this.deps.config.amountWei.toString();
-      if (VERIFICATION_REASONS.has(reason)) return { state: 'not_verified', amountWei, reason };
-      return { state: reason as StarterState, amountWei, ...(reason === 'no_account' ? {} : { account: getAddress(r.account) }) };
+      if (VERIFICATION_REASONS.has(reason)) return this.tag({ state: 'not_verified', amountWei, reason });
+      return this.tag({ state: reason as StarterState, amountWei, ...(reason === 'no_account' ? {} : { account: getAddress(r.account) }) });
     }
     const state: StarterState = r.status === 'sent' ? 'sent' : r.status === 'refused' ? 'refused' : 'pending';
     const reason = state === 'pending' && !r.reason && this.deps.paused() ? 'paused' : r.reason;
-    return {
+    const next = this.daily && StarterClaimService.closedRound(r) ? StarterClaimService.nextAt(r) : undefined;
+    return this.tag({
       state,
       amountWei: r.amountWei.toString(),
       account: getAddress(r.account),
       ...(r.userOpHash ? { userOpHash: r.userOpHash } : {}),
       ...(r.txHash ? { txHash: r.txHash } : {}),
       ...(reason ? { reason } : {}),
-    };
+      ...(next !== undefined && next > this.now() ? { nextEligibleAt: new Date(next).toISOString() } : {}),
+    });
   }
 
   private blocked(e: NotEligible): StarterView {
-    return {
+    return this.tag({
       state: e.state,
       amountWei: this.deps.config.amountWei.toString(),
       ...(e.account ? { account: e.account } : {}),
       ...(e.reason ? { reason: e.reason } : {}),
-    };
+    });
   }
 
   /** The member-side checks for `sub`, read fresh each time (the worker re-runs them before every send). */
@@ -229,18 +277,20 @@ export class StarterClaimService {
   /** Where the member stands. Sends nothing and records nothing. */
   async status(sub: string): Promise<StarterView> {
     const row = await this.deps.store.getBySub(sub);
-    if (row && !(row.status === 'refused' && ELIGIBILITY_REASONS.has(row.reason ?? ''))) return this.view(row);
+    // A daily round whose 24 hours have passed answers like no claim at all: a request starts the next round.
+    if (row && !(row.status === 'refused' && ELIGIBILITY_REASONS.has(row.reason ?? '')) && !this.roundOver(row)) return this.view(row);
     try {
       await this.eligibility(sub);
     } catch (e) {
       if (e instanceof NotEligible) return this.blocked(e);
       throw e;
     }
-    // No claim yet, or one closed for a member-side reason that no longer holds (a request reopens it).
+    // No claim yet, one closed for a member-side reason that no longer holds (a request reopens
+    // it), or a daily round whose 24 hours have passed (a request starts the next one).
     const amountWei = this.deps.config.amountWei.toString();
-    if (this.deps.paused()) return { state: 'paused', amountWei };
-    if (!(await this.canCover())) return { state: 'empty', amountWei };
-    return { state: 'eligible', amountWei };
+    if (this.deps.paused()) return this.tag({ state: 'paused', amountWei });
+    if (!(await this.canCover())) return this.tag({ state: 'empty', amountWei });
+    return this.tag({ state: 'eligible', amountWei });
   }
 
   /** Records the member's claim (idempotent) and runs one processing step. Never pays twice. */
@@ -248,8 +298,10 @@ export class StarterClaimService {
     const { store, config } = this.deps;
     const now = this.now();
     const held = await store.getBySub(sub);
-    // A settled or in-flight claim answers for itself, whatever the member's standing is now.
-    if (held && !(held.status === 'refused' && ELIGIBILITY_REASONS.has(held.reason ?? ''))) {
+    const over = held !== null && this.roundOver(held);
+    // A settled or in-flight claim answers for itself, whatever the member's standing is now
+    // (in daily mode: until its 24 hours have passed).
+    if (held && !(held.status === 'refused' && ELIGIBILITY_REASONS.has(held.reason ?? '')) && !over) {
       return this.view(held.status === 'sent' || held.status === 'refused' ? held : await this.process(held.personId));
     }
     let who: { personId: string; account: Address };
@@ -259,15 +311,27 @@ export class StarterClaimService {
       if (e instanceof NotEligible) return this.blocked(e);
       throw e;
     }
-    if (!held) {
+    if (!held || over) {
       const amountWei = config.amountWei.toString();
-      if (this.deps.paused()) return { state: 'paused', amountWei };
-      if (!(await this.canCover())) return { state: 'empty', amountWei };
+      if (this.deps.paused()) return this.tag({ state: 'paused', amountWei });
+      if (!(await this.canCover())) return this.tag({ state: 'empty', amountWei });
+    }
+    if (held && over) {
+      // Daily: the next round, for the same person, sign-in and account as the closed one.
+      if (held.personId !== who.personId || !isAddressEqual(held.account, who.account)) {
+        return this.tag({ state: 'refused', amountWei: config.amountWei.toString(), reason: 'person_has_other_account' });
+      }
+      // What the closed round may have paid stays counted in the budget (a revert paid nothing).
+      const paid = held.reservedAt !== undefined && !(held.status === 'refused' && held.reason === 'reverted');
+      const next = await store.nextRound(held, { amountWei: config.amountWei, priorWei: held.priorWei + (paid ? held.amountWei : 0n) }, now);
+      // Null: another request started this round first; it answers for itself.
+      if (next) await this.audit('faucet.starter.next_round', next);
+      return this.view(await this.process(held.personId));
     }
     let row = await store.insertIfAbsent({ personId: who.personId, sub, account: who.account, amountWei: config.amountWei }, now);
     if (!row || row.sub !== sub || !isAddressEqual(row.account, who.account)) {
       // One person, one sub, one account: this person (or this account) already claimed elsewhere.
-      return { state: 'refused', amountWei: config.amountWei.toString(), reason: 'person_has_other_account' };
+      return this.tag({ state: 'refused', amountWei: config.amountWei.toString(), reason: 'person_has_other_account' });
     }
     if (row.createdAt === now && row.attempts === 0 && row.status === 'pending' && !row.reservedAt) {
       await this.audit('faucet.starter.requested', row);
@@ -336,7 +400,7 @@ export class StarterClaimService {
   }
 
   private async laneMoved(row: ClaimRow): Promise<boolean> {
-    return laneSequence(await this.deps.chain.getNonce(this.deps.config.faucet, starterLaneKey(row.personId))) !== 0n;
+    return laneSequence(await this.deps.chain.getNonce(this.deps.config.faucet, claimLaneKey(row.personId, row.round))) !== 0n;
   }
 
   /** Closes a claim; it is looked at again later in case one of its operations executes after all. */
@@ -352,7 +416,7 @@ export class StarterClaimService {
     // The chain is authoritative: a lane past sequence 0 has carried this person's operation, and
     // only then is a receipt believed. Every hash ever recorded for the person can settle the claim.
     if (await this.laneMoved(row)) {
-      const settled = await this.settle(row, await store.submissionsFor(row.personId));
+      const settled = await this.settle(row, await store.submissionsFor(row.personId, row.round));
       if (settled) return settled;
       const since = row.submittedAt ?? row.createdAt;
       if (now - since >= (config.unconfirmedAfterMs ?? 3_600_000)) return this.close(row, 'executed_unconfirmed');
@@ -374,7 +438,7 @@ export class StarterClaimService {
     // row that names more than one claim pays is closed for review and nothing is signed for it.
     const bound = config.amountWei < MAX_AMOUNT_WEI ? config.amountWei : MAX_AMOUNT_WEI;
     if (row.amountWei <= 0n || row.amountWei > bound) return this.close(row, 'amount_out_of_bounds');
-    if ((await store.countSubmissionsFor(row.personId)) >= MAX_SUBMISSIONS_PER_PERSON) return this.close(row, 'too_many_attempts');
+    if ((await store.countSubmissionsFor(row.personId, row.round)) >= MAX_SUBMISSIONS_PER_PERSON) return this.close(row, 'too_many_attempts');
 
     // Every send, a resend too, takes its place in the rolling day; the budget place is taken once.
     const held = await this.serial(async (): Promise<ClaimPatch | null> => {
@@ -386,7 +450,7 @@ export class StarterClaimService {
 
     let built;
     try {
-      built = await buildStarterOp({ config: { ...config, maxAmountWei: bound }, chain, transport, key: this.deps.key }, row.personId, member, row.amountWei);
+      built = await buildStarterOp({ config: { ...config, maxAmountWei: bound }, chain, transport, key: this.deps.key }, row.personId, member, row.amountWei, row.round);
     } catch (e) {
       // The lane moved between the read above and the signature: nothing was signed; settle next step.
       if (e instanceof LaneUsed) return this.finish(row, { nextAttemptAt: now + BACKOFF_BASE_MS });
@@ -395,7 +459,7 @@ export class StarterClaimService {
     }
     // The record comes before the send: the hash, then the audit row naming it. When either write
     // fails this step ends here and nothing is sent.
-    await store.recordSubmission(built.hash, row.personId, now);
+    await store.recordSubmission(built.hash, row.personId, now, row.round);
     await store.update(row.personId, { userOpHash: built.hash }, now);
     await this.audit('faucet.starter.sending', { ...row, userOpHash: built.hash, txHash: undefined, reason: undefined });
     await submitStarterOp(transport, built);
@@ -415,7 +479,7 @@ export class StarterClaimService {
     const row = await store.lease(personId, now, config.leaseMs ?? 120_000, true);
     if (!row) return;
     try {
-      if ((await this.laneMoved(row)) && (await this.settle(row, await store.submissionsFor(personId)))) return;
+      if ((await this.laneMoved(row)) && (await this.settle(row, await store.submissionsFor(personId, row.round)))) return;
     } catch {
       // A failed read or a failed audit append: the claim stays closed and is looked at again soon.
       await store.update(personId, { leaseUntil: 0, nextAttemptAt: now + RECHECK_FIRST_MS }, now);
@@ -464,6 +528,7 @@ export class StarterClaimService {
         ...(r.userOpHash ? { userOpHash: r.userOpHash } : {}),
         ...(r.txHash ? { txHash: r.txHash } : {}),
         ...(r.reason ? { reason: r.reason } : {}),
+        ...(r.round > 0 ? { round: r.round } : {}),
       },
     });
   }

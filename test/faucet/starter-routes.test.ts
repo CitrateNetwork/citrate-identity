@@ -205,6 +205,16 @@ describe('env contract: off by default, no default amount or cap, keys from file
     expect(() => parseStarterEnv(goodEnv({ SBT_ATTESTOR_ACCOUNT: FAUCET.toLowerCase() }))).toThrow('attestor');
     expect(parseStarterEnv(goodEnv({ SBT_ATTESTOR_ACCOUNT: ADDR(7) }))).not.toBeNull();
   });
+
+  it('the period is once per person unless FAUCET_STARTER_PERIOD says daily', () => {
+    expect(parseStarterEnv(goodEnv())?.period).toBe('once');
+    expect(parseStarterEnv(goodEnv({ FAUCET_STARTER_PERIOD: '' }))?.period).toBe('once');
+    expect(parseStarterEnv(goodEnv({ FAUCET_STARTER_PERIOD: 'once' }))?.period).toBe('once');
+    expect(parseStarterEnv(goodEnv({ FAUCET_STARTER_PERIOD: 'daily' }))?.period).toBe('daily');
+    for (const v of ['Daily', 'weekly', '24h', 'true']) {
+      expect(() => parseStarterEnv(goodEnv({ FAUCET_STARTER_PERIOD: v })), v).toThrow('FAUCET_STARTER_PERIOD');
+    }
+  });
 });
 
 describe('the pause switch', () => {

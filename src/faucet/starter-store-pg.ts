@@ -1,6 +1,10 @@
 /**
- * Durable state of starter claims: one row per deduplicated person (one claim per verified
- * person, ever), with a lease so two service instances never send for one person at once.
+ * Durable state of starter claims: one row per deduplicated person, with a lease so two service
+ * instances never send for one person at once. In the once-per-person mode the row is the
+ * person's one claim, ever. In daily mode the row is the person's current round: once a round is
+ * closed and 24 hours have passed, {@link PgStarterClaimStore.nextRound} turns it into the next
+ * round (`claim_round` + 1) and carries the amount the closed round may have paid into
+ * `prior_wei`, so the lifetime budget still counts it.
  * Stores opaque ids, the member's public PQAccount address, the amount, hashes and status. No
  * PII.
  *
@@ -54,6 +58,12 @@ export interface ClaimRow {
   leaseUntil: number;
   /** When the claim first took a place in the lifetime budget. */
   reservedAt?: number;
+  /** The claim round: 0 for the person's first claim; each later daily round adds 1. */
+  round: number;
+  /** What the person's earlier rounds may have paid (all but those known to have reverted). */
+  priorWei: bigint;
+  /** When the current round was recorded (absent on a row from before rounds existed: `createdAt`). */
+  roundAt?: number;
   /** When the claim last took a place in the rolling day: the time of its latest send. */
   daySlotAt?: number;
   submittedAt?: number;
@@ -64,7 +74,7 @@ export interface ClaimRow {
   updatedAt: number;
 }
 
-export type ClaimPatch = Partial<Omit<ClaimRow, 'personId' | 'sub' | 'account' | 'amountWei' | 'createdAt'>>;
+export type ClaimPatch = Partial<Omit<ClaimRow, 'personId' | 'sub' | 'account' | 'amountWei' | 'createdAt' | 'round' | 'priorWei' | 'roundAt'>>;
 
 export interface StarterClaimStore {
   get(personId: string): Promise<ClaimRow | null>;
@@ -77,14 +87,20 @@ export interface StarterClaimStore {
    */
   lease(personId: string, now: number, leaseMs: number, closed?: boolean): Promise<ClaimRow | null>;
   update(personId: string, patch: ClaimPatch, now: number): Promise<void>;
-  /** Records the hash of an operation that is about to be sent. Called before the send. */
-  recordSubmission(userOpHash: Hex, personId: string, at: number): Promise<void>;
+  /** Records the hash of an operation that is about to be sent, for the claim round. Called before the send. */
+  recordSubmission(userOpHash: Hex, personId: string, at: number, round?: number): Promise<void>;
   /** Marks the operation recorded at `at` as taken by the bundler. */
   markAccepted(userOpHash: Hex, personId: string, at: number): Promise<void>;
-  /** Every distinct UserOp hash ever recorded for one person, newest first. */
-  submissionsFor(personId: string): Promise<Hex[]>;
-  /** How many sends the bundler took for one person (resends of one hash count each time). */
-  countSubmissionsFor(personId: string): Promise<number>;
+  /** Every distinct UserOp hash ever recorded for one person's claim round (default 0), newest first. */
+  submissionsFor(personId: string, round?: number): Promise<Hex[]>;
+  /** How many sends the bundler took for one person's claim round (resends of one hash count each time). */
+  countSubmissionsFor(personId: string, round?: number): Promise<number>;
+  /**
+   * Daily mode: turns a closed round into the next one, only if the row is still exactly as it was
+   * read (same round, status and reason, not leased). Returns the new round, or null when another
+   * request or the worker changed the row first.
+   */
+  nextRound(from: ClaimRow, next: { amountWei: bigint; priorWei: bigint }, now: number): Promise<ClaimRow | null>;
   /**
    * Atomically, across service instances: checks the rolling day (sends by other people since
    * `since`) and, for a claim that holds no place in the budget yet, the lifetime budget; then
@@ -93,7 +109,7 @@ export interface StarterClaimStore {
   reserve(personId: string, now: number, limits: ReserveLimits): Promise<'daily_limit' | 'faucet_empty' | null>;
   /** People whose latest send was at or after `since` (the rolling daily count). */
   countSendsSince(since: number): Promise<number>;
-  /** Sum of every reserved claim that may have been paid (all but those known to have reverted). */
+  /** Sum of every reserved claim that may have been paid (all but those known to have reverted), earlier rounds included. */
   reservedTotalWei(): Promise<bigint>;
   /** Persons due for processing. */
   due(now: number, limit: number): Promise<string[]>;
@@ -117,7 +133,10 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS faucet_starter_claims (
   tx_hash         text,
   reason          text,
   created_at      bigint NOT NULL,
-  updated_at      bigint NOT NULL
+  updated_at      bigint NOT NULL,
+  claim_round     integer,
+  prior_wei       text,
+  round_at        bigint
 )`;
 
 // One row per operation handed to the bundler, written before the send. A resend with unchanged
@@ -128,11 +147,12 @@ const SUBMISSIONS = `CREATE TABLE IF NOT EXISTS faucet_starter_submissions (
   user_op_hash text NOT NULL,
   person_id    text NOT NULL,
   submitted_at bigint NOT NULL,
-  accepted_at  bigint
+  accepted_at  bigint,
+  claim_round  integer
 )`;
 
 const COLS =
-  'person_id, sub, account, amount_wei, status, attempts, next_attempt_at, lease_until, reserved_at, day_slot_at, submitted_at, user_op_hash, tx_hash, reason, created_at, updated_at';
+  'person_id, sub, account, amount_wei, status, attempts, next_attempt_at, lease_until, reserved_at, day_slot_at, submitted_at, user_op_hash, tx_hash, reason, created_at, updated_at, claim_round, prior_wei, round_at';
 
 const COLUMN: Record<string, string> = {
   status: 'status',
@@ -159,6 +179,9 @@ function toRow(r: Record<string, unknown>): ClaimRow {
     nextAttemptAt: Number(r.next_attempt_at),
     leaseUntil: Number(r.lease_until),
     reservedAt: opt(r.reserved_at, Number),
+    round: opt(r.claim_round, Number) ?? 0,
+    priorWei: opt(r.prior_wei, (x) => BigInt(String(x))) ?? 0n,
+    roundAt: opt(r.round_at, Number),
     daySlotAt: opt(r.day_slot_at, Number),
     submittedAt: opt(r.submitted_at, Number),
     userOpHash: opt(r.user_op_hash, (x) => String(x) as Hex),
@@ -176,9 +199,14 @@ export class PgStarterClaimStore implements StarterClaimStore {
     await serializeSchema(async () => {
       await this.pool.query(SCHEMA);
       await this.pool.query(SUBMISSIONS);
-      // A database that held these tables in their first shape (a rehearsal network) gains the two later columns.
+      // A database that held these tables in an earlier shape gains the later columns. Rows from
+      // before claim rounds existed read as round 0 with nothing paid before it.
       await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS day_slot_at bigint');
       await this.pool.query('ALTER TABLE faucet_starter_submissions ADD COLUMN IF NOT EXISTS accepted_at bigint');
+      await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS claim_round integer');
+      await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS prior_wei text');
+      await this.pool.query('ALTER TABLE faucet_starter_claims ADD COLUMN IF NOT EXISTS round_at bigint');
+      await this.pool.query('ALTER TABLE faucet_starter_submissions ADD COLUMN IF NOT EXISTS claim_round integer');
     });
   }
 
@@ -229,10 +257,10 @@ export class PgStarterClaimStore implements StarterClaimStore {
     await this.pool.query(`UPDATE faucet_starter_claims SET ${sets.join(', ')} WHERE person_id = $1`, params);
   }
 
-  async recordSubmission(userOpHash: Hex, personId: string, at: number): Promise<void> {
+  async recordSubmission(userOpHash: Hex, personId: string, at: number, round = 0): Promise<void> {
     await this.pool.query(
-      'INSERT INTO faucet_starter_submissions (send_id, user_op_hash, person_id, submitted_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-      [`${userOpHash.toLowerCase()}:${at}`, userOpHash.toLowerCase(), personId, at],
+      'INSERT INTO faucet_starter_submissions (send_id, user_op_hash, person_id, submitted_at, claim_round) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING',
+      [`${userOpHash.toLowerCase()}:${at}`, userOpHash.toLowerCase(), personId, at, round],
     );
   }
 
@@ -244,18 +272,18 @@ export class PgStarterClaimStore implements StarterClaimStore {
     ]);
   }
 
-  async submissionsFor(personId: string): Promise<Hex[]> {
+  async submissionsFor(personId: string, round = 0): Promise<Hex[]> {
     const r = await this.pool.query(
-      'SELECT user_op_hash FROM faucet_starter_submissions WHERE person_id = $1 ORDER BY submitted_at DESC',
-      [personId],
+      'SELECT user_op_hash FROM faucet_starter_submissions WHERE person_id = $1 AND COALESCE(claim_round, 0) = $2 ORDER BY submitted_at DESC',
+      [personId, round],
     );
     return [...new Set((r.rows as { user_op_hash: string }[]).map((x) => String(x.user_op_hash) as Hex))];
   }
 
-  async countSubmissionsFor(personId: string): Promise<number> {
+  async countSubmissionsFor(personId: string, round = 0): Promise<number> {
     const r = await this.pool.query(
-      'SELECT COUNT(*) AS n FROM faucet_starter_submissions WHERE person_id = $1 AND accepted_at IS NOT NULL',
-      [personId],
+      'SELECT COUNT(*) AS n FROM faucet_starter_submissions WHERE person_id = $1 AND COALESCE(claim_round, 0) = $2 AND accepted_at IS NOT NULL',
+      [personId, round],
     );
     return Number((r.rows[0] as { n?: unknown } | undefined)?.n ?? 0);
   }
@@ -295,6 +323,21 @@ export class PgStarterClaimStore implements StarterClaimStore {
     });
   }
 
+  nextRound(from: ClaimRow, next: { amountWei: bigint; priorWei: bigint }, now: number): Promise<ClaimRow | null> {
+    // One statement: the closed round's amount moves into prior_wei as its place in the budget is
+    // released, so the budget sum never drops a payment, even between two reads. day_slot_at stays:
+    // the closed round's send is at least 24 hours old, outside the rolling day already.
+    return this.one(
+      `UPDATE faucet_starter_claims
+       SET claim_round = $3, prior_wei = $4, amount_wei = $5, status = 'pending', attempts = 0, next_attempt_at = $2,
+           lease_until = 0, reserved_at = NULL, submitted_at = NULL, user_op_hash = NULL, tx_hash = NULL, reason = NULL,
+           round_at = $2, updated_at = $2
+       WHERE person_id = $1 AND COALESCE(claim_round, 0) = $6 AND status = $7 AND COALESCE(reason, '') = $8 AND lease_until <= $2
+       RETURNING ${COLS}`,
+      [from.personId, now, from.round + 1, next.priorWei.toString(), next.amountWei.toString(), from.round, from.status, from.reason ?? ''],
+    );
+  }
+
   async countSendsSince(since: number): Promise<number> {
     const r = await this.pool.query('SELECT COUNT(*) AS n FROM faucet_starter_claims WHERE day_slot_at >= $1', [since]);
     return Number((r.rows[0] as { n?: unknown } | undefined)?.n ?? 0);
@@ -326,11 +369,16 @@ export class PgStarterClaimStore implements StarterClaimStore {
   }
 }
 
-/** Amounts are decimal text (wei does not fit a bigint column safely across drivers); summed here. */
+/**
+ * Amounts are decimal text (wei does not fit a bigint column safely across drivers); summed here:
+ * every current round that holds a place in the budget, plus what earlier rounds may have paid.
+ */
 async function sumReserved(q: PgLike): Promise<bigint> {
   const r = await q.query(
     `SELECT amount_wei FROM faucet_starter_claims
      WHERE reserved_at IS NOT NULL AND NOT (status = 'refused' AND COALESCE(reason, '') = 'reverted')`,
   );
-  return (r.rows as { amount_wei: string }[]).reduce((sum, x) => sum + BigInt(String(x.amount_wei)), 0n);
+  const prior = await q.query('SELECT prior_wei FROM faucet_starter_claims WHERE prior_wei IS NOT NULL');
+  const current = (r.rows as { amount_wei: string }[]).reduce((sum, x) => sum + BigInt(String(x.amount_wei)), 0n);
+  return (prior.rows as { prior_wei: string }[]).reduce((sum, x) => sum + BigInt(String(x.prior_wei)), current);
 }
