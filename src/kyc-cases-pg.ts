@@ -172,8 +172,13 @@ export interface DsarRequest {
   consumedAt?: number;
 }
 
-/** Whether the engine's face match against the document it read passed, failed, or did not run. */
-export type FaceMatch = 'pass' | 'fail' | 'none';
+/**
+ * Whether the engine's face match against the document it read passed, failed, did not run, or
+ * could not run because the face-match service was unavailable (unreachable, timed out or not
+ * ready). `unavailable` is not a result about the member: it is recorded apart from `fail` so the
+ * console does not say "not matched" when no match ran. It never admits an approval.
+ */
+export type FaceMatch = 'pass' | 'fail' | 'none' | 'unavailable';
 
 export interface DecisionEvidence {
   /** Ids of the capture evidence rows (document, document back, face) present at the decision, sorted. */
@@ -436,7 +441,7 @@ export class KycCaseStore {
     return {
       evidenceIds: (ids as string[]).slice().sort(),
       documentId: str(row.document_id),
-      faceMatch: fm === 'pass' || fm === 'fail' ? fm : 'none',
+      faceMatch: fm === 'pass' || fm === 'fail' || fm === 'unavailable' ? fm : 'none',
       decidedAt: num(row.decided_at) ?? 0,
     };
   }

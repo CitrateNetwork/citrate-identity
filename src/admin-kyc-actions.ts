@@ -126,6 +126,8 @@ export type AdjudicationRefusal =
   | 'evidence_changed_since_decision'
   /** The engine's face match against the stored document did not pass (or did not run). */
   | 'face_match_required'
+  /** The face match could not run: the face-match service was unavailable when the engine ran. */
+  | 'face_match_unavailable'
   /** A screening hit is not cleared by one reviewer. */
   | 'screening_hit_not_approvable'
   | 'screening_not_clear'
@@ -214,6 +216,7 @@ async function decidedOnStoredEvidence(s: KycCaseStore, c: KycCase): Promise<Adj
     }
     const document = evidence.find((e) => e.kind === 'document' && e.ciphertext);
     if (document?.evidenceId !== record.documentId) return 'evidence_changed_since_decision';
+    if (record.faceMatch === 'unavailable') return 'face_match_unavailable';
     if (record.faceMatch !== 'pass') return 'face_match_required';
     return null;
   }

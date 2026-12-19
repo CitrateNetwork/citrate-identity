@@ -92,7 +92,13 @@ export class HttpLivenessAnalyzer implements LivenessAnalyzer {
       };
     } catch (err) {
       // Service failure → review, never a fabricated pass.
-      return { pass: false, confidence: 0, requiresReview: true, reason: `liveness backend unavailable: ${(err as Error).message}` };
+      return {
+        pass: false,
+        confidence: 0,
+        requiresReview: true,
+        unavailable: true,
+        reason: `liveness backend unavailable: ${(err as Error).message}`,
+      };
     }
   }
 }
