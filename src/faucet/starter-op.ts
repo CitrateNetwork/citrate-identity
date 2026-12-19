@@ -4,10 +4,11 @@
  * through citrate-bundler's ERC-7677 sponsor (a `senders`-scoped native-transfer rule) and sent
  * through the bundler. No classical-only key signs, pays or holds SALT on this path.
  *
- * At most one executed transfer per person, enforced by the chain: every person has an own
- * EntryPoint nonce lane on the faucet account ({@link starterLaneKey}) and this module only ever
- * signs sequence 0 of that lane. Two operations for one person share one nonce, so at most one
- * can execute; once the lane's sequence has moved, nothing is signed for that person again.
+ * At most one executed transfer per claim, enforced by the chain: every claim has an own
+ * EntryPoint nonce lane on the faucet account ({@link claimLaneKey}: the person's first claim,
+ * round 0, is {@link starterLaneKey}; each later daily round has a lane of its own) and this
+ * module only ever signs sequence 0 of that lane. Two operations for one claim share one nonce,
+ * so at most one can execute; once the lane's sequence has moved, nothing is signed on it again.
  *
  * Building and sending are separate steps ({@link buildStarterOp}, then the caller's send), so
  * the caller can record the operation's hash before the bundler sees the operation. The amount
@@ -59,6 +60,18 @@ export function starterLaneKey(personId: string): bigint {
   return BigInt(keccak256(toHex(`citrate-identity/faucet-starter/v1:${personId}`))) >> 64n;
 }
 
+/**
+ * The nonce key of one claim: round 0 (the person's first claim, the only one in the
+ * once-per-person mode) is {@link starterLaneKey}, so a claim recorded before daily mode existed
+ * keeps its lane; round n > 0 (a later daily claim) is the top 192 bits of
+ * keccak256("citrate-identity/faucet-starter/v1:" + personId + ":round:" + n).
+ */
+export function claimLaneKey(personId: string, round: number): bigint {
+  if (!Number.isSafeInteger(round) || round < 0) throw new RangeError('a claim round is a whole number from 0');
+  if (round === 0) return starterLaneKey(personId);
+  return BigInt(keccak256(toHex(`citrate-identity/faucet-starter/v1:${personId}:round:${round}`))) >> 64n;
+}
+
 /** The sequence number inside a 2D nonce. */
 export function laneSequence(nonce: bigint): bigint {
   return nonce & SEQUENCE_MASK;
@@ -99,16 +112,22 @@ export interface StarterOpDeps {
 export type BuiltStarterOp = BuiltServiceOp;
 
 /**
- * Builds, sponsors and signs the starter transfer for `personId` on sequence 0 of the person's
- * lane. Sends nothing. Throws {@link AmountOutOfBounds} before anything is sponsored or signed
+ * Builds, sponsors and signs the starter transfer for `personId` on sequence 0 of the lane of
+ * the person's claim `round` (0 unless a daily round). Sends nothing. Throws {@link AmountOutOfBounds} before anything is sponsored or signed
  * when the amount is above the bound, {@link LaneUsed} without signing when the lane has moved,
  * and {@link SponsorBusy} when the sponsor is limiting the faucet account.
  */
-export async function buildStarterOp(deps: StarterOpDeps, personId: string, member: Address, amountWei: bigint): Promise<BuiltStarterOp> {
+export async function buildStarterOp(
+  deps: StarterOpDeps,
+  personId: string,
+  member: Address,
+  amountWei: bigint,
+  round = 0,
+): Promise<BuiltStarterOp> {
   const { chain, transport, key, config } = deps;
   if (amountWei <= 0n || amountWei > config.maxAmountWei || amountWei > MAX_AMOUNT_WEI) throw new AmountOutOfBounds();
   const callData = starterCallData(member, amountWei);
-  const nonce = await chain.getNonce(config.faucet, starterLaneKey(personId));
+  const nonce = await chain.getNonce(config.faucet, claimLaneKey(personId, round));
   if (laneSequence(nonce) !== 0n) throw new LaneUsed();
   return buildServiceOp(
     {
