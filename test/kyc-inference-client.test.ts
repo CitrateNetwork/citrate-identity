@@ -70,16 +70,20 @@ describe('HttpLivenessAnalyzer (VERI)', () => {
     const r = await new HttpLivenessAnalyzer(cfg()).analyze({ faceImage: Buffer.from('f') });
     expect(r.pass).toBe(false);
     expect(r.requiresReview).toBe(true); // low-res ID / borderline → human review, not a hard fail
+    expect(r.unavailable).toBeUndefined(); // a model verdict is a result, not an outage
   });
   it('FAIL-CLOSED: service 500 → requiresReview, never a pass', async () => {
     status = 500; liveness = {};
     const r = await new HttpLivenessAnalyzer(cfg()).analyze({ faceImage: Buffer.from('f') });
     expect(r.pass).toBe(false);
     expect(r.requiresReview).toBe(true);
+    expect(r.unavailable).toBe(true);
   });
-  it('FAIL-CLOSED: service unreachable → requiresReview', async () => {
+  it('FAIL-CLOSED: service unreachable → requiresReview, marked unavailable (no match ran)', async () => {
     const r = await new HttpLivenessAnalyzer({ baseUrl: 'http://127.0.0.1:1', timeoutMs: 300 }).analyze({ faceImage: Buffer.from('f') });
+    expect(r.pass).toBe(false);
     expect(r.requiresReview).toBe(true);
+    expect(r.unavailable).toBe(true);
   });
 });
 

@@ -35,6 +35,11 @@ export interface LivenessResult {
   confidence: number;
   reason?: string;
   requiresReview?: boolean;
+  /**
+   * True when the backend could not be asked (unreachable, timed out, not ready): no match ran.
+   * `pass` is then false and the case goes to review, as before; the record says `unavailable`.
+   */
+  unavailable?: boolean;
 }
 export interface DocumentResult {
   authentic: boolean;
@@ -204,7 +209,8 @@ export class VerificationEngine {
     let dedup: EngineResult['dedup'];
     const gate = this.deps.dedup;
     const analysed = captureEvidenceIds(evidence);
-    const faceMatch: FaceMatch = liveness && docEv ? (liveness.pass ? 'pass' : 'fail') : 'none';
+    const faceMatch: FaceMatch =
+      liveness && docEv ? (liveness.unavailable ? 'unavailable' : liveness.pass ? 'pass' : 'fail') : 'none';
     const unit = await store.withCaseLock<{ recorded: boolean; destroyed: number }>(caseId, async (q) => {
       const s = store.on(q);
       const cur = await s.getCase(caseId);

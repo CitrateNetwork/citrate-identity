@@ -157,6 +157,21 @@ describe('hand approval preconditions', () => {
       expect(await count('kyc_dedup_persons')).toBe(0);
     });
 
+    it('refuses, with its own reason, when the face match could not run because the service was unavailable', async () => {
+      const c = await mk('sub-face-unavailable', { engine: { faceMatch: 'unavailable' } });
+      expect((await store.getDecisionEvidence(c.caseId))?.faceMatch).toBe('unavailable');
+      expect(await approve(c.caseId)).toEqual({ ok: false, error: 'face_match_unavailable' });
+      expect(await statusOf(c.caseId)).toBe('pending');
+      expect(await count('kyc_dedup_persons')).toBe(0);
+    });
+
+    it('reads an unknown stored face match value as not run', async () => {
+      const c = await mk('sub-face-odd', { engine: { faceMatch: 'pass' } });
+      await pool.query(`UPDATE kyc_decision_evidence SET face_match = 'maybe' WHERE case_id = '${c.caseId}'`);
+      expect((await store.getDecisionEvidence(c.caseId))?.faceMatch).toBe('none');
+      expect(await approve(c.caseId)).toEqual({ ok: false, error: 'face_match_required' });
+    });
+
     it('refuses when the stored document is not the one the engine decided on', async () => {
       const other: DocumentReading = { name: 'Another Sample', dob: '1975-05-05', docNumber: 'VV1234567', issuingCountry: 'FRA' };
       const c = await mk('sub-changed');
@@ -228,6 +243,32 @@ describe('hand approval preconditions', () => {
       expect(rec?.faceMatch).toBe('pass');
       expect(rec?.evidenceIds).toEqual(captureEvidenceIds(await store.listEvidence(c.caseId)));
       expect((await approve(c.caseId)).ok).toBe(true);
+    });
+
+    it('the engine records an unavailable face-match service as unavailable, not as a failed match', async () => {
+      const dek = newDek();
+      const c = await store.createCase('sub-engine-down', wrapDek(dek, master));
+      await store.setIdentityCiphertext(c.caseId, sealField(JSON.stringify({ name: 'Sample Down', dob: '1988-08-08' }), dek));
+      await store.addEvidence({ caseId: c.caseId, kind: 'document', tier: 3, ciphertext: sealBytes(Buffer.from(c.caseId), dek) });
+      await store.addEvidence({ caseId: c.caseId, kind: 'liveness', tier: 2, ciphertext: sealBytes(Buffer.from('face'), dek) });
+      reads.set(c.caseId, { name: 'Sample Down', dob: '1988-08-08', docNumber: 'DD0000001', issuingCountry: 'FRA' });
+      const engine = new VerificationEngine({
+        store,
+        getDek,
+        screener: { screen: () => ({ result: 'clear', hits: [] }) } as never,
+        webhookSecret: 'wh',
+        document: analyzer,
+        liveness: {
+          analyze: async () => ({ pass: false, confidence: 0, requiresReview: true, unavailable: true, reason: 'liveness backend unavailable: fetch failed' }),
+        },
+        dedup: gate,
+      });
+      const r = await engine.runCase(c.caseId);
+      expect(r?.decision).toBe('needs-review');
+      expect(r?.recorded).toBe(true);
+      expect((await store.getDecisionEvidence(c.caseId))?.faceMatch).toBe('unavailable');
+      expect(await approve(c.caseId)).toEqual({ ok: false, error: 'face_match_unavailable' });
+      expect(await statusOf(c.caseId)).toBe('pending');
     });
   });
 
@@ -536,7 +577,7 @@ describe('hand approval preconditions', () => {
       const html = renderAdminKycUI('token');
       expect(html).not.toMatch(/can contest/i);
       expect(html).toContain('contact support');
-      for (const code of ['case_rejected', 'engine_decision_required', 'evidence_changed_since_decision', 'face_match_required', 'screening_hit_not_approvable', 'case_busy_try_again', 'self_adjudication_check_unavailable']) {
+      for (const code of ['case_rejected', 'engine_decision_required', 'evidence_changed_since_decision', 'face_match_required', 'face_match_unavailable', 'screening_hit_not_approvable', 'case_busy_try_again', 'self_adjudication_check_unavailable']) {
         expect(html).toContain(code);
       }
     });
