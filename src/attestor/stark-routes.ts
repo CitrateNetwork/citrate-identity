@@ -56,7 +56,7 @@ import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
 import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
-import { serviceOpTransport } from '../sbt/sponsored-op.js';
+import { MAX_OP_GAS, OpOverGasCap, serviceOpTransport } from '../sbt/sponsored-op.js';
 import { sendAttestorOp } from '../sbt/attestor-op.js';
 import { paidMembershipFromEnv } from '../sbt/paid-membership.js';
 import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
@@ -165,6 +165,8 @@ export function mountStarkRelayRoute(
       return respond(ctx.res, 200, await relay.relay(caller.accountId, body.kind, body.calldata));
     } catch (e) {
       if (e instanceof RelayRefused) return respond(ctx.res, e.status, { error: e.code });
+      // A proof whose operation cannot fit the sponsor's per-op cap: nothing was signed or sent.
+      if (e instanceof OpOverGasCap) return respond(ctx.res, 422, { error: 'over_gas_cap' });
       if (e instanceof BodyTooLargeError) {
         ctx.res.setHeader('connection', 'close');
         return respond(ctx.res, 413, { error: 'body_too_large', maxBytes: e.maxBytes });
@@ -357,6 +359,22 @@ export async function mountStarkMembershipFromEnv(
   return { state, ready };
 }
 
+/**
+ * The relay's pre-send eth_call of a member call FROM the attestor account, with an explicit gas
+ * (MEMBER-TOKEN-064 E-8): without one the node simulates with its 1,000,000 default and every
+ * mint, whose proof check needs far more, reads as a revert. The sponsor's per-op cap bounds what
+ * the sent operation could ever use, so it is the simulation's bound too.
+ */
+export function relaySimulation(
+  client: { call(args: { account: Address; to: Address; data: Hex; gas: bigint }): Promise<unknown> },
+  attestor: Address,
+  sbt: Address,
+): (data: Hex) => Promise<void> {
+  return async (data) => {
+    await client.call({ account: attestor, to: sbt, data, gas: MAX_OP_GAS });
+  };
+}
+
 /** The attestor boot: chain and key checks, the registry history, then the worker. */
 export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.ProcessEnv, ctx: StarkBootContext): Promise<StarkMembershipService> {
   const { monitor } = ctx;
@@ -520,9 +538,7 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
             return null; // ownerOf reverts for a token never minted
           }
         },
-        async simulate(data) {
-          await client.call({ account: m.attestor, to: m.sbt, data });
-        },
+        simulate: relaySimulation(client, m.attestor, m.sbt),
       },
       send: (exec, nonceKey) => sendAttestorOp({ config: relayConfig, chain: sbt, transport: relayTransport, key }, exec, nonceKey),
       audit,
