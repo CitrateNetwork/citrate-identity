@@ -56,8 +56,9 @@ import { createCitratePublicClient } from '../siwe.js';
 import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-key.js';
 import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
-import { serviceOpTransport } from '../sbt/sponsored-op.js';
+import { MAX_OP_GAS, OpOverGasCap, serviceOpTransport } from '../sbt/sponsored-op.js';
 import { sendAttestorOp } from '../sbt/attestor-op.js';
+import { paidMembershipFromEnv } from '../sbt/paid-membership.js';
 import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
 import { PgAttestorOutbox } from './outbox-pg.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
@@ -164,6 +165,8 @@ export function mountStarkRelayRoute(
       return respond(ctx.res, 200, await relay.relay(caller.accountId, body.kind, body.calldata));
     } catch (e) {
       if (e instanceof RelayRefused) return respond(ctx.res, e.status, { error: e.code });
+      // A proof whose operation cannot fit the sponsor's per-op cap: nothing was signed or sent.
+      if (e instanceof OpOverGasCap) return respond(ctx.res, 422, { error: 'over_gas_cap' });
       if (e instanceof BodyTooLargeError) {
         ctx.res.setHeader('connection', 'close');
         return respond(ctx.res, 413, { error: 'body_too_large', maxBytes: e.maxBytes });
@@ -360,7 +363,9 @@ export async function mountStarkMembershipFromEnv(
 }
 
 /**
- * The member token revoke for a lowered entitlement (refund or chargeback, MEMBER-TOKEN-064).
+ * The member token revoke for a lowered entitlement (MEMBER-TOKEN-064). Any lowering to `public`
+ * counts (refund, chargeback, cancellation, expiry sweep, SLA refund): the token is only for paid
+ * members (lead decision 2026-12-20).
  * Attestor off: there is no leaf to revoke. Attestor on but not up (starting, or its boot
  * refused): throws, so the admin route answers 503 and the caller retries; the revoke is never
  * dropped while leaves may exist.
@@ -369,6 +374,22 @@ export async function revokeMemberTokenOnLowered(state: StarkBootState, sub: str
   if (!state.enabled) return;
   if (!state.service) throw new Error(state.starting ? 'stark attestor starting' : 'stark attestor not running');
   await state.service.revokeForSub(sub);
+}
+
+/**
+ * The relay's pre-send eth_call of a member call FROM the attestor account, with an explicit gas
+ * (MEMBER-TOKEN-064 E-8): without one the node simulates with its 1,000,000 default and every
+ * mint, whose proof check needs far more, reads as a revert. The sponsor's per-op cap bounds what
+ * the sent operation could ever use, so it is the simulation's bound too.
+ */
+export function relaySimulation(
+  client: { call(args: { account: Address; to: Address; data: Hex; gas: bigint }): Promise<unknown> },
+  attestor: Address,
+  sbt: Address,
+): (data: Hex) => Promise<void> {
+  return async (data) => {
+    await client.call({ account: attestor, to: sbt, data, gas: MAX_OP_GAS });
+  };
 }
 
 /** The attestor boot: chain and key checks, the registry history, then the worker. */
@@ -451,7 +472,15 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
   } else {
     await monitor.ok();
   }
+  // MEMBER-TOKEN-064 (owner 2026-12-20): paid and verified only. Not configured = every
+  // registration and relayed mint is refused (payment_status_unavailable); say so at boot.
+  const paid = paidMembershipFromEnv(env);
+  if (!paid) {
+    // eslint-disable-next-line no-console
+    console.error('[stark-attestor] CORE_MEMBERSHIP_PAID_STATUS_URL/SECRET not set: commitment registrations and relayed mints are refused until it is');
+  }
   const svc = new StarkMembershipService({
+    paid,
     config: { batch: m.batch, flushMs: m.flushSec * 1000, rotateMinMs: m.rotateMinDays * 86_400_000 },
     client: attestor,
     outbox,
@@ -526,12 +555,11 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
             return null; // ownerOf reverts for a token never minted
           }
         },
-        async simulate(data) {
-          await client.call({ account: m.attestor, to: m.sbt, data });
-        },
+        simulate: relaySimulation(client, m.attestor, m.sbt),
       },
       send: (exec, nonceKey) => sendAttestorOp({ config: relayConfig, chain: sbt, transport: relayTransport, key }, exec, nonceKey),
       audit,
+      paid,
     }),
   );
   return svc;

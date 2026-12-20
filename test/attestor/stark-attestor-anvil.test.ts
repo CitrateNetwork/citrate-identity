@@ -158,6 +158,7 @@ describe.skipIf(!HAVE_ANVIL)('STARK attestor against the real contracts (anvil)'
         },
       },
       audit: { record: async () => undefined },
+      paid: { check: async () => 'paid' },
     });
 
     // Five KYC-verified members register the commitments Core derives from their seeds.

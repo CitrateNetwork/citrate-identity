@@ -61,7 +61,7 @@ export interface AdminRouteOptions {
   adminSecret?: string;
   /**
    * Called after a `public` grant (the revoke) for a `sub`: core-membership lowers a member this
-   * way on a refund or chargeback. server.ts revokes the member token leaf here. A throw answers
+   * way on a refund, chargeback, cancellation, expiry or SLA refund (any lowering counts). server.ts revokes the member token leaf here. A throw answers
    * 503 `member_token_revoke_pending` after the grant is written, so the caller retries (the grant
    * is append-only and the revoke idempotent).
    */

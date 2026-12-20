@@ -240,7 +240,9 @@ export async function mountMembershipKycStatusFromEnv(
   let deps: MembershipKycStatusDeps | undefined;
   const current = (): MembershipKycStatusDeps | undefined => deps;
   mountMembershipKycStatusRoute(provider, { deps: current });
-  mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis) });
+  // MEMBER-TOKEN-064: the standing also says whether the member has paid (core-membership).
+  const { paidMembershipFromEnv } = await import('./paid-membership.js');
+  mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis), paid: paidMembershipFromEnv(env) });
   // GET /membership/member-wallet (ONBOARD-FLOW-064 R1): same stores, its own secret list.
   mountMemberWalletRoute(provider, {
     env,

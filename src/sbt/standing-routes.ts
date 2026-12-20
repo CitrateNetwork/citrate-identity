@@ -45,6 +45,7 @@ import { getAddress, isAddress } from 'viem';
 import { AA_PERMIT_CLIENT_IDS, resolveCaller } from '../aa/aa-routes.js';
 import { createRateLimiter, type RateLimiter } from '../auth/rate-limit.js';
 import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from './eligibility.js';
+import type { PaidMembershipClient } from './paid-membership.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -120,6 +121,20 @@ export interface MembershipStandingOptions {
   resolve?: StandingCallerResolver;
   limiter?: RateLimiter;
   now?: () => number;
+  /**
+   * MEMBER-TOKEN-064: core-membership's paid check. The answer then carries `payment`:
+   * `paid`, `not_paid`, or `unknown` (not configured, or core-membership did not answer).
+   */
+  paid?: PaidMembershipClient | null;
+}
+
+/** The member's payment as the standing says it. */
+export type MemberPaymentStanding = 'paid' | 'not_paid' | 'unknown';
+
+export async function memberPaymentStanding(paid: PaidMembershipClient | null | undefined, sub: string): Promise<MemberPaymentStanding> {
+  if (!paid) return 'unknown';
+  const v = await paid.check(sub);
+  return v === 'paid' ? 'paid' : v === 'not_paid' ? 'not_paid' : 'unknown';
 }
 
 function respond(res: ServerResponse, status: number, body: unknown): void {
@@ -153,7 +168,11 @@ export function mountMembershipStandingRoute(provider: Provider, opts: Membershi
       return respond(ctx.res, 429, { error: 'too_many_requests' });
     }
     try {
-      const kyc = await memberKycStanding(deps, caller.accountId, now());
+      const [kycOnly, payment] = await Promise.all([
+        memberKycStanding(deps, caller.accountId, now()),
+        memberPaymentStanding(opts.paid, caller.accountId),
+      ]);
+      const kyc = { ...kycOnly, payment };
       if (tail === undefined) return respond(ctx.res, 200, kyc);
       const subs = await accountSubjects(deps, getAddress(tail));
       const account: MemberAccountStanding = !subs.has(caller.accountId) ? 'not_bound' : subs.size === 1 ? 'bound' : 'conflict';

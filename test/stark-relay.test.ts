@@ -38,6 +38,7 @@ const reprove = (tokenId: bigint): Hex => encodeFunctionData({ abi: MEMBER_SBT_R
 
 interface World {
   verified: boolean;
+  paid: 'paid' | 'not_paid' | 'unavailable' | null;
   bound: Address | null;
   owners: Map<bigint, Address>;
   reverts: boolean;
@@ -47,7 +48,7 @@ interface World {
 }
 
 function world(): World {
-  return { verified: true, bound: MEMBER, owners: new Map(), reverts: false, sent: [], simulated: [], audit: [] };
+  return { verified: true, paid: 'paid', bound: MEMBER, owners: new Map(), reverts: false, sent: [], simulated: [], audit: [] };
 }
 
 function deps(w: World): StarkRelayDeps {
@@ -76,6 +77,7 @@ function deps(w: World): StarkRelayDeps {
       return `0x${'ab'.repeat(32)}`;
     },
     audit: { async record(e) { w.audit.push(e); } },
+    paid: w.paid === null ? null : { check: async () => w.paid as 'paid' | 'not_paid' | 'unavailable' },
     now: () => NOW,
   };
 }
@@ -147,6 +149,20 @@ describe('StarkRelayService', () => {
       expect(w.simulated, name).toHaveLength(0);
       expect(w.sent, name).toHaveLength(0);
     }
+  });
+
+  it('MEMBER-TOKEN-064: a mint needs a paid order (403 not paid, 503 unknown or unconfigured); a re-proof does not', async () => {
+    for (const [paid, code] of [['not_paid', 'membership_not_paid'], ['unavailable', 'payment_status_unavailable'], [null, 'payment_status_unavailable']] as const) {
+      const w = world();
+      w.paid = paid;
+      expect(await refusal(new StarkRelayService(deps(w)).relay('u1', 'mint', mint(MEMBER)))).toBe(code);
+      expect(w.simulated).toHaveLength(0);
+      expect(w.sent).toHaveLength(0);
+    }
+    const w = world();
+    w.paid = 'not_paid';
+    w.owners.set(9n, MEMBER);
+    expect((await new StarkRelayService(deps(w)).relay('u1', 'reprove', reprove(9n))).kind).toBe('reprove');
   });
 
   it('never sends a call that reverts in simulation', async () => {
