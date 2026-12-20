@@ -1,0 +1,8 @@
+# PDF417 decoder for the AAMVA barcode on US / Canadian licences (aamva_barcode.py).
+# Installed with --require-hashes --no-deps (the package has no dependencies).
+# zxing-cpp 3.1.1 (2026-07-29), published from github.com/zxing-cpp/zxing-cpp by PyPI
+# trusted publishing (workflow publish-python.yml; PyPI provenance attestation).
+# Hashes are the PyPI sha256 of the CPython 3.11 manylinux wheels (x86_64, aarch64).
+zxing-cpp==3.1.1 \
+    --hash=sha256:8a5b32d719a5448f1b2f474e04d2db6ce41cc6973fb5c705d47dbe899361e5f9 \
+    --hash=sha256:07ac611267b7220b769c182ae33473ee95aca1cc6c57e597755288b557848935

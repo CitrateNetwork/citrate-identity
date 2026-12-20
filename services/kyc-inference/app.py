@@ -42,6 +42,8 @@ class LivenessReq(BaseModel):
 
 class DocumentReq(BaseModel):
     image: str
+    # The back of the card (US / Canadian licences carry the AAMVA PDF417 barcode there).
+    back: Optional[str] = None
 
 
 @app.get("/health")
@@ -62,4 +64,4 @@ def liveness(req: LivenessReq, authorization: str = Header(default="")):
 def document(req: DocumentReq, authorization: str = Header(default="")):
     _auth(authorization)
     _require_ready()
-    return inference.analyze_document(req.image)
+    return inference.analyze_document(req.image, req.back)

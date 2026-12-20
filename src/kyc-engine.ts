@@ -82,7 +82,12 @@ export interface DocumentResult {
     unavailable?: boolean;
     /** An MRZ was read and its check digits are valid. */
     mrzValid: boolean;
-    /** A valid MRZ says the document has expired. */
+    /**
+     * No MRZ, and the AAMVA PDF417 barcode on the back of a US / Canadian licence or ID card
+     * gave a name and a date of birth (the reading in `extracted`).
+     */
+    barcodeRead?: boolean;
+    /** A valid MRZ, or the barcode's expiry date, says the document has expired. */
     expired: boolean;
     /** The tamper score is at or above the threshold. */
     tamper: boolean;
@@ -94,9 +99,12 @@ export interface DocumentResult {
 export interface LivenessAnalyzer {
   analyze(input: { faceImage: Buffer; idPortrait?: Buffer }): Promise<LivenessResult>;
 }
-/** Model backend: document OCR/MRZ + authenticity/tamper checks. */
+/**
+ * Model backend: document OCR/MRZ + authenticity/tamper checks. `backImage` is the back of the
+ * card when one was captured (licences and ID cards); the AAMVA barcode is read from it.
+ */
 export interface DocumentAnalyzer {
-  analyze(input: { docImage: Buffer }): Promise<DocumentResult>;
+  analyze(input: { docImage: Buffer; backImage?: Buffer }): Promise<DocumentResult>;
 }
 
 export type EngineDecision = 'verified' | 'rejected' | 'needs-review';
@@ -202,6 +210,7 @@ export class VerificationEngine {
       : {};
     const evidence = await store.listEvidence(caseId);
     const docEv = evidence.find((e) => e.kind === 'document' && e.ciphertext);
+    const backEv = evidence.find((e) => e.kind === 'document-back' && e.ciphertext);
     const faceEv = evidence.find((e) => (e.kind === 'liveness' || e.kind === 'selfie') && e.ciphertext);
 
     const reasons: string[] = [];
@@ -213,7 +222,17 @@ export class VerificationEngine {
     } else if (!this.deps.document) {
       reasons.push('no document-analysis backend configured');
     } else {
-      document = await this.deps.document.analyze({ docImage: openBytes(docEv.ciphertext, dek) });
+      // The back of the card (licences, ID cards) carries the AAMVA barcode the analyzer reads
+      // when there is no MRZ. Its decrypted bytes are zeroed once the analyzer has answered.
+      const backImage = backEv?.ciphertext ? openBytes(backEv.ciphertext, dek) : undefined;
+      try {
+        document = await this.deps.document.analyze({
+          docImage: openBytes(docEv.ciphertext, dek),
+          ...(backImage ? { backImage } : {}),
+        });
+      } finally {
+        backImage?.fill(0);
+      }
       if (!document.authentic) reasons.push(`document not authentic: ${document.reason ?? 'unspecified'}`);
       if (document.requiresReview) reasons.push('document flagged for review');
     }
@@ -271,11 +290,12 @@ export class VerificationEngine {
         captured: !!docEv?.ciphertext,
         analyzed: !!document && !sig?.unavailable,
         mrzValid: sig?.mrzValid ?? false,
+        barcodeRead: sig?.barcodeRead ?? false,
         expired: sig?.expired ?? false,
         tamper: sig?.tamper ?? false,
-        // A reading is trusted only from a valid MRZ (or an authentic reading from an analyzer
-        // that reports no signals).
-        reading: document && (sig ? sig.mrzValid : document.authentic) ? document.extracted : undefined,
+        // A reading is taken from a valid MRZ, else from the licence barcode (or an authentic
+        // reading from an analyzer that reports no signals).
+        reading: document && (sig ? sig.mrzValid || sig.barcodeRead === true : document.authentic) ? document.extracted : undefined,
       };
       lenient = evaluateLenient(
         policy,
