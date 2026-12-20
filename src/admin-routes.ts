@@ -67,9 +67,9 @@ export interface AdminRouteOptions {
    * Called after a `public` grant (the revoke) for a `sub`, with the body's `reason` (null when
    * absent): core-membership lowers a member this way on a refund, chargeback, SLA refund,
    * cancellation or expiry, and names which. server.ts revokes the member token leaf only when
-   * the money was returned (owner decision 2026-12-20). server.ts revokes the member token leaf here. A throw answers
-   * 503 `member_token_revoke_pending` after the grant is written, so the caller retries (the grant
-   * is append-only and the revoke idempotent).
+   * the money was returned (owner decision 2026-12-20). A throw answers 503
+   * `member_token_revoke_pending` after the grant is written, so the caller retries (the grant is
+   * append-only and the revoke idempotent).
    */
   onLowered?: (sub: string, reason: LoweringReason | null) => Promise<void>;
 }
@@ -119,8 +119,10 @@ export function mountAdminEntitlementsRoute(
     }
     let reason: LoweringReason | null = null;
     if (body.reason != null) {
-      if (typeof body.reason !== 'string' || !(LOWERING_REASONS as readonly string[]).includes(body.reason) || tier !== 'public') {
-        sendJson(ctx.res, 400, { error: 'invalid_request', reason: `reason is only for tier public, one of ${LOWERING_REASONS.join(', ')}` });
+      const known = typeof body.reason === 'string' && (LOWERING_REASONS as readonly string[]).includes(body.reason);
+      if (!known || tier !== 'public') {
+        const why = `reason is only for tier public, one of ${LOWERING_REASONS.join(', ')}`;
+        sendJson(ctx.res, 400, { error: 'invalid_request', reason: why });
         return;
       }
       reason = body.reason as LoweringReason;

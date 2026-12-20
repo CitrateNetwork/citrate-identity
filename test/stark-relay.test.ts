@@ -151,16 +151,19 @@ describe('StarkRelayService', () => {
     }
   });
 
-  it('MEMBER-TOKEN-064: a mint needs a paid order (403 not paid, 503 unknown or unconfigured); a re-proof does not', async () => {
+  it('MEMBER-TOKEN-064: a mint and a re-proof both need a paid order (403 not paid, 503 unknown or unconfigured)', async () => {
     for (const [paid, code] of [['not_paid', 'membership_not_paid'], ['unavailable', 'payment_status_unavailable'], [null, 'payment_status_unavailable']] as const) {
       const w = world();
       w.paid = paid;
+      w.owners.set(9n, MEMBER);
       expect(await refusal(new StarkRelayService(deps(w)).relay('u1', 'mint', mint(MEMBER)))).toBe(code);
+      // Owner 2026-12-20 option 1(a): an unpaid (cancelled or expired) member's token lapses.
+      expect(await refusal(new StarkRelayService(deps(w)).relay('u1', 'reprove', reprove(9n)))).toBe(code);
       expect(w.simulated).toHaveLength(0);
       expect(w.sent).toHaveLength(0);
     }
+    // Paid again: the re-proof is relayed (on the same leaf; nothing else changes).
     const w = world();
-    w.paid = 'not_paid';
     w.owners.set(9n, MEMBER);
     expect((await new StarkRelayService(deps(w)).relay('u1', 'reprove', reprove(9n))).kind).toBe('reprove');
   });
