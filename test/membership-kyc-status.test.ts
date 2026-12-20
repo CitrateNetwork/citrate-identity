@@ -18,6 +18,7 @@ import {
   mountMembershipKycStatusRoute,
   type MembershipKycStatusDeps,
 } from '../src/sbt/kyc-status-routes.js';
+import type { PaidMembershipClient } from '../src/sbt/paid-membership.js';
 
 type Mw = (ctx: unknown, next: () => Promise<void>) => Promise<void>;
 const SHARED_FIXTURE = 'sponsor-secret-0123456789abcdef';
@@ -67,13 +68,14 @@ function verified(w: World, sub: string, expiresAt = NOW + 86_400_000): void {
   w.persons.set(caseId, { personId: `p-${sub}`, status: 'live' });
 }
 
-async function mount(opts: { secrets?: string; webhookSecret?: string; w?: World | null }): Promise<void> {
+async function mount(opts: { secrets?: string; webhookSecret?: string; w?: World | null; paid?: PaidMembershipClient | null }): Promise<void> {
   const mws: Mw[] = [];
   const w = opts.w === undefined ? world() : opts.w;
   mountMembershipKycStatusRoute({ use: (fn: Mw) => { mws.push(fn); } } as unknown as Provider, {
     secrets: opts.secrets ?? `paymaster-sponsor:${SHARED_FIXTURE}`,
     webhookSecret: opts.webhookSecret ?? 'webhook-secret-0123456789',
     ...(w ? { deps: depsOf(w) } : {}),
+    ...(opts.paid !== undefined ? { paid: opts.paid } : {}),
     now: () => NOW,
   });
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -126,7 +128,7 @@ describe('GET /membership/kyc-status: the membership KYC person gate for an acco
     await mount({ w });
     const r = await get(`account=${ACCOUNT}`);
     expect(r.status).toBe(200);
-    expect(r.json).toEqual({ account: ACCOUNT, status: 'verified', expiresAt: NOW + 86_400_000 });
+    expect(r.json).toEqual({ account: ACCOUNT, status: 'verified', expiresAt: NOW + 86_400_000, payment: 'unknown' });
     expect(JSON.stringify(r.json)).not.toContain('u1');
   });
 
@@ -226,5 +228,22 @@ describe('wallet registry ownerOf', () => {
     await r.link('u8', COSIGNER);
     expect(await r.ownerOf(COSIGNER.toUpperCase().replace('0X', '0x'))).toBe('u8');
     expect(await r.ownerOf(OTHER)).toBeNull();
+  });
+});
+
+describe('MEMBER-TOKEN-064: kyc-status says whether the member has paid (the sponsor gates re-proofs on it)', () => {
+  it('paid, not_paid, and unknown when unconfigured or core-membership did not answer; asked for the account owner', async () => {
+    const w = world();
+    w.bindings.set(ACCOUNT.toLowerCase(), 'u1');
+    verified(w, 'u1');
+    const asked: string[] = [];
+    let answer: 'paid' | 'not_paid' | 'unavailable' = 'paid';
+    await mount({ w, paid: { check: async (sub) => (asked.push(sub), answer) } });
+    expect((await get(`account=${ACCOUNT}`)).json).toMatchObject({ status: 'verified', payment: 'paid' });
+    answer = 'not_paid';
+    expect((await get(`account=${ACCOUNT}`)).json).toMatchObject({ status: 'verified', payment: 'not_paid' });
+    answer = 'unavailable';
+    expect((await get(`account=${ACCOUNT}`)).json).toMatchObject({ status: 'verified', payment: 'unknown' });
+    expect(asked).toEqual(['u1', 'u1', 'u1']);
   });
 });

@@ -1,6 +1,6 @@
 /**
- * GET /membership/standing            -> { kyc, kycExpiresAt? }
- * GET /membership/standing/0x<account> -> { kyc, kycExpiresAt?, account }
+ * GET /membership/standing            -> { kyc, kycExpiresAt?, payment, registration }
+ * GET /membership/standing/0x<account> -> { kyc, kycExpiresAt?, payment, registration, account }
  *
  * Owner decision D4 (2026-12-14): when a sponsored operation is refused for a KYC or membership
  * reason, the app tells the member the exact reason by asking identity with the member's OWN
@@ -29,6 +29,9 @@
  *   conflict   it resolves to the caller and to a second identity (the sponsor refuses it)
  *   not_bound  everything else. An account nobody registered and an account someone else
  *              registered give the same answer, so the route says nothing about other members.
+ *
+ * `payment` (paid | not_paid | unknown) and `registration` (none | active | revoked | unknown):
+ * see {@link memberPaymentStanding} and {@link memberRegistrationStanding}.
  *
  * No subject, person id, case id, decision detail or reviewer text is ever returned.
  *
@@ -71,7 +74,39 @@ export interface AccountSubjectDeps {
   registry: { ownerOf(address: string): Promise<string | null> };
 }
 
-export interface MembershipStandingDeps extends KycPersonDeps, AccountSubjectDeps {}
+/**
+ * The member token registration store (MEMBER-TOKEN-064): `stark_member_commitments`, read by sub.
+ * Optional; absent answers `registration: "unknown"`.
+ */
+export interface RegistrationStore {
+  getBySub(sub: string): Promise<{ status: 'active' | 'revoked' } | null>;
+}
+
+export interface MembershipStandingDeps extends KycPersonDeps, AccountSubjectDeps {
+  registrations?: RegistrationStore;
+}
+
+/**
+ * The member's token registration as the standing says it (MEMBER-TOKEN-064, owner 2026-12-20):
+ *   none      no commitment registered
+ *   active    registered (queued or on chain)
+ *   revoked   removed: the money was returned (refund, chargeback, SLA refund) or the verified
+ *             person was revoked. A revoked leaf can never come back for that member account
+ *             (AttestorRegistry never re-adds a commitment), so the app stops re-proving.
+ *   unknown   no store here, or it could not be read (the rest of the standing still answers)
+ */
+export type MemberRegistrationStanding = 'none' | 'active' | 'revoked' | 'unknown';
+
+export async function memberRegistrationStanding(store: RegistrationStore | undefined, sub: string): Promise<MemberRegistrationStanding> {
+  if (!store) return 'unknown';
+  try {
+    const r = await store.getBySub(sub);
+    return r === null ? 'none' : r.status === 'revoked' ? 'revoked' : 'active';
+  } catch {
+    // The table exists only where the STARK attestor has booted once; never fail the standing.
+    return 'unknown';
+  }
+}
 
 /**
  * The identities an account resolves to, ONLY from proof of control of the account itself: its
@@ -168,11 +203,12 @@ export function mountMembershipStandingRoute(provider: Provider, opts: Membershi
       return respond(ctx.res, 429, { error: 'too_many_requests' });
     }
     try {
-      const [kycOnly, payment] = await Promise.all([
+      const [kycOnly, payment, registration] = await Promise.all([
         memberKycStanding(deps, caller.accountId, now()),
         memberPaymentStanding(opts.paid, caller.accountId),
+        memberRegistrationStanding(deps.registrations, caller.accountId),
       ]);
-      const kyc = { ...kycOnly, payment };
+      const kyc = { ...kycOnly, payment, registration };
       if (tail === undefined) return respond(ctx.res, 200, kyc);
       const subs = await accountSubjects(deps, getAddress(tail));
       const account: MemberAccountStanding = !subs.has(caller.accountId) ? 'not_bound' : subs.size === 1 ? 'bound' : 'conflict';

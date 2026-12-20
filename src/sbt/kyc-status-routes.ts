@@ -24,7 +24,12 @@
  * answer but 200 `status: "verified"` as "do not sponsor" (fail closed).
  *
  * 200 { account, status: "verified" | kyc_not_verified | kyc_expired | not_adult | no_person |
- *       person_revoked, expiresAt? }   (no sub, no PII)
+ *       person_revoked, expiresAt?, payment: "paid" | "not_paid" | "unknown" }   (no sub, no PII)
+ *
+ * `payment` (MEMBER-TOKEN-064, owner 2026-12-20 option 1(a)): the member's core-membership paid
+ * check (`paid-membership.ts`, the same answer as /membership/standing). The sponsor refuses a
+ * member's own MemberSBTv2 re-proof unless it is `paid`, as identity's relay does, so a cancelled
+ * or expired member's token lapses. `unknown` = not configured or core-membership did not answer.
  * 400 invalid_request | 401 unauthorized | 404 no_identity | 409 ambiguous_identity |
  * 502 store_unavailable | 503 membership_kyc_status_unconfigured | _misconfigured
  */
@@ -37,8 +42,10 @@ import { presentedSecret, resolveKycStatusSecrets, secretMatches } from '../kyc-
 import { createRateLimiter } from '../auth/rate-limit.js';
 import type { RedisLike } from '../redis.js';
 import { checkKycPerson, type KycPersonDeps } from './eligibility.js';
-import { accountSubjects, mountMembershipStandingRoute } from './standing-routes.js';
+import { accountSubjects, memberPaymentStanding, mountMembershipStandingRoute, type RegistrationStore } from './standing-routes.js';
+import type { PaidMembershipClient } from './paid-membership.js';
 import { pgPoolOptions } from '../pg-schema.js';
+import { PgStarkCommitmentStore } from '../attestor/stark-commitment-store.js';
 import { mountMemberWalletRoute, type MemberAccountBindings } from '../member-wallet-route.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
@@ -77,6 +84,8 @@ export interface MembershipKycStatusDeps extends KycPersonDeps {
     get?(sub: string): Promise<{ account: string; chainId: number } | null>;
   };
   registry: { ownerOf(address: string): Promise<string | null> };
+  /** The member token registrations (MEMBER-TOKEN-064), read by the standing only. */
+  registrations?: RegistrationStore;
 
 }
 
@@ -88,6 +97,8 @@ export interface MembershipKycStatusOptions {
   /** The stores, or a getter read on every request (the boot sets them once they are up). */
   deps?: MembershipKycStatusDeps | (() => MembershipKycStatusDeps | undefined);
   now?: () => number;
+  /** core-membership's paid check (MEMBER-TOKEN-064); absent answers `payment: "unknown"`. */
+  paid?: PaidMembershipClient | null;
 }
 
 function respond(res: ServerResponse, status: number, body: unknown): void {
@@ -136,12 +147,13 @@ export function mountMembershipKycStatusRoute(provider: Provider, opts: Membersh
       if (subs.size === 0) return respond(ctx.res, 404, { error: 'no_identity' });
       if (subs.size > 1) return respond(ctx.res, 409, { error: 'ambiguous_identity' });
       const [sub] = [...subs] as [string];
-      const r = await checkKycPerson(deps, sub, now());
-      if (!r.ok) return respond(ctx.res, 200, { account: acct, status: r.code });
+      const [r, payment] = await Promise.all([checkKycPerson(deps, sub, now()), memberPaymentStanding(opts.paid, sub)]);
+      if (!r.ok) return respond(ctx.res, 200, { account: acct, status: r.code, payment });
       return respond(ctx.res, 200, {
         account: acct,
         status: 'verified',
         ...(r.expiresAt !== undefined ? { expiresAt: r.expiresAt } : {}),
+        payment,
       });
     } catch {
       // eslint-disable-next-line no-console
@@ -211,6 +223,9 @@ async function openMembershipStores(db: string): Promise<MembershipKycStatusDeps
       bindings,
       // Read the registry at request time: the server installs the Postgres registry later in boot.
       registry: { ownerOf: (a) => getWalletRegistry().ownerOf(a) },
+      // The STARK attestor creates this table at its boot; until then a read fails and the
+      // standing answers `registration: "unknown"` (no schema is created here).
+      registrations: new PgStarkCommitmentStore(pool),
     };
   } catch (e) {
     await pool.end().catch(() => undefined);
@@ -239,10 +254,12 @@ export async function mountMembershipKycStatusFromEnv(
   const db = (env.DATABASE_URL ?? '').trim();
   let deps: MembershipKycStatusDeps | undefined;
   const current = (): MembershipKycStatusDeps | undefined => deps;
-  mountMembershipKycStatusRoute(provider, { deps: current });
-  // MEMBER-TOKEN-064: the standing also says whether the member has paid (core-membership).
+  // MEMBER-TOKEN-064: both routes also say whether the member has paid (core-membership), and the
+  // standing says whether their member token registration is live or revoked.
   const { paidMembershipFromEnv } = await import('./paid-membership.js');
-  mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis), paid: paidMembershipFromEnv(env) });
+  const paid = paidMembershipFromEnv(env);
+  mountMembershipKycStatusRoute(provider, { deps: current, paid });
+  mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis), paid });
   // GET /membership/member-wallet (ONBOARD-FLOW-064 R1): same stores, its own secret list.
   mountMemberWalletRoute(provider, {
     env,
