@@ -253,6 +253,10 @@ describe('trusted first-party client set (TD-8)', () => {
     expect(isTrustedFirstPartyClient('citrate-core')).toBe(true);
   });
 
+  it('isTrustedFirstPartyClient is true for core-membership checkout (E2E-PROOF-064 E-3)', () => {
+    expect(isTrustedFirstPartyClient('core-membership')).toBe(true);
+  });
+
   it('isTrustedFirstPartyClient is false for an unknown / third-party client', () => {
     expect(isTrustedFirstPartyClient('some-third-party-app')).toBe(false);
     expect(isTrustedFirstPartyClient('')).toBe(false);

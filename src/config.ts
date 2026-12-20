@@ -324,6 +324,11 @@ export const TRUSTED_FIRST_PARTY_CLIENT_IDS: ReadonlySet<string> = new Set([
   // before adding a passkey). Same-origin with the issuer, openid only; its
   // client is registered in server.ts.
   'citrate-account',
+  // core-membership — membership checkout (membership.citrate.ai). PUBLIC web
+  // client (Authorization Code + PKCE, registered below). First-party, Citrate-owned, so a member
+  // buying membership is not shown a consent page for our own checkout (E2E-PROOF-064
+  // E-3, lead decision D3a).
+  'core-membership',
 ]);
 
 /** True iff `clientId` is a Citrate-owned trusted first-party RP (TD-8). */
