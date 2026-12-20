@@ -94,6 +94,13 @@ export async function memberKycStanding(
 ): Promise<{ kyc: MemberKycStanding; kycExpiresAt?: number }> {
   const c = await deps.cases.getLatestCaseForUser(sub);
   if (!c) return { kyc: 'not_started' };
+  // MEMBER-TOKEN-064: the gate reads the latest DECIDED case (TIER-064), so an open case opened
+  // after a verification must not make the standing say "in progress" while every membership
+  // step passes. A current verification answers `verified`, as the gate does.
+  if (c.status === 'created' || c.status === 'pending') {
+    const g = await checkKycPerson(deps, sub, now);
+    if (g.ok) return { kyc: 'verified', ...(g.expiresAt !== undefined ? { kycExpiresAt: g.expiresAt } : {}) };
+  }
   if (c.status === 'created') return { kyc: 'started' };
   if (c.status === 'pending') return { kyc: c.decision === 'needs-review' ? 'needs_review' : 'pending' };
   if (c.status === 'rejected') return { kyc: 'rejected' };
