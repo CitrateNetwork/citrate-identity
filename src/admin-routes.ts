@@ -59,6 +59,13 @@ function presentedSecret(req: IncomingMessage): string | undefined {
 export interface AdminRouteOptions {
   /** Defaults to `process.env.ENTITLEMENTS_ADMIN_SECRET`. Unset → endpoint disabled (503). */
   adminSecret?: string;
+  /**
+   * Called after a `public` grant (the revoke) for a `sub`: core-membership lowers a member this
+   * way on a refund or chargeback. server.ts revokes the member token leaf here. A throw answers
+   * 503 `member_token_revoke_pending` after the grant is written, so the caller retries (the grant
+   * is append-only and the revoke idempotent).
+   */
+  onLowered?: (sub: string) => Promise<void>;
 }
 
 /** Mount `POST /admin/entitlements`. */
@@ -128,6 +135,16 @@ export function mountAdminEntitlementsRoute(
     }
     // eslint-disable-next-line no-console
     console.log(`[entitlements] admin grant: tier=${grant.tier} role=${grant.citrateRole ?? '-'} key=${sub ?? wallet ?? email}`);
+    if (grant.tier === 'public' && sub && options.onLowered) {
+      try {
+        await options.onLowered(sub);
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error(`[entitlements] member token revoke not recorded yet: ${e instanceof Error ? e.message : 'error'}`);
+        sendJson(ctx.res, 503, { error: 'member_token_revoke_pending', reason: 'entitlement lowered; member token revoke not recorded, retry' });
+        return;
+      }
+    }
     sendJson(ctx.res, 200, {
       ok: true,
       granted: { tier: grant.tier, citrateRole: grant.citrateRole ?? undefined, key: sub ?? wallet ?? email },
