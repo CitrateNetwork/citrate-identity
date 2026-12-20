@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type Provider from 'oidc-provider';
 
 import { InMemoryRateLimiter } from '../src/auth/rate-limit.js';
+import type { PaidMembershipClient } from '../src/sbt/paid-membership.js';
 import { InMemoryWalletRegistry } from '../src/identity-registry.js';
 import type { KycCase } from '../src/kyc-cases-pg.js';
 import {
@@ -68,12 +69,13 @@ function verified(w: World, sub: string, expiresAt = NOW + 86_400_000): void {
 }
 
 /** A bearer names its subject and client directly: `<client>|<sub>`. */
-async function mount(opts: { w?: World | null; limiter?: InMemoryRateLimiter } = {}): Promise<void> {
+async function mount(opts: { w?: World | null; limiter?: InMemoryRateLimiter; paid?: PaidMembershipClient | null } = {}): Promise<void> {
   const mws: Mw[] = [];
   const w = opts.w === undefined ? world() : opts.w;
   mountMembershipStandingRoute({ use: (fn: Mw) => { mws.push(fn); } } as unknown as Provider, {
     ...(w ? { deps: depsOf(w) } : {}),
     ...(opts.limiter ? { limiter: opts.limiter } : {}),
+    ...(opts.paid !== undefined ? { paid: opts.paid } : {}),
     now: () => NOW,
     resolve: async (_p, ctx) => {
       const h = (ctx as unknown as { req: IncomingMessage }).req.headers.authorization;
@@ -130,7 +132,7 @@ describe('GET /membership/standing: the member\'s own session only', () => {
     const r = await get('u1');
     expect(r.status).toBe(200);
     expect(r.cache).toBe('no-store');
-    expect(r.json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000 });
+    expect(r.json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown' });
     const text = JSON.stringify(r.json);
     expect(text).not.toContain('u1');
     expect(text).not.toContain('case-');
@@ -251,7 +253,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     verified(w, 'u1');
     w.bindings.set(ACCOUNT.toLowerCase(), 'u1');
     await mount({ w });
-    expect((await get('u1', `/${ACCOUNT}`)).json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, account: 'bound' });
+    expect((await get('u1', `/${ACCOUNT}`)).json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown', account: 'bound' });
     w.bindings.clear();
     await w.registry.link('u1', ACCOUNT);
     expect((await get('u1', `/${ACCOUNT.toLowerCase()}`)).json.account).toBe('bound');
@@ -279,7 +281,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     w.bindings.set(OTHER.toLowerCase(), 'u2');
     await mount({ w });
     const r = await get('u1', `/${OTHER}`);
-    expect(r.json).toEqual({ kyc: 'not_started', account: 'not_bound' });
+    expect(r.json).toEqual({ kyc: 'not_started', payment: 'unknown', account: 'not_bound' });
   });
 
   it('my account also claimed by a second identity: conflict (the sponsor refuses it)', async () => {
@@ -290,7 +292,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     await mount({ w });
     expect((await get('u1', `/${ACCOUNT}`)).json.account).toBe('conflict');
     // The other identity sees the same word and nothing else about u1.
-    expect((await get('u9', `/${ACCOUNT}`)).json).toEqual({ kyc: 'not_started', account: 'conflict' });
+    expect((await get('u9', `/${ACCOUNT}`)).json).toEqual({ kyc: 'not_started', payment: 'unknown', account: 'conflict' });
   });
 
   it('refuses anything that is not one address (400) and any query parameter', async () => {
@@ -305,5 +307,17 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     await mount({});
     const res = await fetch(`${base}/membership/standingx`, { headers: { authorization: 'Bearer citrate-core|u1' } });
     expect(res.status).toBe(404);
+  });
+});
+
+describe('MEMBER-TOKEN-064: the standing says whether the member has paid', () => {
+  it('paid, not_paid, and unknown when core-membership is not configured or does not answer', async () => {
+    const answers: Record<string, 'paid' | 'not_paid' | 'unavailable'> = { u1: 'paid', u2: 'not_paid', u3: 'unavailable' };
+    const asked: string[] = [];
+    await mount({ paid: { check: async (sub) => { asked.push(sub); return answers[sub] ?? 'unavailable'; } } });
+    expect((await get('u1')).json.payment).toBe('paid');
+    expect((await get('u2')).json.payment).toBe('not_paid');
+    expect((await get('u3')).json.payment).toBe('unknown');
+    expect(asked).toEqual(['u1', 'u2', 'u3']);
   });
 });

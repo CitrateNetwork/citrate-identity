@@ -32,6 +32,7 @@
 import { keccak256, toHex, type Address, type Hex } from 'viem';
 
 import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from '../sbt/eligibility.js';
+import { NOT_PAID, paidRefusal, type PaidMembershipClient } from '../sbt/paid-membership.js';
 import type { AttestorClient, AttestorOutbox, FlushReport } from './attestor-client.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
 import type { PgStarkCommitmentStore, StarkCommitmentRow } from './stark-commitment-store.js';
@@ -43,7 +44,9 @@ export type StarkRefusal =
   | 'commitment_in_use'
   | 'commitment_already_registered'
   | 'person_has_other_account'
-  | 'rotate_too_soon';
+  | 'rotate_too_soon'
+  | 'membership_not_paid'
+  | 'payment_status_unavailable';
 
 export class StarkRefused extends Error {
   constructor(
@@ -94,6 +97,11 @@ export interface StarkMembershipDeps extends KycPersonDeps {
   outbox: Pick<AttestorOutbox, 'pending' | 'oldest'>;
   store: PgStarkCommitmentStore;
   audit: { record(entry: { actor: string; action: string; detail?: Record<string, unknown> }): Promise<unknown> };
+  /**
+   * MEMBER-TOKEN-064 (owner 2026-12-20): core-membership's paid check (`paid-membership.ts`).
+   * Required; null refuses every registration (fail closed: no leaf on an unknown payment).
+   */
+  paid: PaidMembershipClient | null;
   now?: () => number;
 }
 
@@ -129,6 +137,10 @@ export class StarkMembershipService {
     const now = this.now();
     const person = await checkKycPerson(this.deps, sub, now);
     if (!person.ok) throw new StarkRefused(person.code, REFUSAL_STATUS[person.code]);
+    // Paid and verified only (owner 2026-12-20): no commitment reaches AttestorRegistry without
+    // a paid core-membership order. Unknown payment refuses too (503).
+    const unpaid = await paidRefusal(this.deps.paid, sub);
+    if (unpaid) throw new StarkRefused(unpaid === NOT_PAID ? 'membership_not_paid' : 'payment_status_unavailable', unpaid === NOT_PAID ? 403 : 503);
 
     let row = await store.getByPerson(person.personId);
     if (row && row.sub !== sub) throw new StarkRefused('person_has_other_account', 409);

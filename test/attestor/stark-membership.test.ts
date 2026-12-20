@@ -38,7 +38,7 @@ interface Member {
   adult: 'adult' | 'minor' | 'unknown';
 }
 
-async function world(opts: { batch?: number; flushMs?: number; rotateMinMs?: number } = {}) {
+async function world(opts: { batch?: number; flushMs?: number; rotateMinMs?: number; paidClient?: null } = {}) {
   let t = 1_000_000;
   const now = () => t;
   const model = new AttestorRegistryModel();
@@ -52,7 +52,14 @@ async function world(opts: { batch?: number; flushMs?: number; rotateMinMs?: num
   const client = AttestorClient.create({ attestor: ATT, registry: model.port(ATT), outbox, options: { maxAttempts: 2, sleep: async () => undefined } });
   const members = new Map<string, Member>();
   const audit: { action: string; detail?: Record<string, unknown> }[] = [];
+  // MEMBER-TOKEN-064: everyone has paid unless a test says otherwise.
+  const unpaid = new Set<string>();
+  const payment = { down: false };
   const svc = new StarkMembershipService({
+    paid:
+      opts.paidClient === null
+        ? null
+        : { check: async (sub) => (payment.down ? 'unavailable' : unpaid.has(sub) ? 'not_paid' : 'paid') },
     config: { batch: opts.batch ?? 2, flushMs: opts.flushMs ?? 600_000, rotateMinMs: opts.rotateMinMs ?? 30 * DAY },
     client,
     outbox,
@@ -81,7 +88,7 @@ async function world(opts: { batch?: number; flushMs?: number; rotateMinMs?: num
     members.set(sub, m);
     return m;
   };
-  return { svc, model, outbox, store, index, client, members, member, audit, advance: (ms: number) => (t += ms), now };
+  return { svc, model, outbox, store, index, client, members, member, audit, unpaid, payment, advance: (ms: number) => (t += ms), now };
 }
 
 const refused = async (p: Promise<unknown>, code: string, status: number) => {
@@ -110,6 +117,23 @@ describe('KYC gate', () => {
     await w.index.markRevoked(rev.personId, w.now());
     await refused(w.svc.register('revoked', A, false), 'person_revoked', 403);
     expect(await w.outbox.pending(KYC)).toEqual({ adds: [], revokes: [] });
+  });
+
+  it('MEMBER-TOKEN-064: refuses a verified member who has not paid (403) and an unknown payment (503); nothing is queued', async () => {
+    const w = await world();
+    await w.member('unpaid');
+    w.unpaid.add('unpaid');
+    await refused(w.svc.register('unpaid', A, false), 'membership_not_paid', 403);
+    await w.member('down');
+    w.payment.down = true;
+    await refused(w.svc.register('down', A, false), 'payment_status_unavailable', 503);
+    expect(await w.outbox.pending(KYC)).toEqual({ adds: [], revokes: [] });
+  });
+
+  it('MEMBER-TOKEN-064: with no payment check configured, a verified member is refused 503 (fail closed)', async () => {
+    const off = await world({ paidClient: null });
+    await off.member('paid-but-unknown');
+    await refused(off.svc.register('paid-but-unknown', A, false), 'payment_status_unavailable', 503);
   });
 
   it('refuses a malformed, non-canonical or zero commitment with 400 before any KYC read', async () => {

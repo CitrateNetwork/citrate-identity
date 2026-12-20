@@ -10,7 +10,8 @@
  *
  * The relay still refuses everything it should not pay for:
  *  - the caller passes the KYC person gate (`../sbt/eligibility.ts`, the same gate as the
- *    commitment registration; one source, Rule 9);
+ *    commitment registration; one source, Rule 9), and for a mint holds a paid core-membership
+ *    order (`../sbt/paid-membership.ts`, owner 2026-12-20);
  *  - the caller has a PQAccount binding (`/aa/pq-account`, signed by that account) and the call
  *    names THAT account: a mint's `to`, or the current holder of a re-proved token. So the token
  *    is always on the account the issuer and the bond look up;
@@ -20,7 +21,8 @@
  *
  *   POST /membership/stark/relay  body {"kind": "mint" | "reprove", "calldata": "0x..."}
  *     200 { kind, account, userOpHash }
- *     400 invalid_request | invalid_calldata; 401; 403 client_not_permitted | <KYC gate code>;
+ *     400 invalid_request | invalid_calldata; 401; 403 client_not_permitted | <KYC gate code> |
+ *     membership_not_paid; 503 payment_status_unavailable;
  *     409 account_not_bound | wrong_recipient | wrong_attestor | not_holder;
  *     413 body_too_large; 422 would_revert; 429 too_many_requests;
  *     503 stark_attestor_starting | stark_attestor_unconfigured; 502 chain_or_bundler_unavailable
@@ -34,6 +36,7 @@
 import { decodeFunctionData, encodeFunctionData, getAddress, isAddressEqual, isHex, keccak256, toHex, type Address, type Hex } from 'viem';
 
 import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from '../sbt/eligibility.js';
+import { NOT_PAID, paidRefusal, type PaidMembershipClient } from '../sbt/paid-membership.js';
 
 export const STARK_RELAY_PATH = '/membership/stark/relay';
 /** A proof is about 568 KB; as hex in JSON about 1.2 MB. 2 MiB leaves room and no more. */
@@ -92,7 +95,9 @@ export type RelayRefusal =
   | 'wrong_recipient'
   | 'wrong_attestor'
   | 'not_holder'
-  | 'would_revert';
+  | 'would_revert'
+  | 'membership_not_paid'
+  | 'payment_status_unavailable';
 
 export class RelayRefused extends Error {
   constructor(
@@ -119,6 +124,8 @@ export interface StarkRelayDeps extends KycPersonDeps {
   /** Builds, sponsors, signs and sends `execute(sbt, 0, data)` from the attestor on `nonceKey`. */
   send(executeCallData: Hex, nonceKey: bigint): Promise<Hex>;
   audit: { record(entry: { actor: string; action: string; detail?: Record<string, unknown> }): Promise<unknown> };
+  /** core-membership's paid check; required, null refuses every mint (fail closed). */
+  paid: PaidMembershipClient | null;
   now?: () => number;
 }
 
@@ -165,6 +172,12 @@ export class StarkRelayService {
     if (!call) throw new RelayRefused('invalid_calldata', 400);
     const gate = await checkKycPerson(d, sub, (d.now ?? Date.now)());
     if (!gate.ok) throw new RelayRefused(gate.code, GATE_STATUS);
+    if (call.kind === 'mint') {
+      // Paid and verified only (owner 2026-12-20). A re-proof keeps an existing token current
+      // and is gated by KYC alone.
+      const unpaid = await paidRefusal(d.paid, sub);
+      if (unpaid) throw new RelayRefused(unpaid === NOT_PAID ? 'membership_not_paid' : 'payment_status_unavailable', unpaid === NOT_PAID ? 403 : 503);
+    }
     const bound = await d.bindings.get(sub);
     if (!bound) throw new RelayRefused('account_not_bound', 409);
     const account = getAddress(bound.account);
