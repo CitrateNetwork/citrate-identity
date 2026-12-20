@@ -58,6 +58,7 @@ import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, viemSbtChain } from '../sbt/chai
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
 import { serviceOpTransport } from '../sbt/sponsored-op.js';
 import { sendAttestorOp } from '../sbt/attestor-op.js';
+import { paidMembershipFromEnv } from '../sbt/paid-membership.js';
 import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
 import { PgAttestorOutbox } from './outbox-pg.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
@@ -436,7 +437,15 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
   } else {
     await monitor.ok();
   }
+  // MEMBER-TOKEN-064 (owner 2026-12-20): paid and verified only. Not configured = every
+  // registration and relayed mint is refused (payment_status_unavailable); say so at boot.
+  const paid = paidMembershipFromEnv(env);
+  if (!paid) {
+    // eslint-disable-next-line no-console
+    console.error('[stark-attestor] CORE_MEMBERSHIP_PAID_STATUS_URL/SECRET not set: commitment registrations and relayed mints are refused until it is');
+  }
   const svc = new StarkMembershipService({
+    paid,
     config: { batch: m.batch, flushMs: m.flushSec * 1000, rotateMinMs: m.rotateMinDays * 86_400_000 },
     client: attestor,
     outbox,
@@ -517,6 +526,7 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
       },
       send: (exec, nonceKey) => sendAttestorOp({ config: relayConfig, chain: sbt, transport: relayTransport, key }, exec, nonceKey),
       audit,
+      paid,
     }),
   );
   return svc;

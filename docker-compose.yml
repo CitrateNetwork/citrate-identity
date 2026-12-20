@@ -107,6 +107,9 @@ services:
       MEMBERSHIP_KYC_STATUS_SECRETS: ${MEMBERSHIP_KYC_STATUS_SECRETS:-}
       # GET /membership/member-wallet callers (core-membership issuer); unset = endpoint off.
       MEMBER_WALLET_LOOKUP_SECRETS: ${MEMBER_WALLET_LOOKUP_SECRETS:-}
+      # core-membership paid check (MEMBER-TOKEN-064); unset = registrations and relayed mints refused.
+      CORE_MEMBERSHIP_PAID_STATUS_URL: ${CORE_MEMBERSHIP_PAID_STATUS_URL:-}
+      CORE_MEMBERSHIP_PAID_STATUS_SECRET: ${CORE_MEMBERSHIP_PAID_STATUS_SECRET:-}
       BUNDLER_KEY_ADMIN_SUBS: ${BUNDLER_KEY_ADMIN_SUBS:-}
       BUNDLER_REDIS_URL: ${BUNDLER_REDIS_URL:-}
       KYC_DEDUP_KEY_REF: ${KYC_DEDUP_KEY_REF:-}

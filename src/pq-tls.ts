@@ -67,6 +67,7 @@ export const PQ_ENDPOINT_SETTINGS = [
   'PQ_RECOVERY_RPC_URL',
   'SBT_MINT_BUNDLER_URL',
   'SBT_MINT_SPONSOR_URL',
+  'CORE_MEMBERSHIP_PAID_STATUS_URL',
 ] as const;
 
 /** Default whole-call bound of {@link pqFetch}: no call can stay pending for ever. */
