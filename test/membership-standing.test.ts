@@ -69,11 +69,11 @@ function verified(w: World, sub: string, expiresAt = NOW + 86_400_000): void {
 }
 
 /** A bearer names its subject and client directly: `<client>|<sub>`. */
-async function mount(opts: { w?: World | null; limiter?: InMemoryRateLimiter; paid?: PaidMembershipClient | null } = {}): Promise<void> {
+async function mount(opts: { w?: World | null; limiter?: InMemoryRateLimiter; paid?: PaidMembershipClient | null; registrations?: MembershipStandingDeps['registrations'] } = {}): Promise<void> {
   const mws: Mw[] = [];
   const w = opts.w === undefined ? world() : opts.w;
   mountMembershipStandingRoute({ use: (fn: Mw) => { mws.push(fn); } } as unknown as Provider, {
-    ...(w ? { deps: depsOf(w) } : {}),
+    ...(w ? { deps: { ...depsOf(w), ...(opts.registrations ? { registrations: opts.registrations } : {}) } } : {}),
     ...(opts.limiter ? { limiter: opts.limiter } : {}),
     ...(opts.paid !== undefined ? { paid: opts.paid } : {}),
     now: () => NOW,
@@ -132,7 +132,7 @@ describe('GET /membership/standing: the member\'s own session only', () => {
     const r = await get('u1');
     expect(r.status).toBe(200);
     expect(r.cache).toBe('no-store');
-    expect(r.json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown' });
+    expect(r.json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown', registration: 'unknown' });
     const text = JSON.stringify(r.json);
     expect(text).not.toContain('u1');
     expect(text).not.toContain('case-');
@@ -253,7 +253,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     verified(w, 'u1');
     w.bindings.set(ACCOUNT.toLowerCase(), 'u1');
     await mount({ w });
-    expect((await get('u1', `/${ACCOUNT}`)).json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown', account: 'bound' });
+    expect((await get('u1', `/${ACCOUNT}`)).json).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000, payment: 'unknown', registration: 'unknown', account: 'bound' });
     w.bindings.clear();
     await w.registry.link('u1', ACCOUNT);
     expect((await get('u1', `/${ACCOUNT.toLowerCase()}`)).json.account).toBe('bound');
@@ -281,7 +281,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     w.bindings.set(OTHER.toLowerCase(), 'u2');
     await mount({ w });
     const r = await get('u1', `/${OTHER}`);
-    expect(r.json).toEqual({ kyc: 'not_started', payment: 'unknown', account: 'not_bound' });
+    expect(r.json).toEqual({ kyc: 'not_started', payment: 'unknown', registration: 'unknown', account: 'not_bound' });
   });
 
   it('my account also claimed by a second identity: conflict (the sponsor refuses it)', async () => {
@@ -292,7 +292,7 @@ describe('GET /membership/standing/0x<account>: is this account registered to me
     await mount({ w });
     expect((await get('u1', `/${ACCOUNT}`)).json.account).toBe('conflict');
     // The other identity sees the same word and nothing else about u1.
-    expect((await get('u9', `/${ACCOUNT}`)).json).toEqual({ kyc: 'not_started', payment: 'unknown', account: 'conflict' });
+    expect((await get('u9', `/${ACCOUNT}`)).json).toEqual({ kyc: 'not_started', payment: 'unknown', registration: 'unknown', account: 'conflict' });
   });
 
   it('refuses anything that is not one address (400) and any query parameter', async () => {
@@ -319,5 +319,25 @@ describe('MEMBER-TOKEN-064: the standing says whether the member has paid', () =
     expect((await get('u2')).json.payment).toBe('not_paid');
     expect((await get('u3')).json.payment).toBe('unknown');
     expect(asked).toEqual(['u1', 'u2', 'u3']);
+  });
+});
+
+describe('MEMBER-TOKEN-064: the standing says whether the member token registration is live or revoked', () => {
+  it('none, active, revoked; unknown without a store or when it cannot be read (the standing still answers)', async () => {
+    const rows: Record<string, { status: 'active' | 'revoked' } | null> = { u1: null, u2: { status: 'active' }, u3: { status: 'revoked' } };
+    await mount({
+      registrations: {
+        async getBySub(sub) {
+          if (sub === 'u4') throw new Error('relation "stark_member_commitments" does not exist');
+          return rows[sub] ?? null;
+        },
+      },
+    });
+    expect((await get('u1')).json.registration).toBe('none');
+    expect((await get('u2')).json.registration).toBe('active');
+    expect((await get('u3')).json.registration).toBe('revoked');
+    const down = await get('u4');
+    expect(down.status).toBe(200);
+    expect(down.json.registration).toBe('unknown');
   });
 });
