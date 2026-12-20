@@ -217,6 +217,27 @@ describe('the KYC standing states', () => {
     expect(await memberKycStanding(depsOf(w), 'u1', NOW)).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000 });
   });
 
+  it('MEMBER-TOKEN-064: an open case opened after a current verification answers verified, as the gate does', async () => {
+    const w = world();
+    verified(w, 'u1');
+    const decided = w.cases.get('u1') as KycCase;
+    const deps = depsOf(w);
+    const withDecided: MembershipStandingDeps = {
+      ...deps,
+      cases: { ...deps.cases, getLatestDecidedCaseForUser: async (sub) => (sub === 'u1' ? decided : undefined) },
+    };
+    for (const status of ['created', 'pending'] as const) {
+      w.cases.set('u1', { caseId: 'c-open', externalUserId: 'u1', status });
+      expect(await memberKycStanding(withDecided, 'u1', NOW)).toEqual({ kyc: 'verified', kycExpiresAt: NOW + 86_400_000 });
+    }
+    // with no current verification behind it, an open case still says where the capture stands
+    const none: MembershipStandingDeps = { ...deps, cases: { ...deps.cases, getLatestDecidedCaseForUser: async () => undefined } };
+    w.cases.set('u1', { caseId: 'c-open', externalUserId: 'u1', status: 'created' });
+    expect((await memberKycStanding(none, 'u1', NOW)).kyc).toBe('started');
+    w.cases.set('u1', { caseId: 'c-open', externalUserId: 'u1', status: 'pending', decision: 'needs-review' });
+    expect((await memberKycStanding(none, 'u1', NOW)).kyc).toBe('needs_review');
+  });
+
   it('only a verified standing carries an expiry', async () => {
     const w = world();
     verified(w, 'u1', NOW - 1);

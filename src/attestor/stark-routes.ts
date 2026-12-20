@@ -57,6 +57,7 @@ import { checkAttestorAccount, loadFileAttestorBackend } from '../sbt/attestor-k
 import { MODE_STARK, SBT_READ_ABI, checkRpcUrl, viemSbtChain } from '../sbt/chain.js';
 import { checkAttestorOrigin, envAddress, envInt, envRequired } from '../sbt/routes.js';
 import { serviceOpTransport } from '../sbt/sponsored-op.js';
+import { sendAttestorOp } from '../sbt/attestor-op.js';
 import { AttestorClient, AttestorHalted, type AttestorOutbox } from './attestor-client.js';
 import { PgAttestorOutbox } from './outbox-pg.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
@@ -64,6 +65,7 @@ import { probeCallFromAttestor, userOpAttestorRegistry } from './registry-userop
 import { starkAttestorMonitor, type StarkAttestorMonitor } from './stark-health.js';
 import { PgStarkCommitmentStore } from './stark-commitment-store.js';
 import { StarkMembershipService, StarkRefused } from './stark-membership.js';
+import { RELAY_REQUESTS_PER_USER_PER_HOUR, RelayRefused, STARK_RELAY_BODY_MAX_BYTES, STARK_RELAY_PATH, StarkRelayService } from './stark-relay.js';
 import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
@@ -129,6 +131,46 @@ export function mountStarkMembershipRoutes(
       // eslint-disable-next-line no-console
       console.error('[stark-attestor] request failed');
       return respond(ctx.res, 502, { error: 'chain_or_store_unavailable' });
+    }
+  });
+}
+
+/**
+ * POST /membership/stark/relay (MEMBER-TOKEN-064, `stark-relay.ts`): identity's attestor account
+ * sends the member's device-made MemberSBTv2 mint or re-proof. Same auth as the commitment route.
+ */
+export function mountStarkRelayRoute(
+  provider: Provider,
+  opts: { relay?: StarkRelayService; boot?: StarkBootState; resolve?: CallerResolver; limiter?: RateLimiter },
+): void {
+  const resolve = opts.resolve ?? resolveCaller;
+  const limiter = opts.limiter ?? createRateLimiter();
+  provider.use(async (ctx: Ctx, next: Next) => {
+    if (ctx.path !== STARK_RELAY_PATH) return next();
+    if (ctx.method !== 'POST') return respond(ctx.res, 405, { error: 'method_not_allowed' });
+    const relay = opts.relay ?? opts.boot?.relay;
+    if (!relay) return respond(ctx.res, 503, { error: opts.boot?.starting ? 'stark_attestor_starting' : 'stark_attestor_unconfigured' });
+    const caller = await resolve(provider, ctx);
+    if (!caller) return respond(ctx.res, 401, { error: 'unauthorized', reason: 'access token required' });
+    if (!AA_PERMIT_CLIENT_IDS.has(caller.clientId)) return respond(ctx.res, 403, { error: 'client_not_permitted' });
+    try {
+      if (!(await limiter.hit(`stark-relay:${caller.accountId}`, RELAY_REQUESTS_PER_USER_PER_HOUR, 60 * 60 * 1000))) {
+        return respond(ctx.res, 429, { error: 'too_many_requests' });
+      }
+      const body = await readJsonBody(ctx, { maxBytes: STARK_RELAY_BODY_MAX_BYTES });
+      if (!body || typeof body.kind !== 'string' || typeof body.calldata !== 'string') {
+        return respond(ctx.res, 400, { error: 'invalid_request', reason: 'body {"kind": "mint" | "reprove", "calldata": "0x..."}' });
+      }
+      return respond(ctx.res, 200, await relay.relay(caller.accountId, body.kind, body.calldata));
+    } catch (e) {
+      if (e instanceof RelayRefused) return respond(ctx.res, e.status, { error: e.code });
+      if (e instanceof BodyTooLargeError) {
+        ctx.res.setHeader('connection', 'close');
+        return respond(ctx.res, 413, { error: 'body_too_large', maxBytes: e.maxBytes });
+      }
+      // eslint-disable-next-line no-console
+      console.error('[stark-relay] request failed');
+      return respond(ctx.res, 502, { error: 'chain_or_bundler_unavailable' });
     }
   });
 }
@@ -217,6 +259,8 @@ export async function runStarkTick(
 export interface StarkBootState {
   starting: boolean;
   service?: StarkMembershipService;
+  /** The member mint / re-proof relay (MEMBER-TOKEN-064), set by the boot with the service. */
+  relay?: StarkRelayService;
 }
 
 /** What the background boot is given: the cap's abort signal and a history progress sink. */
@@ -224,6 +268,8 @@ export interface StarkBootContext {
   monitor: StarkAttestorMonitor;
   signal: AbortSignal;
   onHistoryProgress: (read: bigint, head: bigint) => void;
+  /** Receives the relay once the boot has built it (MEMBER-TOKEN-064). */
+  onRelay?: (relay: StarkRelayService) => void;
 }
 
 export type StarkBoot = (m: StarkAttestorEnv, env: NodeJS.ProcessEnv, ctx: StarkBootContext) => Promise<StarkMembershipService>;
@@ -248,6 +294,7 @@ export async function mountStarkMembershipFromEnv(
   const log = deps.log ?? console;
   const state: StarkBootState = { starting: false };
   mountStarkMembershipRoutes(provider, { boot: state, limiter: createRateLimiter(deps.redis), monitor });
+  mountStarkRelayRoute(provider, { boot: state, limiter: createRateLimiter(deps.redis) });
 
   const disable = async (err: unknown, enabled: boolean): Promise<undefined> => {
     const why = err instanceof Error ? err.message : 'setup failed';
@@ -291,7 +338,10 @@ export async function mountStarkMembershipFromEnv(
         }, m.syncMaxSec * 1000);
         cap.unref?.();
       });
-      const svc = await Promise.race([boot(m, env, { monitor, signal: ac.signal, onHistoryProgress }), capped]);
+      const svc = await Promise.race([
+        boot(m, env, { monitor, signal: ac.signal, onHistoryProgress, onRelay: (r) => (state.relay = r) }),
+        capped,
+      ]);
       state.service = svc;
       log.log(`[stark-attestor] up after ${secs()} s`);
       return svc;
@@ -421,6 +471,54 @@ export async function bootStarkMembership(m: StarkAttestorEnv, env: NodeJS.Proce
       });
   }, m.tickSec * 1000);
   timer.unref();
+  // MEMBER-TOKEN-064: the member mint / re-proof relay, from the same attestor account and keys.
+  const { PgPqAccountBindingStore } = await import('../pq-account/service.js');
+  const bindings = new PgPqAccountBindingStore(pool);
+  const relayTransport = serviceOpTransport({
+    bundlerUrl: m.bundlerUrl,
+    sponsorUrl: m.sponsorUrl,
+    entryPoint: m.entryPoint,
+    chainId: pq.chainId,
+    senderFactoryData: m.attestorFactoryData,
+  });
+  const relayConfig = {
+    chainId: pq.chainId,
+    entryPoint: m.entryPoint,
+    attestor: m.attestor,
+    attestorFactoryData: m.attestorFactoryData,
+    paymaster: m.paymaster,
+    signerIndex: m.signerIndex,
+  };
+  ctx.onRelay?.(
+    new StarkRelayService({
+      sbt: m.sbt,
+      attestor: m.attestor,
+      cases,
+      dedup: {
+        async caseBinding(caseId) {
+          const personId = await index.personForCase(caseId);
+          if (!personId) return null;
+          const p = await index.getPerson(personId);
+          return p ? { personId, status: p.status } : null;
+        },
+      },
+      bindings,
+      chain: {
+        async ownerOf(tokenId) {
+          try {
+            return await sbt.ownerOf(tokenId);
+          } catch {
+            return null; // ownerOf reverts for a token never minted
+          }
+        },
+        async simulate(data) {
+          await client.call({ account: m.attestor, to: m.sbt, data });
+        },
+      },
+      send: (exec, nonceKey) => sendAttestorOp({ config: relayConfig, chain: sbt, transport: relayTransport, key }, exec, nonceKey),
+      audit,
+    }),
+  );
   return svc;
 }
 
