@@ -208,27 +208,32 @@ export interface DocumentReaderDeps {
     listEvidence(caseId: string): Promise<{ kind: string; ciphertext?: string }[]>;
   };
   getDek: (caseId: string) => Promise<Buffer | null>;
-  analyzer: { analyze(input: { docImage: Buffer }): Promise<{ authentic: boolean; extracted?: DocumentReading }> };
+  analyzer: { analyze(input: { docImage: Buffer; backImage?: Buffer }): Promise<{ authentic: boolean; extracted?: DocumentReading }> };
   openBytes: (ciphertext: string, dek: Buffer) => Buffer;
 }
 
 /**
  * Read a case's stored document with the engine's analyzer. Only an AUTHENTIC reading is
- * returned (a document the analyzer doubts needs a reviewer's reading instead). The decrypted
- * image lives only for the analyzer call and is zeroed after it.
+ * returned (a document the analyzer doubts needs a reviewer's reading instead). The back of the
+ * card goes with it when one is stored (the licence barcode is read from it). The decrypted
+ * images live only for the analyzer call and are zeroed after it.
  */
 export function documentReaderOf(deps: DocumentReaderDeps): (caseId: string) => Promise<DocumentReading | undefined> {
   return async (caseId) => {
-    const ev = (await deps.store.listEvidence(caseId)).find((e) => e.kind === 'document' && e.ciphertext);
+    const evidence = await deps.store.listEvidence(caseId);
+    const ev = evidence.find((e) => e.kind === 'document' && e.ciphertext);
     if (!ev?.ciphertext) return undefined;
+    const back = evidence.find((e) => e.kind === 'document-back' && e.ciphertext);
     const dek = await deps.getDek(caseId);
     if (!dek) return undefined;
     const image = deps.openBytes(ev.ciphertext, dek);
+    const backImage = back?.ciphertext ? deps.openBytes(back.ciphertext, dek) : undefined;
     try {
-      const r = await deps.analyzer.analyze({ docImage: image });
+      const r = await deps.analyzer.analyze({ docImage: image, ...(backImage ? { backImage } : {}) });
       return r.authentic ? r.extracted : undefined;
     } finally {
       image.fill(0);
+      backImage?.fill(0);
     }
   };
 }

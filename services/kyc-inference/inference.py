@@ -172,12 +172,34 @@ def _tamper_score(img: np.ndarray) -> float:
         return 0.0
 
 
-def analyze_document(image_b64: str) -> dict:
+def _read_barcode(*images: Optional[np.ndarray]) -> tuple[Optional[dict], Optional[str]]:
+    """
+    The AAMVA PDF417 reading of the first image that carries one (the back of the card
+    first). Returns (reading, error). The error names the exception type only, never a
+    value read from the card.
+    """
+    import aamva_barcode
+
+    for img in images:
+        if img is None:
+            continue
+        try:
+            reading = aamva_barcode.read_aamva(Image.fromarray(img[:, :, ::-1]))
+        except Exception as exc:
+            return None, f"barcode read failed: {type(exc).__name__}"
+        if reading is not None:
+            return reading, None
+    return None, None
+
+
+def analyze_document(image_b64: str, back_b64: Optional[str] = None) -> dict:
     face_app, _ = _load()
     img = _decode(image_b64)
+    back = _decode(back_b64) if back_b64 else None
 
     mrz_lines = None
     ocr_conf = 0.0
+    reasons = []
     try:
         from passporteye import read_mrz
 
@@ -189,14 +211,26 @@ def analyze_document(image_b64: str) -> dict:
             code = getattr(mrz, "mrz_code", "") or ""
             mrz_lines = [ln for ln in code.splitlines() if ln.strip()]
             ocr_conf = float(getattr(mrz, "valid_score", 0)) / 100.0
-    except Exception as exc:  # OCR failure → let the Node side route to review
-        return {"reason": f"OCR failed: {exc}"}
+    except Exception as exc:  # OCR failure → the barcode may still be read; else the Node side routes to review
+        reasons.append(f"OCR failed: {type(exc).__name__}")
+
+    # US / Canadian licences: no MRZ, a PDF417 barcode on the back (AAMVA). Read only when
+    # no MRZ was found; the Node side prefers a valid MRZ over the barcode anyway.
+    aamva = None
+    if not mrz_lines:
+        aamva, err = _read_barcode(back, img)
+        if err:
+            reasons.append(err)
 
     portrait_present = _largest(face_app.get(img)) is not None
     tamper = _tamper_score(img)
-    return {
+    out = {
         "mrz": mrz_lines,
+        "barcode": aamva,
         "portraitPresent": portrait_present,
         "tamperScore": round(tamper, 4),
         "ocrConfidence": round(ocr_conf, 4),
     }
+    if reasons:
+        out["reason"] = "; ".join(reasons)
+    return out

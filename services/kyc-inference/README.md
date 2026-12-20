@@ -69,6 +69,33 @@ Record the value in the deploy runbook (`../../.agentile/deploys/`) alongside th
 anti-spoof URL+hash so the build is reproducible and the boot gate has something to
 enforce. If you mirror the zip, set `KYC_BUFFALO_L_URL` to your mirror.
 
+## US / Canadian licences: the PDF417 barcode (`aamva_barcode.py`)
+A North American driver's licence or state ID has no MRZ, so passporteye reads nothing
+on it. Its back carries a PDF417 barcode in the AAMVA DL/ID layout. `POST /v1/document`
+takes the back photo as an optional `back` field (base64, like `image`). When no MRZ is
+found, the service decodes the barcode (back first, then front) and returns
+`barcode: {format, version, country, jurisdiction, familyName, givenNames, dob, expiry,
+documentNumber}` (dates YYYY-MM-DD), or `barcode: null`. No other element (address,
+physical description) is parsed or returned, nothing is logged, and the images are not
+written anywhere: they live only for the request, as before. The Node client prefers a
+valid MRZ, else uses the barcode (name, date of birth, licence number + issuing state,
+expiry); `expiry` in the past raises the expired-document signal.
+
+Decoder: `zxing-cpp` 3.1.1 from PyPI, pinned by sha256 in `requirements-barcode.txt`
+and installed with `--require-hashes --no-deps --only-binary=:all:` (published from the
+zxing-cpp GitHub repository by PyPI trusted publishing). A photo tilted by up to about
+18 degrees is read (rotation sweep on a copy at most 2048 px on its long side, stopped
+after 8 s).
+
+Tests (synthetic AAMVA payloads and barcodes generated with zxing-cpp's own writer):
+```bash
+pip install --require-hashes --no-deps -r requirements-barcode.txt   # on CPython 3.11
+pip install Pillow numpy pytest
+python -m pytest -q tests
+```
+Limits: the barcode is not signed, so it proves only what the card says, like the
+printed text; the face match binds the selfie to the front portrait, not to the back.
+
 ## Validation you run (the S6 / go-live gate)
 ```bash
 # PAD: how often are attacks accepted (APCER) / genuine rejected (BPCER)?

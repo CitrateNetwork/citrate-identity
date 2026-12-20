@@ -8,7 +8,7 @@
  *   - a sanctions or export screening result that is not clear (a hit, or a weak match / embargo);
  *   - a face match that ran and did not pass (a real comparison below threshold);
  *   - a presentation attack reported by the face-match service (only when it enforces PAD);
- *   - a document with a valid machine-readable zone that says it is expired, or a tamper score
+ *   - a document whose valid machine-readable zone or licence barcode says it is expired, or a tamper score
  *     at or above the analyzer's threshold;
  *   - a date of birth (read, or entered by the member) that shows the member is under 18;
  *   - a duplicate identity: the one-person gate refuses the case (checked by the caller, under
@@ -96,11 +96,13 @@ export interface DocumentSignals {
   analyzed: boolean;
   /** A machine-readable zone was read and its check digits are valid. */
   mrzValid: boolean;
-  /** A valid machine-readable zone says the document has expired. */
+  /** No MRZ; the licence's AAMVA PDF417 barcode gave a name and a date of birth. */
+  barcodeRead?: boolean;
+  /** A valid machine-readable zone, or the licence barcode, says the document has expired. */
   expired: boolean;
   /** The tamper score is at or above the analyzer's threshold. */
   tamper: boolean;
-  /** A reading of name and date of birth the analyzer trusts (from a valid MRZ, or an authentic reading). */
+  /** A reading of name and date of birth the analyzer trusts (a valid MRZ, the licence barcode, or an authentic reading). */
   reading?: DocumentReading;
 }
 
@@ -196,6 +198,7 @@ export function evaluateLenient(policy: KycPolicy, x: PolicyInputs, now: number)
     documentCaptured: x.document.captured,
     documentAnalyzed: x.document.analyzed,
     mrzValid: x.document.mrzValid,
+    barcodeRead: x.document.barcodeRead ?? false,
     documentExpired: x.document.expired,
     documentTamper: x.document.tamper,
     readingSource: readingSource ?? 'none',

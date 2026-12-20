@@ -11,6 +11,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# PDF417 decoder (AAMVA licence barcode): hash-pinned wheel, binary only, no dependencies.
+COPY requirements-barcode.txt .
+RUN pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r requirements-barcode.txt
 
 COPY *.py download_models.sh verify_models.sh ./
 ENV KYC_MODELS_DIR=/models
