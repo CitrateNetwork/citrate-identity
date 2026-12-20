@@ -261,6 +261,8 @@ export async function runStarkTick(
 /** The background boot's state, read by the routes on every request. */
 export interface StarkBootState {
   starting: boolean;
+  /** True when the env turns the STARK attestor on (whether or not its boot succeeded). */
+  enabled?: boolean;
   service?: StarkMembershipService;
   /** The member mint / re-proof relay (MEMBER-TOKEN-064), set by the boot with the service. */
   relay?: StarkRelayService;
@@ -318,6 +320,7 @@ export async function mountStarkMembershipFromEnv(
   }
 
   const m = parsed;
+  state.enabled = true;
   state.starting = true;
   const boot = deps.boot ?? bootStarkMembership;
   const ready = (async (): Promise<StarkMembershipService | undefined> => {
@@ -357,6 +360,26 @@ export async function mountStarkMembershipFromEnv(
     }
   })();
   return { state, ready };
+}
+
+/**
+ * The member token revoke for a lowered entitlement (MEMBER-TOKEN-064, owner decision
+ * 2026-12-20): the leaf is revoked ONLY when the money was returned (refund, chargeback, SLA
+ * refund). A cancellation or an expiry (or a lowering with no reason) keeps the leaf: the relay
+ * and the sponsor refuse re-proofs while the member is unpaid, so the token lapses within the
+ * revocation limit and re-proves on the same leaf once the member pays again. A revoked leaf can
+ * never be restored for that account (AttestorRegistry never re-adds a commitment).
+ * Attestor off: there is no leaf to revoke. Attestor on but not up (starting, or its boot
+ * refused): throws, so the admin route answers 503 and the caller retries; the revoke is never
+ * dropped while leaves may exist.
+ */
+export const MONEY_RETURNED_REASONS: ReadonlySet<string> = new Set(['refund', 'chargeback', 'sla_refund']);
+
+export async function revokeMemberTokenOnLowered(state: StarkBootState, sub: string, reason: string | null): Promise<void> {
+  if (!reason || !MONEY_RETURNED_REASONS.has(reason)) return;
+  if (!state.enabled) return;
+  if (!state.service) throw new Error(state.starting ? 'stark attestor starting' : 'stark attestor not running');
+  await state.service.revokeForSub(sub);
 }
 
 /**
