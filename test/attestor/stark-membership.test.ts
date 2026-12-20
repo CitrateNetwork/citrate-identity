@@ -254,6 +254,32 @@ describe('revocation and crash repair', () => {
     expect(await w.svc.tick()).toBeNull(); // nothing left to do
   });
 
+  it('MEMBER-TOKEN-064: revokeForSub (refund or chargeback) revokes the leaf at the next tick; idempotent; a new registration replaces it', async () => {
+    const w = await world({ batch: 3 });
+    for (const [s, c] of [
+      ['ann', A],
+      ['ben', B],
+      ['cat', C],
+    ] as const) {
+      await w.member(s);
+      await w.svc.register(s, c as Hex, false);
+    }
+    await w.svc.tick();
+    expect(w.model.tree(ATT, KYC).state.root).toBe(ROOT_ABC);
+    expect(await w.svc.revokeForSub('ben')).toBe('revoked');
+    expect(await w.svc.revokeForSub('ben')).toBe('none'); // already revoked
+    expect(await w.svc.revokeForSub('nobody')).toBe('none'); // no row
+    expect(w.audit.at(-1)?.action).toBe('membership.stark.commitment.revoked');
+    const r = await w.svc.tick();
+    expect(r?.landed).toEqual([expect.objectContaining({ fn: 'revoke', newRoot: ROOT_ABC_B_REVOKED })]);
+    expect(await w.svc.status('ben')).toMatchObject({ status: 'revoked' });
+    expect(await w.svc.status('ann')).toMatchObject({ status: 'committed', root: ROOT_ABC_B_REVOKED });
+    expect(await w.svc.tick()).toBeNull();
+    // A fresh commitment after the member pays again replaces the revoked row (no rotate wait).
+    const D = `0x${'00000001'.repeat(12)}` as Hex;
+    expect(await w.svc.register('ben', D, false)).toMatchObject({ status: 'queued', commitment: D });
+  });
+
   it('a row written before a crash (outbox not yet written) is repaired by the next tick', async () => {
     const w = await world({ batch: 1 });
     const ann = await w.member('ann');

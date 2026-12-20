@@ -20,6 +20,10 @@ import type Provider from 'oidc-provider';
 
 import { grantEntitlement, TIERS, type EntitlementGrant } from './entitlements.js';
 
+/** Why core-membership lowers a member (MEMBER-TOKEN-064). Optional on the wire; any other value is refused. */
+export const LOWERING_REASONS = ['refund', 'chargeback', 'sla_refund', 'cancellation', 'expiry'] as const;
+export type LoweringReason = (typeof LOWERING_REASONS)[number];
+
 async function readJson(req: IncomingMessage, maxBytes = 16 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -59,6 +63,15 @@ function presentedSecret(req: IncomingMessage): string | undefined {
 export interface AdminRouteOptions {
   /** Defaults to `process.env.ENTITLEMENTS_ADMIN_SECRET`. Unset → endpoint disabled (503). */
   adminSecret?: string;
+  /**
+   * Called after a `public` grant (the revoke) for a `sub`, with the body's `reason` (null when
+   * absent): core-membership lowers a member this way on a refund, chargeback, SLA refund,
+   * cancellation or expiry, and names which. server.ts revokes the member token leaf only when
+   * the money was returned (owner decision 2026-12-20). A throw answers 503
+   * `member_token_revoke_pending` after the grant is written, so the caller retries (the grant is
+   * append-only and the revoke idempotent).
+   */
+  onLowered?: (sub: string, reason: LoweringReason | null) => Promise<void>;
 }
 
 /** Mount `POST /admin/entitlements`. */
@@ -104,6 +117,16 @@ export function mountAdminEntitlementsRoute(
       sendJson(ctx.res, 400, { error: 'invalid_request', reason: `tier must be one of ${TIERS.join(', ')}` });
       return;
     }
+    let reason: LoweringReason | null = null;
+    if (body.reason != null) {
+      const known = typeof body.reason === 'string' && (LOWERING_REASONS as readonly string[]).includes(body.reason);
+      if (!known || tier !== 'public') {
+        const why = `reason is only for tier public, one of ${LOWERING_REASONS.join(', ')}`;
+        sendJson(ctx.res, 400, { error: 'invalid_request', reason: why });
+        return;
+      }
+      reason = body.reason as LoweringReason;
+    }
     let expiresAt: string | null = null;
     if (body.expiresAt != null) {
       if (typeof body.expiresAt !== 'string' || Number.isNaN(Date.parse(body.expiresAt))) {
@@ -128,6 +151,16 @@ export function mountAdminEntitlementsRoute(
     }
     // eslint-disable-next-line no-console
     console.log(`[entitlements] admin grant: tier=${grant.tier} role=${grant.citrateRole ?? '-'} key=${sub ?? wallet ?? email}`);
+    if (grant.tier === 'public' && sub && options.onLowered) {
+      try {
+        await options.onLowered(sub, reason);
+      } catch (e) {
+        // eslint-disable-next-line no-console
+        console.error(`[entitlements] member token revoke not recorded yet: ${e instanceof Error ? e.message : 'error'}`);
+        sendJson(ctx.res, 503, { error: 'member_token_revoke_pending', reason: 'entitlement lowered; member token revoke not recorded, retry' });
+        return;
+      }
+    }
     sendJson(ctx.res, 200, {
       ok: true,
       granted: { tier: grant.tier, citrateRole: grant.citrateRole ?? undefined, key: sub ?? wallet ?? email },

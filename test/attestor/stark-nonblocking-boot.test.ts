@@ -104,7 +104,7 @@ describe('background boot: cap, outcome and routes', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect(await ready).toBeUndefined();
     expect(ctx?.signal.aborted).toBe(true);
-    expect(state).toEqual({ starting: false });
+    expect(state).toEqual({ starting: false, enabled: true });
     expect(monitor.snapshot()).toMatchObject({ state: 'disabled', reason: 'boot_refused' });
     expect(errors).toEqual(['[stark-attestor] disabled: boot exceeded STARK_ATTESTOR_SYNC_MAX_SEC (60 s)']);
     vi.useRealTimers();
@@ -132,7 +132,7 @@ describe('background boot: cap, outcome and routes', () => {
       log: { log: (s: string) => lines.push(s), error: (s: string) => lines.push(s) },
     });
     expect(await ready).toBe(svc);
-    expect(state).toEqual({ starting: false, service: svc });
+    expect(state).toEqual({ starting: false, enabled: true, service: svc });
     expect(lines.some((l) => l.startsWith('[stark-attestor] registry history: block 999 of 129866'))).toBe(true);
     expect(lines.some((l) => l.startsWith('[stark-attestor] registry history: block 129866 of 129866'))).toBe(true);
     expect(lines.at(-1)).toMatch(/^\[stark-attestor\] up after \d+ s$/);
@@ -149,7 +149,7 @@ describe('background boot: cap, outcome and routes', () => {
       log: quiet,
     });
     expect(await ready).toBeUndefined();
-    expect(state).toEqual({ starting: false });
+    expect(state).toEqual({ starting: false, enabled: true });
     expect(monitor.snapshot()).toMatchObject({ state: 'disabled', reason: 'boot_refused' });
   });
 

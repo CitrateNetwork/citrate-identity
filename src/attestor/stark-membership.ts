@@ -215,6 +215,24 @@ export class StarkMembershipService {
     return client.flush(KYC);
   }
 
+  /**
+   * Revokes the leaf of the member `sub`, if it holds a live one (MEMBER-TOKEN-064, lead decision
+   * 2026-12-20: a refund or chargeback revokes the member token through the revocation path). The
+   * row turns `revoked` and unsynced, so the next {@link tick} enqueues the revoke and posts the
+   * root at once (revocations never wait for a batch). The token minted from that leaf lapses at
+   * its next non-revocation re-proof. Idempotent: no row, or a row already revoked, does nothing.
+   * A later paid registration replaces the revoked row (the paid gate applies again).
+   */
+  async revokeForSub(sub: string): Promise<'revoked' | 'none'> {
+    const { store } = this.deps;
+    const row = await store.getBySub(sub);
+    if (!row || row.status !== 'active') return 'none';
+    if (!(await store.markRevoked(row.personId, row.commitment, this.now()))) return 'none';
+    const after = await store.getByPerson(row.personId);
+    await this.audit('membership.stark.commitment.revoked', after ?? { ...row, status: 'revoked' });
+    return 'revoked';
+  }
+
   /** Writes the outbox work a row implies, then marks the row synced. Idempotent. */
   private async sync(r: StarkCommitmentRow): Promise<void> {
     const { client, store } = this.deps;
