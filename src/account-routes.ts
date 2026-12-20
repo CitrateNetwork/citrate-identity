@@ -37,6 +37,9 @@ import { predictedWalletForAccount } from './aa/wallet-claims.js';
 import type { HandoffStore } from './handoff-store.js';
 import { accountActionToken, isCrossSite, isValidAccountActionToken } from './account-csrf.js';
 import { isRecentSignIn } from './auth/webauthn-routes.js';
+import { getKycProvider } from './kyc-providers/index.js';
+import { InhouseKycProvider } from './kyc-providers/inhouse.js';
+import { CAPTURE_COMPLETE } from './kyc-capture.js';
 import { endAllAccountSessions, revokeGrant } from './auth/account-sessions.js';
 import { getSessionBus } from './session-bus.js';
 
@@ -171,6 +174,45 @@ function kycLive(claim: KycClaim | undefined): KycStatus | 'none' | 'expired' {
   return claim.status === 'verified' ? 'expired' : claim.status;
 }
 
+/** What the KYC card shows: the claim's state, or a verification that is under way. */
+export type KycDisplay = KycStatus | 'none' | 'expired' | 'started';
+
+/**
+ * The member's verification that is under way, read from the in-house case store. The KYC claim
+ * is written only when a decision is delivered, so without this the card said "Not started" from
+ * the moment a member pressed Start until the engine decided. Returns `started` for a case that
+ * is open for capture, `pending` once the capture is submitted or the case waits for review, and
+ * undefined when there is no open case (or the store cannot be read: the claim then decides).
+ */
+export async function inFlightCaseState(
+  accountId: string,
+  provider: unknown = getKycProvider(),
+): Promise<'started' | 'pending' | undefined> {
+  if (!(provider instanceof InhouseKycProvider)) return undefined;
+  try {
+    const c = await provider.caseStore.getLatestCaseForUser(accountId);
+    if (!c || c.tombstonedAt) return undefined;
+    if (c.status !== 'created' && c.status !== 'pending') return undefined;
+    if (c.decision === 'needs-review') return 'pending';
+    const evidence = await provider.caseStore.listEvidence(c.caseId);
+    return evidence.some((e) => e.kind === 'other' && e.ciphertext === CAPTURE_COMPLETE) ? 'pending' : 'started';
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The card's state. A current verified claim always wins. Otherwise a verification under way
+ * wins over the claim (a new case after an expiry, a rejection or a reopen shows as under way).
+ */
+export function kycDisplayState(claimState: KycStatus | 'none' | 'expired', inFlight: 'started' | 'pending' | undefined): KycDisplay {
+  if (claimState === 'verified') return 'verified';
+  return inFlight ?? claimState;
+}
+
+/** Seconds between reloads while a verification is under way, so the card follows the decision. */
+export const KYC_CARD_REFRESH_SEC = 15;
+
 function tierLabel(ent: EntitlementClaim | null): string {
   if (!ent || ent.tier === 'public') return 'Public';
   const t = ent.tier === 'commercial.kyc' ? 'Commercial (KYC-verified)' : ent.tier.charAt(0).toUpperCase() + ent.tier.slice(1);
@@ -181,8 +223,10 @@ function renderHub(args: {
   email: string | null;
   signingMethod: string | null;
   wallet: string | undefined;
-  kyc: KycStatus | 'none' | 'expired';
+  kyc: KycDisplay;
   verifiedAt?: string;
+  /** Same-origin path the page reloads to while a verification is under way. */
+  refreshUrl?: string;
   expiresAt?: string;
   ent: EntitlementClaim | null;
   backLink?: string;
@@ -197,6 +241,7 @@ function renderHub(args: {
   const kycBadge =
     kyc === 'verified' ? '<span class="badge ok">Verified</span>'
     : kyc === 'pending' ? '<span class="badge warn">In review</span>'
+    : kyc === 'started' ? '<span class="badge warn">In progress</span>'
     : kyc === 'expired' ? '<span class="badge warn">Expired</span>'
     : kyc === 'revoked' ? '<span class="badge bad">Revoked</span>'
     : '<span class="badge muted">Not started</span>';
@@ -204,11 +249,16 @@ function renderHub(args: {
   const kycCta =
     kyc === 'verified'
       ? `<p class="note">Identity verified${args.expiresAt ? ` — valid until ${escapeHtml(args.expiresAt.slice(0, 10))}` : ''}. This unlocks your baseline access across Citrate apps.</p>`
+      : kyc === 'pending'
+        ? `<p class="note">Your verification was submitted and is being checked.${args.refreshUrl ? ' This page updates on its own.' : ' Reload this page to see the result.'}</p>`
+      : kyc === 'started'
+        ? `<a class="btn" href="${escapeHtml(startUrl)}">Continue identity verification</a>
+         <p class="note">You started verifying your identity. Finish the steps to submit it.${args.refreshUrl ? ' This page updates on its own.' : ''}</p>`
       : `<a class="btn" href="${escapeHtml(startUrl)}">${kyc === 'expired' || kyc === 'revoked' ? 'Re-verify identity' : 'Start identity verification'}</a>
          <p class="note">Optional — verifying your identity upgrades your account and unlocks verified-member access ecosystem-wide. Your ID and face are encrypted on your device before upload; your face is deleted right after the identity match.</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Your Citrate account</title><style>${PAGE_CSS}</style></head><body><div class="wrap">
+<title>Your Citrate account</title>${args.refreshUrl ? `<meta http-equiv="refresh" content="${KYC_CARD_REFRESH_SEC};url=${escapeHtml(args.refreshUrl)}"/>` : ''}<style>${PAGE_CSS}</style></head><body><div class="wrap">
 ${backLink ? `<a class="back" href="${escapeHtml(backLink)}">&larr; Back to the app</a>` : ''}
 <h1>Your Citrate account</h1>
 <p class="sub">One identity across every Citrate site &amp; app.</p>
@@ -399,6 +449,8 @@ export function mountAccountRoute(
     const wallet = rec?.primaryWallet ?? predictedWalletForAccount(accountId);
     const claim = await getKycStore().get(accountId);
     const kyc = kycLive(claim);
+    // The card also shows a verification under way (the claim is written only at a decision).
+    const kycShown = kycDisplayState(kyc, kyc === 'verified' ? undefined : await inFlightCaseState(accountId));
     const ent = await resolveEntitlementClaim(
       accountId,
       wallet ?? null,
@@ -407,6 +459,13 @@ export function mountAccountRoute(
       rec?.emailVerified ?? false, // F-01: only a verified email matches a grant
     );
     const backLink = validatedBackLink(ctx.query['return_to']);
+    // While a verification is under way the page reloads itself, so the badge follows the
+    // decision. Only for this browser's own session: a hand-off link is single-use, so a reload
+    // goes to plain /account (with the validated return link) on the browser's own cookie.
+    const refreshUrl =
+      (kycShown === 'started' || kycShown === 'pending') && browser?.accountId === accountId
+        ? `/account${backLink ? `?return_to=${encodeURIComponent(backLink)}` : ''}`
+        : undefined;
     // Adding a passkey acts on this browser's session, so it is offered only
     // when the account shown IS that session's account (not one opened through
     // a hand-off link) and is a user record that can hold a passkey.
@@ -428,8 +487,9 @@ export function mountAccountRoute(
         email: rec?.email ?? null,
         signingMethod: rec?.lastSigningMethod ?? null,
         wallet,
-        kyc,
+        kyc: kycShown,
         verifiedAt: claim?.verified_at,
+        refreshUrl,
         expiresAt: claim?.expires_at,
         ent,
         backLink,

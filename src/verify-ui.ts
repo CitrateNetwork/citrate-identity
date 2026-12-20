@@ -139,7 +139,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 
 <div id="step-consent" class="card">
   <h2 id="h-consent" tabindex="-1">Step 1: Consent and details</h2>
-  <label for="name">Full name</label><input type="text" id="name" autocomplete="name">
+  <label for="name">Full legal name (as on your ID)</label><input type="text" id="name" autocomplete="name">
   <label for="dob">Date of birth</label><input type="date" id="dob">
   <label for="idtype">ID you'll use to verify</label>
   <select id="idtype">

@@ -143,6 +143,20 @@ CREATE TABLE IF NOT EXISTS kyc_decision_evidence (
   face_match   text   NOT NULL,
   decided_at   bigint NOT NULL
 )`;
+/**
+ * The policy a case was decided under and the assurance of a `verified` decision (kyc-policy.ts):
+ * `standard`, or the reduced markers such as `self_attested_document` / `no_face_match`; `none`
+ * for a decision that did not verify. Enums only. Kept so cases can be found and reviewed again
+ * if the policy tightens; cleared with the decision evidence.
+ */
+const CREATE_ASSURANCE_SQL = `
+CREATE TABLE IF NOT EXISTS kyc_case_assurance (
+  case_id    text   PRIMARY KEY,
+  policy     text   NOT NULL,
+  assurance  text   NOT NULL,
+  decided_at bigint NOT NULL
+)`;
+const ASSURANCE_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_case_assurance' LIMIT 1`;
 const DECISION_EVIDENCE_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_decision_evidence' LIMIT 1`;
 const ADULT_EXISTS_SQL = `SELECT 1 FROM information_schema.tables WHERE table_name = 'kyc_adult_checks' LIMIT 1`;
 
@@ -410,6 +424,9 @@ export class KycCaseStore {
       if ((await this.pool.query(DECISION_EVIDENCE_EXISTS_SQL)).rows.length === 0) {
         await this.pool.query(CREATE_DECISION_EVIDENCE_SQL);
       }
+      if ((await this.pool.query(ASSURANCE_EXISTS_SQL)).rows.length === 0) {
+        await this.pool.query(CREATE_ASSURANCE_SQL);
+      }
     });
   }
 
@@ -448,6 +465,24 @@ export class KycCaseStore {
 
   async clearDecisionEvidence(caseId: string): Promise<void> {
     await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
+    await this.pool.query(`DELETE FROM kyc_case_assurance WHERE case_id = $1`, [caseId]);
+  }
+
+  /** Record the policy and assurance of a case's decision (latest decision wins). */
+  async setAssurance(caseId: string, a: { policy: string; assurance: string }, now: number): Promise<void> {
+    await this.pool.query(`DELETE FROM kyc_case_assurance WHERE case_id = $1`, [caseId]);
+    await this.pool.query(
+      `INSERT INTO kyc_case_assurance (case_id, policy, assurance, decided_at) VALUES ($1, $2, $3, $4)`,
+      [caseId, a.policy, a.assurance, now],
+    );
+  }
+
+  /** The policy and assurance on record for a case, or null. */
+  async getAssurance(caseId: string): Promise<{ policy: string; assurance: string; decidedAt: number } | null> {
+    const r = await this.pool.query(`SELECT policy, assurance, decided_at FROM kyc_case_assurance WHERE case_id = $1`, [caseId]);
+    const row = r.rows[0] as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return { policy: String(row.policy), assurance: String(row.assurance), decidedAt: num(row.decided_at) ?? 0 };
   }
 
   /** Record the engine's adult-check result for a case (latest run wins). */
@@ -828,10 +863,12 @@ export class KycCaseStore {
       );
       await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
       await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
+      await this.pool.query(`DELETE FROM kyc_case_assurance WHERE case_id = $1`, [caseId]);
       return 'tombstoned';
     }
     await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [caseId]);
+    await this.pool.query(`DELETE FROM kyc_case_assurance WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [caseId]);
     await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [caseId]);
     return 'deleted';
@@ -854,6 +891,7 @@ export class KycCaseStore {
     for (const id of ids) {
       await this.pool.query(`DELETE FROM kyc_adult_checks WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_decision_evidence WHERE case_id = $1`, [id]);
+      await this.pool.query(`DELETE FROM kyc_case_assurance WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_evidence WHERE case_id = $1`, [id]);
       await this.pool.query(`DELETE FROM kyc_cases WHERE case_id = $1`, [id]);
     }

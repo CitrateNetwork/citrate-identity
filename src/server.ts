@@ -22,6 +22,7 @@ import { initKycProviderFromEnv } from './kyc-providers/index.js';
 import { mountVerifyRoutes } from './verify-routes.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
 import { reviewerReadingMode } from './kyc-person-link.js';
+import { kycPolicyFromEnv } from './kyc-policy.js';
 import { mountAdminKycRoutes } from './admin-kyc-routes.js';
 import { mountLogoutRoutes } from './logout-routes.js';
 import { mountAccountRoute } from './account-routes.js';
@@ -609,6 +610,19 @@ export async function createProvider(
     } catch (e: unknown) {
       // eslint-disable-next-line no-console
       console.error(`[kyc] ${e instanceof Error ? e.message : 'KYC_REVIEWER_READING refused'}; reviewer-entered readings stay off`);
+    }
+  }
+
+  // KYC_POLICY (kyc-policy.ts): reported at boot so the policy in force is seen. A bad value is
+  // refused and the strict policy stays in force.
+  if (process.env.KYC_PROVIDER?.trim() === 'inhouse') {
+    try {
+      const p = kycPolicyFromEnv(process.env);
+      // eslint-disable-next-line no-console
+      console.log(`[kyc] decision policy: ${p.name}${p.name === 'lenient' ? ` (no-face-match ${p.allowNoFaceMatch ? 'allowed' : 'held for review'})` : ''}`);
+    } catch (e: unknown) {
+      // eslint-disable-next-line no-console
+      console.error(`[kyc] ${e instanceof Error ? e.message : 'KYC_POLICY refused'}; the strict policy stays in force`);
     }
   }
 
