@@ -179,3 +179,49 @@ describe('GET /membership/member-wallet: answers', () => {
     expect(r.json.error).toBe('passthrough');
   });
 });
+
+describe('a SIWE sub (the sub is the address)', () => {
+  // The Postgres user store keys `users.id` as uuid: findById('0x...') throws there. The in-memory
+  // store does not, so this store refuses a non-uuid id the way Postgres does.
+  class UuidOnlyUserStore extends InMemoryUserStore {
+    override async findById(id: string) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        throw new Error(`invalid input syntax for type uuid: "${id}"`);
+      }
+      return super.findById(id);
+    }
+  }
+  const SIWE_SUB = '0x95e7e8d23d9854DaCBc55C55c27398E36BED222a';
+  const SIWE_PQ = '0x07ae7B9d3411FB7e30b8E2556EfBf4c896DDAF27';
+
+  it('answers the address as the proven wallet and the bound PQAccount, without reading users', async () => {
+    setUserStore(new UuidOnlyUserStore());
+    await bindings.putIfAbsent({
+      sub: SIWE_SUB, account: SIWE_PQ as `0x${string}`, configHash: `0x${'33'.repeat(32)}`, chainId: 40204,
+      factory: '0x24f277ecf319748da2bf58b217b3de9009b0fa5b' as `0x${string}`, userSalt: `0x${'44'.repeat(32)}`, config: '0x', createdAt: 2,
+    });
+    await remount({ MEMBER_WALLET_LOOKUP_SECRETS: `core-membership:${SECRET}` });
+    const r = await get(SECRET, SIWE_SUB);
+    expect(r.status).toBe(200);
+    expect(r.json).toEqual({
+      sub: SIWE_SUB, wallet_address: SIWE_SUB, wallet_bound: true, pq_account: SIWE_PQ, pq_account_chain_id: 40204,
+    });
+  });
+
+  it('answers the address alone before the PQAccount is bound (never a 502)', async () => {
+    setUserStore(new UuidOnlyUserStore());
+    await remount({ MEMBER_WALLET_LOOKUP_SECRETS: `core-membership:${SECRET}` });
+    const r = await get(SECRET, SIWE_SUB.toLowerCase());
+    expect(r.status).toBe(200);
+    expect(r.json['wallet_address']).toBe(SIWE_SUB);
+    expect(r.json['pq_account']).toBeNull();
+  });
+
+  it('a sub that is neither a uuid nor an address has no wallet: 404, not 502', async () => {
+    setUserStore(new UuidOnlyUserStore());
+    await remount({ MEMBER_WALLET_LOOKUP_SECRETS: `core-membership:${SECRET}` });
+    const r = await get(SECRET, 'google|1234567890');
+    expect(r.status).toBe(404);
+    expect(r.json).toEqual({ error: 'no_member_wallet' });
+  });
+});

@@ -118,6 +118,21 @@ function checksum(a: string | null | undefined): string | null {
   return typeof a === 'string' && isAddress(a, { strict: false }) ? getAddress(a) : null;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The member's proven wallet, keyed the way `findAccount` (config.ts) keys the sub:
+ *   - a UUID sub (passkey / email / Google) is a `users` row: its bound `primary_wallet`;
+ *   - a SIWE sub IS its address (control proven by the login signature), so it is the wallet and
+ *     there is no `users` row to read. Asking the Postgres user store for it would fail on the
+ *     uuid column and answer 502 for every wallet-first member (E2E-PROOF-064, E-6);
+ *   - anything else has no wallet here.
+ */
+async function primaryWalletOf(sub: string): Promise<string | null> {
+  if (UUID_RE.test(sub)) return checksum((await getUserStore().findById(sub))?.primaryWallet);
+  return checksum(sub);
+}
+
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
@@ -147,9 +162,7 @@ export function mountMemberWalletRoute(provider: Provider, opts: MemberWalletRou
     let binding: { account: string; chainId: number } | null;
     try {
       [primary, binding] = await Promise.all([
-        getUserStore()
-          .findById(sub)
-          .then((u) => checksum(u?.primaryWallet)),
+        primaryWalletOf(sub),
         bindings.get(sub),
       ]);
     } catch {
