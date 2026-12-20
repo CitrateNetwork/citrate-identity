@@ -39,6 +39,7 @@ import type { RedisLike } from '../redis.js';
 import { checkKycPerson, type KycPersonDeps } from './eligibility.js';
 import { accountSubjects, mountMembershipStandingRoute } from './standing-routes.js';
 import { pgPoolOptions } from '../pg-schema.js';
+import { mountMemberWalletRoute, type MemberAccountBindings } from '../member-wallet-route.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
@@ -70,7 +71,11 @@ export function assertMembershipSecretsDistinct(env: NodeJS.ProcessEnv): void {
 }
 
 export interface MembershipKycStatusDeps extends KycPersonDeps {
-  bindings: { getByAccount(account: `0x${string}`): Promise<{ sub: string } | null> };
+  bindings: {
+    getByAccount(account: `0x${string}`): Promise<{ sub: string } | null>;
+    /** The PQAccount bound to `sub` (GET /membership/member-wallet); the Postgres store has it. */
+    get?(sub: string): Promise<{ account: string; chainId: number } | null>;
+  };
   registry: { ownerOf(address: string): Promise<string | null> };
 
 }
@@ -236,6 +241,14 @@ export async function mountMembershipKycStatusFromEnv(
   const current = (): MembershipKycStatusDeps | undefined => deps;
   mountMembershipKycStatusRoute(provider, { deps: current });
   mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis) });
+  // GET /membership/member-wallet (ONBOARD-FLOW-064 R1): same stores, its own secret list.
+  mountMemberWalletRoute(provider, {
+    env,
+    bindings: (): MemberAccountBindings | undefined => {
+      const b = current()?.bindings;
+      return b && typeof b.get === 'function' ? { get: (sub) => b.get!(sub) } : undefined;
+    },
+  });
 
   if (!db) {
     storesHealth = { ready: false, state: 'off' };
