@@ -10,10 +10,8 @@
  *
  * The relay still refuses everything it should not pay for:
  *  - the caller passes the KYC person gate (`../sbt/eligibility.ts`, the same gate as the
- *    commitment registration; one source, Rule 9), and holds a paid core-membership order
- *    (`../sbt/paid-membership.ts`): for a mint (owner 2026-12-20) and for a re-proof (owner
- *    2026-12-20, option 1(a): a cancelled or expired member's token lapses and re-proves on the
- *    same leaf once they pay again);
+ *    commitment registration; one source, Rule 9), and for a mint holds a paid core-membership
+ *    order (`../sbt/paid-membership.ts`, owner 2026-12-20);
  *  - the caller has a PQAccount binding (`/aa/pq-account`, signed by that account) and the call
  *    names THAT account: a mint's `to`, or the current holder of a re-proved token. So the token
  *    is always on the account the issuer and the bond look up;
@@ -126,7 +124,7 @@ export interface StarkRelayDeps extends KycPersonDeps {
   /** Builds, sponsors, signs and sends `execute(sbt, 0, data)` from the attestor on `nonceKey`. */
   send(executeCallData: Hex, nonceKey: bigint): Promise<Hex>;
   audit: { record(entry: { actor: string; action: string; detail?: Record<string, unknown> }): Promise<unknown> };
-  /** core-membership's paid check; required, null refuses every mint and re-proof (fail closed). */
+  /** core-membership's paid check; required, null refuses every mint (fail closed). */
   paid: PaidMembershipClient | null;
   now?: () => number;
 }
@@ -174,11 +172,12 @@ export class StarkRelayService {
     if (!call) throw new RelayRefused('invalid_calldata', 400);
     const gate = await checkKycPerson(d, sub, (d.now ?? Date.now)());
     if (!gate.ok) throw new RelayRefused(gate.code, GATE_STATUS);
-    // Paid and verified only, for a mint and a re-proof alike (owner 2026-12-20, option 1(a)): a
-    // cancellation or an expiry keeps the leaf, so the token lapses while the member is unpaid
-    // and comes back on the same leaf after a new payment.
-    const unpaid = await paidRefusal(d.paid, sub);
-    if (unpaid) throw new RelayRefused(unpaid === NOT_PAID ? 'membership_not_paid' : 'payment_status_unavailable', unpaid === NOT_PAID ? 403 : 503);
+    if (call.kind === 'mint') {
+      // Paid and verified only (owner 2026-12-20). A re-proof keeps an existing token current
+      // and is gated by KYC alone.
+      const unpaid = await paidRefusal(d.paid, sub);
+      if (unpaid) throw new RelayRefused(unpaid === NOT_PAID ? 'membership_not_paid' : 'payment_status_unavailable', unpaid === NOT_PAID ? 403 : 503);
+    }
     const bound = await d.bindings.get(sub);
     if (!bound) throw new RelayRefused('account_not_bound', 409);
     const account = getAddress(bound.account);
