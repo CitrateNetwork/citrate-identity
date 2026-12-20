@@ -16,7 +16,9 @@
  *    a filler signature of the real length with no zero byte ({@link fillerHybridSignature}), so
  *    the bundler's simulation runs and prices the bytes the real signature will have;
  *  - margins over the estimate: call +20 %, verification +30 %, pre-verification +10 % after
- *    12 gas for each zero byte of the sponsor's stub (the signed paymaster data has none);
+ *    12 gas for each zero byte of the sponsor's stub (the signed paymaster data has none), all
+ *    within the sponsor's per-operation cap ({@link clampToOpCap}, the same rule as citrate-core
+ *    `clamp_to_op_cap`); an operation that cannot fit is refused before the sponsor signs;
  *  - one fee: the node's gas price for both fee fields (`chain.ts` networkFees);
  *  - sponsor fields pinned to the block-0 paymaster within bounded paymaster gas
  *    ({@link pinnedSponsor}), checked on the stub and again on the signed answer;
@@ -85,6 +87,71 @@ const CALL_MARGIN_PCT = 20n;
 const PRE_VERIFICATION_MARGIN_PCT = 10n;
 
 const withMargin = (v: bigint, pct: bigint): bigint => v + (v * pct) / 100n;
+
+/**
+ * The most gas one sponsored operation may declare: verification + call + pre-verification +
+ * paymaster verification + postOp. citrate-bundler's sponsor (`SPONSOR_MAX_OP_GAS`) and gate
+ * (`GATE_MAX_SPONSORED_OP_GAS`) refuse anything above it, and it leaves the bundle limit
+ * (`maxBundleGas`, 29,000,000) room for the EntryPoint's own overhead. Same figure as
+ * citrate-core `MAX_OP_GAS`.
+ */
+export const MAX_OP_GAS = 28_000_000n;
+/**
+ * The least headroom verification keeps over the bundler's estimate (the estimate runs with a
+ * filler signature, and the bundler refuses a signed op whose limit is not above its own
+ * simulation). citrate-core `VERIFICATION_HEADROOM`.
+ */
+const VERIFICATION_HEADROOM = 100_000n;
+
+/** The calldata intrinsic gas of `data`: 21,000 plus 4 per zero byte and 16 per other byte. */
+export function intrinsicGas(data: Hex): bigint {
+  let g = 21_000n;
+  for (const b of hexToBytes(data)) g += b === 0 ? 4n : 16n;
+  return g;
+}
+
+/** An operation that needs more gas than the sponsor pays for one operation. Nothing was signed. */
+export class OpOverGasCap extends Error {
+  constructor(readonly least: bigint) {
+    super(`the operation needs ${least} gas, more than the ${MAX_OP_GAS} the sponsor pays for one operation`);
+    this.name = 'OpOverGasCap';
+  }
+}
+
+/**
+ * Margins over the bundler's estimate, within {@link MAX_OP_GAS} (citrate-core
+ * `clamp_to_op_cap`, MEMBER-TOKEN-064 E-7). The bundler's call estimate also counts the
+ * calldata intrinsic gas, which pre-verification already pays, so the least call limit is the
+ * estimate minus that. The least verification is the estimate plus its headroom. When the
+ * least of everything is over the cap the op is refused; otherwise the room left is handed out
+ * as margin in the order pre-verification, call, verification. A small op gets every margin in
+ * full (the same limits as before); a member token mint, whose proof is large calldata, gets
+ * what fits.
+ */
+export function clampToOpCap(est: {
+  verification: bigint;
+  call: bigint;
+  preVerification: bigint;
+  paymasterGas: bigint;
+  callDataGas: bigint;
+}): { verificationGasLimit: bigint; callGasLimit: bigint; preVerificationGas: bigint } {
+  const vFull = withMargin(est.verification, VERIFICATION_MARGIN_PCT);
+  const vLeast = est.verification + (vFull - est.verification < VERIFICATION_HEADROOM ? vFull - est.verification : VERIFICATION_HEADROOM);
+  const cLeast = est.call > est.callDataGas ? est.call - est.callDataGas : 0n;
+  const least = vLeast + cLeast + est.preVerification + est.paymasterGas;
+  if (least > MAX_OP_GAS) throw new OpOverGasCap(least);
+  let room = MAX_OP_GAS - least;
+  const take = (floor: bigint, full: bigint): bigint => {
+    const want = full > floor ? full - floor : 0n;
+    const extra = want < room ? want : room;
+    room -= extra;
+    return floor + extra;
+  };
+  const preVerificationGas = take(est.preVerification, withMargin(est.preVerification, PRE_VERIFICATION_MARGIN_PCT));
+  const callGasLimit = take(cLeast, withMargin(est.call, CALL_MARGIN_PCT));
+  const verificationGasLimit = take(vLeast, vFull);
+  return { verificationGasLimit, callGasLimit, preVerificationGas };
+}
 
 function zeroBytes(data: Hex): bigint {
   let n = 0n;
@@ -198,9 +265,16 @@ export async function buildServiceOp(deps: ServiceOpDeps, nonce: bigint, callDat
   const stub = await sponsored(() => transport.sponsorStub(toRpc(op), ctx));
   Object.assign(op, stub);
   const est = await transport.estimate(toRpc(op));
-  op.callGasLimit = withMargin(est.callGasLimit, CALL_MARGIN_PCT);
-  op.verificationGasLimit = withMargin(est.verificationGasLimit, VERIFICATION_MARGIN_PCT);
-  op.preVerificationGas = withMargin(est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData), PRE_VERIFICATION_MARGIN_PCT);
+  Object.assign(
+    op,
+    clampToOpCap({
+      verification: est.verificationGasLimit,
+      call: est.callGasLimit,
+      preVerification: est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData),
+      paymasterGas: stub.paymasterVerificationGasLimit + stub.paymasterPostOpGasLimit,
+      callDataGas: intrinsicGas(callData),
+    }),
+  );
   Object.assign(op, await sponsored(() => transport.sponsorSign(toRpc(op), ctx)));
 
   const hash = userOpHash(op, config.entryPoint, config.chainId);
