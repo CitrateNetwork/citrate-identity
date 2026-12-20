@@ -111,6 +111,10 @@ services:
       KYC_REQUIRE_KMS: ${KYC_REQUIRE_KMS:-}
       KYC_MASTER_KEY_SOURCE: ${KYC_MASTER_KEY_SOURCE:-env}
       KYC_INFERENCE_TIMEOUT_MS: ${KYC_INFERENCE_TIMEOUT_MS:-}
+      # KYC decision policy (src/kyc-policy.ts): strict (unset) or lenient. The no-face-match
+      # switch applies only under lenient and stays off unless set to on.
+      KYC_POLICY: ${KYC_POLICY:-}
+      KYC_LENIENT_ALLOW_NO_FACEMATCH: ${KYC_LENIENT_ALLOW_NO_FACEMATCH:-}
       KYC_VERIFIED_TTL_MS: ${KYC_VERIFIED_TTL_MS:-}
       KYC_RETENTION_DAYS: ${KYC_RETENTION_DAYS:-}
       KYC_DEFAULT_RETURN: ${KYC_DEFAULT_RETURN:-}

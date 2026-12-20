@@ -9,7 +9,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createProvider } from '../src/server.js';
 import { armEmailCapture, lastVerificationCode } from './helpers/verify.js';
+import { newDb } from 'pg-mem';
+import { KycCaseStore } from '../src/kyc-cases-pg.js';
+import { InhouseKycProvider } from '../src/kyc-providers/inhouse.js';
+import { getKycProvider, setKycProvider } from '../src/kyc-providers/index.js';
 import {
+  getUserStore,
   setUserStore,
   setWebAuthnStore,
   InMemoryUserStore,
@@ -125,5 +130,26 @@ describe('GET /account (Account Hub)', () => {
     // KYC not started → the start CTA + (no entitlement) Public tier.
     expect(html).toContain('/kyc/start?level=T3');
     expect(html).toContain('Public');
+  });
+
+  it('shows a verification under way as "In progress" and reloads itself (owner report 2026-12-20)', async () => {
+    const jar = await signUp('startuser@example.com');
+    const user = await getUserStore().findByEmail('startuser@example.com');
+    const store = new KycCaseStore(new (newDb().adapters.createPg().Pool)());
+    await store.ensureSchema();
+    const ih = new InhouseKycProvider({ mode: 'sandbox', store, masterKey: randomBytes(32), sessionSecret: 's', webhookSecret: 'wh', captureBaseUrl: `${baseUrl}/verify` });
+    const before = getKycProvider();
+    setKycProvider(ih);
+    try {
+      const { applicantId } = await ih.createApplicant({ externalUserId: user!.id, levelHint: 'T3' });
+      await ih.mintClientSession({ applicantId, externalUserId: user!.id, ttlSec: 60 });
+      const html = await (await fetch(`${baseUrl}/account`, { headers: { cookie: jar.header() }, redirect: 'manual' })).text();
+      expect(html).toContain('In progress');
+      expect(html).toContain('Continue identity verification');
+      expect(html).toMatch(/<meta http-equiv="refresh" content="15;url=\/account"\/>/);
+      expect(html).not.toContain('Not started');
+    } finally {
+      setKycProvider(before);
+    }
   });
 });

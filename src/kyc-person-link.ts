@@ -251,3 +251,25 @@ export function declaredDobReaderOf(deps: {
     return typeof dob === 'string' && dob.length > 0 ? dob : undefined;
   };
 }
+
+/**
+ * The legal name and date of birth the applicant ENTERED on a case (sealed identity fields). Used
+ * only by the lenient policy (kyc-policy.ts), when the document cannot be read: the case is then
+ * recorded with the assurance `self_attested_document`. Undefined when there is nothing to open.
+ * Never logged.
+ */
+export function declaredIdentityReaderOf(deps: {
+  store: { getCase(caseId: string): Promise<{ identityCt?: string } | undefined> };
+  getDek: (caseId: string) => Promise<Buffer | null>;
+}): (caseId: string) => Promise<{ name?: string; dob?: string } | undefined> {
+  return async (caseId) => {
+    const c = await deps.store.getCase(caseId);
+    if (!c?.identityCt) return undefined;
+    const dek = await deps.getDek(caseId);
+    if (!dek) return undefined;
+    const v = JSON.parse(openField(c.identityCt, dek)) as { name?: unknown; dob?: unknown };
+    const name = typeof v.name === 'string' && v.name.trim().length > 0 ? v.name.trim() : undefined;
+    const dob = typeof v.dob === 'string' && v.dob.trim().length > 0 ? v.dob.trim() : undefined;
+    return name || dob ? { ...(name ? { name } : {}), ...(dob ? { dob } : {}) } : undefined;
+  };
+}

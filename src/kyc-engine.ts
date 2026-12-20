@@ -17,6 +17,13 @@
  * US-hosted) implement `LivenessAnalyzer` / `DocumentAnalyzer`; wiring them in is the
  * model-integration step, tracked separately. This module is provider-agnostic and
  * fully offline-testable with analyzer results injected.
+ *
+ * POLICY (kyc-policy.ts): the above is the default `strict` policy. With `KYC_POLICY=lenient`
+ * the engine verifies unless a major red flag is present, takes the member's own name and date
+ * of birth when the document cannot be read (assurance `self_attested_document`), and records
+ * the policy, the flags it evaluated and the assurance with every decision (`kyc_case_assurance`
+ * and a `case.auto_decision` audit row). A face match that could not run still holds the case
+ * unless `KYC_LENIENT_ALLOW_NO_FACEMATCH=on` as well.
  */
 
 import { createHmac } from 'node:crypto';
@@ -28,6 +35,16 @@ import type { DedupGate } from './kyc-dedup.js';
 import { linkCaseToPerson, type DocumentReading, type HolderInputs, type OnePersonOutcome } from './kyc-person-link.js';
 import { sendKycReviewNeededEmail } from './kyc-mailer.js';
 import { adultCheck, type AdultResult } from './kyc-adult.js';
+import type { KycAuditLog } from './kyc-audit-pg.js';
+import {
+  STRICT_POLICY,
+  assuranceLabel,
+  evaluateLenient,
+  type DocumentSignals,
+  type FaceOutcome,
+  type KycPolicy,
+  type PolicyOutcome,
+} from './kyc-policy.js';
 
 export interface LivenessResult {
   /** True only if the frame is a live human AND matches the ID portrait (1:1). */
@@ -40,12 +57,37 @@ export interface LivenessResult {
    * `pass` is then false and the case goes to review, as before; the record says `unavailable`.
    */
   unavailable?: boolean;
+  /**
+   * False when the service answered but found no face to compare (in the selfie or on the ID).
+   * Undefined when the analyzer does not say; a non-pass then counts as a failed comparison.
+   */
+  compared?: boolean;
+  /** The service reported a presentation attack (only when it enforces PAD). */
+  spoof?: boolean;
+  /** Face-match cosine similarity and PAD live probability, for the audit row. */
+  matchScore?: number;
+  padScore?: number;
 }
 export interface DocumentResult {
   authentic: boolean;
   extracted?: DocumentReading;
   reason?: string;
   requiresReview?: boolean;
+  /**
+   * What the analyzer found, as separate signals (the lenient policy weighs them one by one).
+   * Absent for an analyzer that does not report them.
+   */
+  signals?: {
+    /** The analyzer could not be asked (unreachable, timed out, error). */
+    unavailable?: boolean;
+    /** An MRZ was read and its check digits are valid. */
+    mrzValid: boolean;
+    /** A valid MRZ says the document has expired. */
+    expired: boolean;
+    /** The tamper score is at or above the threshold. */
+    tamper: boolean;
+    portraitPresent: boolean;
+  };
 }
 
 /** Model backend: presentation-attack detection + 1:1 face match. US-hosted (D5). */
@@ -75,6 +117,12 @@ export interface EngineResult {
   recorded: boolean;
   /** TOK1B X-1 adult check on the document date of birth. Only `adult` can verify. */
   adult: AdultResult;
+  /** The policy the decision was made under. */
+  policy: KycPolicy['name'];
+  /** Assurance recorded with the decision: `standard`, `self_attested_document`, ...; `none` when not verified. */
+  assurance: string;
+  /** Lenient only: why the case was held for review (enum codes; empty when verified). */
+  holds?: string[];
   /**
    * One-person check (TOK1B I1-2), present when a dedup gate is configured. Never carries
    * attributes; `personId` is internal and is not returned here.
@@ -105,6 +153,17 @@ export interface VerificationEngineDeps {
    * case. Unset keeps today's behaviour (no dedup key is provisioned yet).
    */
   dedup?: DedupGate;
+  /**
+   * Decision policy (kyc-policy.ts). Default strict. `lenient` verifies unless a major red flag
+   * is present and accepts the member's own name and date of birth when the document cannot be
+   * read (assurance `self_attested_document`). Wired from `KYC_POLICY`.
+   */
+  policy?: KycPolicy;
+  /**
+   * The audit log. When set, every recorded decision writes a `case.auto_decision` row (policy,
+   * flags evaluated, assurance) in the same transaction as the decision.
+   */
+  audit?: KycAuditLog;
 }
 
 /** Holder inputs for the SBT path. Absent today (the in-app prover is ID-S3). */
@@ -188,12 +247,56 @@ export class VerificationEngine {
     if (screening.result === 'review') reasons.push(`screening review: ${screening.reviewReason ?? 'weak match'}`);
 
     // --- Adult check (TOK1B X-1): the document date of birth decides; never auto-rejects ---
-    const adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
-    // Generic on purpose: reasons reach server logs; the result is in `adult` and stored.
-    if (adult !== 'adult') reasons.push('adult check not passed');
+    let adult = adultCheck({ documentDob: document?.extracted?.dob, declaredDob: identity.dob }, now).result;
 
     // --- Combine → decision ---
     let decision = this.decide({ liveness, document, screening, adult, hasFace: !!faceEv, hasDoc: !!docEv });
+
+    // --- Lenient policy (kyc-policy.ts): verify unless a major red flag is present ---
+    const policy = this.deps.policy ?? STRICT_POLICY;
+    let lenient: PolicyOutcome | undefined;
+    if (policy.name === 'lenient') {
+      const face: FaceOutcome =
+        !faceEv?.ciphertext || !liveness
+          ? 'not_run'
+          : liveness.unavailable
+            ? 'unavailable'
+            : liveness.pass || liveness.spoof
+              ? 'pass'
+              : liveness.compared === false
+                ? 'not_compared'
+                : 'fail';
+      const sig = document?.signals;
+      const docSignals: DocumentSignals = {
+        captured: !!docEv?.ciphertext,
+        analyzed: !!document && !sig?.unavailable,
+        mrzValid: sig?.mrzValid ?? false,
+        expired: sig?.expired ?? false,
+        tamper: sig?.tamper ?? false,
+        // A reading is trusted only from a valid MRZ (or an authentic reading from an analyzer
+        // that reports no signals).
+        reading: document && (sig ? sig.mrzValid : document.authentic) ? document.extracted : undefined,
+      };
+      lenient = evaluateLenient(
+        policy,
+        {
+          screening: screening.result,
+          face,
+          spoof: !!liveness?.spoof,
+          padScore: liveness?.padScore,
+          matchScore: liveness?.matchScore,
+          document: docSignals,
+          declared: { name: identity.name, dob: identity.dob },
+        },
+        now,
+      );
+      adult = lenient.adult;
+      // The bounded tier-3 auto-reject (a corroborated sanctions hit, when enabled) stands.
+      if (decision !== 'rejected') decision = lenient.decision;
+      if (lenient.holds.length) reasons.push(`policy holds: ${lenient.holds.join(', ')}`);
+    }
+    // Generic on purpose: reasons reach server logs; the result is in `adult` and stored.
+    if (adult !== 'adult') reasons.push('adult check not passed');
 
     // --- One person, one credential (TOK1B I1-2): consulted only for a case that would verify ---
     // Everything this run writes is ONE transaction under the case lock (the same lock an
@@ -224,11 +327,14 @@ export class VerificationEngine {
 
       await s.setAdultCheck(caseId, adult, now);
       if (decision === 'verified' && gate) {
-        dedup = await linkCaseToPerson(gate.on(q), caseId, document?.extracted, opts, now);
+        // Lenient binds the reading it decided on: the document's, or the member's own entry.
+        const reading = lenient ? lenient.reading : document?.extracted;
+        dedup = await linkCaseToPerson(gate.on(q), caseId, reading, opts, now);
         if (dedup.outcome === 'refused') {
           decision = 'needs-review';
           // Generic on purpose: reasons reach server logs; the specific outcome stays in `dedup`.
           reasons.push('one-person check refused');
+          lenient?.holds.push(dedup.reason === 'dedup-unavailable' ? 'one_person_check_unavailable' : 'duplicate_identity');
         }
       }
 
@@ -246,6 +352,30 @@ export class VerificationEngine {
       // What this decision was made on: a later hand approval is accepted only while it still
       // describes what is stored.
       await s.setDecisionEvidence(caseId, { evidenceIds: analysed, documentId: docEv?.evidenceId, faceMatch }, now);
+      const assurance = decision === 'verified' ? (lenient ? assuranceLabel(lenient.assurance) : 'standard') : 'none';
+      await s.setAssurance(caseId, { policy: policy.name, assurance }, now);
+      // Last write: the audit row commits with the decision or not at all. PII-free: enums,
+      // scores and the one-person outcome only.
+      if (this.deps.audit) {
+        await this.deps.audit.on(q).record(
+          {
+            actor: 'system',
+            action: 'case.auto_decision',
+            caseId,
+            detail: {
+              policy: policy.name,
+              decision,
+              assurance,
+              faceMatch,
+              screening: screening.result,
+              adult,
+              ...(lenient ? { holds: lenient.holds, flags: lenient.flags } : {}),
+              ...(dedup ? { person: dedup.outcome, ...(dedup.reason ? { personReason: dedup.reason } : {}) } : {}),
+            },
+          },
+          now,
+        );
+      }
       return { commit: true, value: { recorded: true, destroyed } };
     });
     const biometricsDestroyed = unit.destroyed;
@@ -272,7 +402,23 @@ export class VerificationEngine {
       screeningResult: screening.result,
     });
 
-    return { caseId, decision, reasons, screening, liveness, document, biometricsDestroyed, recorded, adult, dedup, signedWebhook };
+    const assurance = decision === 'verified' ? (lenient ? assuranceLabel(lenient.assurance) : 'standard') : 'none';
+    return {
+      caseId,
+      decision,
+      reasons,
+      screening,
+      liveness,
+      document,
+      biometricsDestroyed,
+      recorded,
+      adult,
+      policy: policy.name,
+      assurance,
+      ...(lenient ? { holds: lenient.holds } : {}),
+      dedup,
+      signedWebhook,
+    };
   }
 
   private decide(x: {

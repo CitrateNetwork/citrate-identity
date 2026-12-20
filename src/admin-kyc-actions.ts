@@ -79,7 +79,13 @@ export type ReadingSource =
   /** Both, checked together: the analyzer's reading decides and the reviewer's cannot replace it. */
   | 'analyzer+reviewer'
   /** No new reading: the case was already bound to its person with an adult result on record. */
-  | 'stored';
+  | 'stored'
+  /**
+   * Lenient policy only (kyc-policy.ts): the analyzer read no name and date of birth, so the
+   * legal name and date of birth the member entered at capture are used (assurance
+   * `self_attested_document`).
+   */
+  | 'self_attested';
 
 /**
  * TOK1B I1-2 inputs for a `verified` adjudication. The membership gate refuses a verified case
@@ -105,6 +111,14 @@ export interface AdjudicationOnePerson {
    */
   reviewerReading?: DocumentReading;
   reviewerReadingEnabled?: boolean;
+  /**
+   * The decision policy (kyc-policy.ts). Under `lenient`, a document the analyzer cannot read no
+   * longer refuses the approval: the member's own entered name and date of birth are bound
+   * instead (reading source `self_attested`), and the adult check runs on that date.
+   */
+  policy?: 'strict' | 'lenient';
+  /** The legal name and date of birth the member entered at capture. Read only under `lenient`. */
+  declaredIdentity?: (caseId: string) => Promise<{ name?: string; dob?: string } | undefined>;
 }
 
 export type AdjudicationRefusal =
@@ -154,6 +168,8 @@ type BindResult = { ok: true; outcome: OnePersonOutcome['outcome']; readingSourc
 interface PreparedReading {
   analyzer?: DocumentReading;
   declaredDob?: string;
+  /** Lenient only: the member's entered name and date of birth. */
+  declared?: { name?: string; dob?: string };
 }
 
 const usable = (r: DocumentReading | undefined): r is DocumentReading => !!r?.name && !!r.dob;
@@ -172,6 +188,13 @@ async function prepareReading(caseId: string, op: AdjudicationOnePerson): Promis
       out.declaredDob = await op.declaredDob(caseId);
     } catch {
       out.declaredDob = undefined;
+    }
+  }
+  if (op.policy === 'lenient' && op.declaredIdentity) {
+    try {
+      out.declared = await op.declaredIdentity(caseId);
+    } catch {
+      out.declared = undefined;
     }
   }
   return out;
@@ -286,14 +309,20 @@ async function bindLocked(
     readingSource = 'reviewer';
     if (await onePersonRefusalOnRecord(audit, caseId)) return { ok: false, error: 'one_person_refusal_on_record', readingSource };
     readings = [reviewer];
+  } else if (op.policy === 'lenient' && usable(prepared.declared)) {
+    // Lenient: the document could not be read; the member's own entry is bound instead.
+    readingSource = 'self_attested';
+    readings = [{ name: prepared.declared.name!.trim(), dob: prepared.declared.dob!.trim() }];
   } else {
+    if (op.policy === 'lenient') return { ok: false, error: 'adult_check_not_passed' };
     return { ok: false, error: op.readDocument ? 'document_unreadable_reverify_required' : 'document_analyzer_unavailable' };
   }
 
   // Every reading in play must say adult; the applicant's declared date can only hold the case.
   let adult: 'adult' | 'minor' | 'unknown' = 'adult';
   for (const r of readings) {
-    const one = adultCheck({ documentDob: r.dob, declaredDob: prepared.declaredDob }, now).result;
+    const declaredDob = readingSource === 'self_attested' ? r.dob : prepared.declaredDob;
+    const one = adultCheck({ documentDob: r.dob, declaredDob }, now).result;
     if (one === 'minor') adult = 'minor';
     else if (one === 'unknown' && adult !== 'minor') adult = 'unknown';
   }
@@ -519,6 +548,10 @@ export async function adjudicateCase(
           : { retentionUntil: now + 365 * 864e5 }),
       });
     }
+    // The policy and assurance of a hand approval (kyc-policy.ts); a rejection records none.
+    const policyName = op?.policy ?? 'strict';
+    const assurance = !verify ? 'none' : readingSource === 'self_attested' ? 'self_attested_document' : 'standard';
+    if (!alreadyVerified) await s.setAssurance(opts.caseId, { policy: policyName, assurance }, now);
     // BIPA: destroy the biometric once a decision is recorded (D3.2).
     const biometricsDestroyed = await s.destroyBiometricsForCase(opts.caseId, now);
     // Last write of the transaction: the audit row commits with the decision and the person.
@@ -533,6 +566,8 @@ export async function adjudicateCase(
         ...(person ? { person } : {}),
         ...(readingSource ? { readingSource } : {}),
         ...(alreadyVerified ? { alreadyVerified: true } : {}),
+        policy: policyName,
+        ...(alreadyVerified ? {} : { assurance }),
       },
     });
     return { commit: true, value: { ok: true, alreadyVerified, occurredAt: alreadyVerified ? (c.verifiedAt ?? now) : now } };

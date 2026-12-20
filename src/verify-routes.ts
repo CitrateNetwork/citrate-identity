@@ -318,6 +318,7 @@ export function mountVerifyRoutes(provider: Provider): void {
               webhookSecret: process.env.KYC_INHOUSE_WEBHOOK_SECRET ?? '',
               env: process.env,
               ...(dedup ? { dedup } : {}),
+              ...(unit.audit ? { audit: unit.audit } : {}),
             }).runCase(caseId),
           )
           .then((r) => {

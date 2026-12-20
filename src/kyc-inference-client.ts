@@ -24,6 +24,8 @@ import type { DocumentAnalyzer, DocumentResult, LivenessAnalyzer, LivenessResult
 import type { InhouseKycProvider } from './kyc-providers/inhouse.js';
 import type { SanctionsScreener } from './kyc-screening.js';
 import type { DedupGate } from './kyc-dedup.js';
+import type { KycAuditLog } from './kyc-audit-pg.js';
+import { kycPolicyOrStrict } from './kyc-policy.js';
 
 export interface InferenceConfig {
   baseUrl: string;
@@ -40,7 +42,7 @@ interface LivenessResponse {
   confidence: number;
   /** ISO-30107-3 PAD score + face-match cosine similarity, for audit/tuning. */
   padScore?: number;
-  matchScore?: number;
+  matchScore?: number | null;
   reason?: string;
 }
 /** Shape the inference service returns for /v1/document. */
@@ -81,9 +83,15 @@ export class HttpLivenessAnalyzer implements LivenessAnalyzer {
         idPortrait: input.idPortrait ? input.idPortrait.toString('base64') : undefined,
       });
       const pass = res.pass === true;
+      const matchScore = typeof res.matchScore === 'number' ? res.matchScore : undefined;
       return {
         pass,
         confidence: typeof res.confidence === 'number' ? res.confidence : 0,
+        // The service returns matchScore null when it found no face to compare.
+        compared: matchScore !== undefined,
+        spoof: !pass && res.reason === 'presentation-attack suspected',
+        ...(matchScore !== undefined ? { matchScore } : {}),
+        ...(typeof res.padScore === 'number' ? { padScore: res.padScore } : {}),
         // A non-pass (low-res ID photo, lighting, borderline PAD/match) is AMBIGUOUS →
         // route to human review (email fallback), NEVER an auto-reject. Honest users are
         // not hard-blocked; a genuine spoof simply fails to auto-verify and a human checks.
@@ -110,7 +118,12 @@ export class HttpDocumentAnalyzer implements DocumentAnalyzer {
     try {
       res = await postJson<DocumentResponse>(this.cfg, '/v1/document', { image: input.docImage.toString('base64') });
     } catch (err) {
-      return { authentic: false, requiresReview: true, reason: `document backend unavailable: ${(err as Error).message}` };
+      return {
+        authentic: false,
+        requiresReview: true,
+        reason: `document backend unavailable: ${(err as Error).message}`,
+        signals: { unavailable: true, mrzValid: false, expired: false, tamper: false, portraitPresent: false },
+      };
     }
     const tamperThreshold = this.cfg.tamperThreshold ?? 0.5;
     const tamperOk = (res.tamperScore ?? 0) < tamperThreshold;
@@ -138,6 +151,13 @@ export class HttpDocumentAnalyzer implements DocumentAnalyzer {
       authentic,
       requiresReview: !authentic,
       reason: reasons.join('; ') || undefined,
+      signals: {
+        mrzValid: !!mrz && mrz.valid,
+        // Only a valid MRZ says reliably when the document expires.
+        expired: !!mrz && mrz.valid && !mrz.notExpired,
+        tamper: !tamperOk,
+        portraitPresent: portraitOk,
+      },
       extracted: mrz
         ? {
             name: [mrz.givenNames, mrz.surname].filter(Boolean).join(' ').trim() || undefined,
@@ -182,11 +202,15 @@ export function buildVerificationEngine(args: {
   env?: NodeJS.ProcessEnv;
   /** TOK1B I1-2 one-person gate; wired once the dedup key reference has a resolver backend. */
   dedup?: DedupGate;
+  /** The audit log: every recorded decision writes a `case.auto_decision` row. */
+  audit?: KycAuditLog;
 }): VerificationEngine {
   const { liveness, document } = inferenceAnalyzersFromEnv(args.env);
   const env = args.env ?? process.env;
   // ADR-AV-2 tier-3 auto-reject — default OFF (fail-closed) until AV-S8 shadow mode.
   const autoRejectEnabled = ['1', 'true', 'yes'].includes((env.KYC_AUTO_REJECT_ENABLE ?? '').trim().toLowerCase());
+  // KYC_POLICY=lenient opts in to the lenient policy (kyc-policy.ts); a bad value means strict.
+  const policy = kycPolicyOrStrict(env);
   return new VerificationEngine({
     store: args.provider.caseStore,
     getDek: (id) => args.provider.getCaseDek(id),
@@ -196,5 +220,7 @@ export function buildVerificationEngine(args: {
     document,
     autoRejectEnabled,
     dedup: args.dedup,
+    policy,
+    ...(args.audit ? { audit: args.audit } : {}),
   });
 }

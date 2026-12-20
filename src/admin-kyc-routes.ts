@@ -35,9 +35,10 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DEV_DEFAULT_COOKIE_KEY, ISSUER_URL } from './config.js';
 import { getKycAuditLog } from './kyc-audit-pg.js';
 import { dedupGateMode, getDedupGate } from './kyc-dedup-key-file.js';
+import { kycPolicyOrStrict } from './kyc-policy.js';
 import { inferenceAnalyzersFromEnv } from './kyc-inference-client.js';
 import { openBytes } from './kyc-crypto.js';
-import { declaredDobReaderOf, documentReaderOf, parseReviewerReading, reviewerReadingMode, type DocumentReading } from './kyc-person-link.js';
+import { declaredDobReaderOf, declaredIdentityReaderOf, documentReaderOf, parseReviewerReading, reviewerReadingMode, type DocumentReading } from './kyc-person-link.js';
 import { parseAdminSubs } from './aa/bundler-keys.js';
 import type { CaseStatus } from './kyc-cases-pg.js';
 import { subjectLinkageOf } from './kyc-subject-link.js';
@@ -193,6 +194,9 @@ async function adjudicationOnePerson(
     reviewerReadingEnabled: reviewerReadingEnabled(),
     declaredDob: declaredDobReaderOf({ store, getDek }),
     ...(analyzer ? { readDocument: documentReaderOf({ store, getDek, analyzer, openBytes }) } : {}),
+    // KYC_POLICY=lenient: an unreadable document no longer refuses the approval (kyc-policy.ts).
+    policy: kycPolicyOrStrict(process.env).name,
+    declaredIdentity: declaredIdentityReaderOf({ store, getDek }),
   };
 }
 
