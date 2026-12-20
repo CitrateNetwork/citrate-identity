@@ -416,3 +416,59 @@ describe('one builder, one transport constructor', () => {
     }
   });
 });
+
+/**
+ * MEMBER-TOKEN-064 E-7: the margins fit the sponsor's per-op cap. The vectors are citrate-core's
+ * `clamp_to_op_cap` tests (pq_member_account_tests.rs), so the two builders cannot drift.
+ */
+describe('margins within the sponsor per-op cap (citrate-core clamp_to_op_cap)', () => {
+  const PM = 200_000n;
+  const clamp = async (verification: bigint, call: bigint, preVerification: bigint, paymasterGas: bigint, callDataGas: bigint) => {
+    const { clampToOpCap } = await import('../../src/sbt/sponsored-op.js');
+    const r = clampToOpCap({ verification, call, preVerification, paymasterGas, callDataGas });
+    return [r.verificationGasLimit, r.callGasLimit, r.preVerificationGas];
+  };
+
+  it('the cap is 28,000,000 and the intrinsic calldata gas is 21,000 + 4 per zero + 16 per other byte', async () => {
+    const { MAX_OP_GAS, intrinsicGas } = await import('../../src/sbt/sponsored-op.js');
+    expect(MAX_OP_GAS).toBe(28_000_000n);
+    expect(intrinsicGas('0x000100ff')).toBe(21_000n + 4n + 16n + 4n + 16n);
+  });
+
+  it('estimates under the cap keep their full margins (the limits a small op always had)', async () => {
+    expect(await clamp(2_000_000n, 7_000_000n, 10_200_000n, PM, 0n)).toEqual([2_600_000n, 8_400_000n, 11_220_000n]);
+    expect(await clamp(1_000n, 10_000n, 100n, 0n, 0n)).toEqual([1_300n, 12_000n, 110n]);
+    expect(await clamp(1_000_000n, 100_000n, 60_000n, PM, 22_000n)).toEqual([1_300_000n, 120_000n, 66_000n]);
+  });
+
+  it('a mint-sized estimate is clamped to the whole cap, never below the estimate', async () => {
+    const [v, c, p] = await clamp(2_500_000n, 10_500_000n, 11_000_000n, PM, 0n);
+    expect([v, c, p]).toEqual([3_100_000n, 12_600_000n, 12_100_000n]);
+    expect(v! + c! + p! + PM).toBe(28_000_000n);
+  });
+
+  it('verification keeps its 100,000 headroom first; exactly at the cap is sendable, one gas more is refused', async () => {
+    const { OpOverGasCap } = await import('../../src/sbt/sponsored-op.js');
+    expect(await clamp(2_000_000n, 12_850_000n, 12_800_000n, PM, 0n)).toEqual([2_100_000n, 12_850_000n, 12_850_000n]);
+    expect(await clamp(2_000_000n, 12_900_000n, 12_800_000n, PM, 0n)).toEqual([2_100_000n, 12_900_000n, 12_800_000n]);
+    await expect(clamp(2_000_000n, 12_900_001n, 12_800_000n, PM, 0n)).rejects.toBeInstanceOf(OpOverGasCap);
+    await expect(clamp(3_000_000n, 13_000_000n, 11_500_000n, 600_000n, 0n)).rejects.toThrow(/28200000/);
+  });
+
+  it('the call declares its figure less the calldata cost that pre-verification already pays', async () => {
+    const [v, c, p] = await clamp(3_000_000n, 13_000_000n, 11_500_000n, 600_000n, 9_000_000n);
+    expect([v, c, p]).toEqual([3_100_000n, 11_650_000n, 12_650_000n]);
+  });
+
+  it("E-7 (E2E-PROOF-064): the relayed mint's estimate, 52.4M with bare margins, now fits the cap", async () => {
+    // The run's bundler figures: call 29,795,730; pre-verification 10,275,112; verification
+    // 3,158,695; paymaster 1,250,000. The call figure holds the proof's calldata cost
+    // (about 17.6M here, as Core's own mint of the same proof showed: call 12,056,410).
+    const est = { v: 3_158_695n, c: 29_795_730n, p: 10_275_112n, pm: 1_250_000n, cd: 17_700_000n };
+    const [v, c, p] = await clamp(est.v, est.c, est.p, est.pm, est.cd);
+    expect(v! + c! + p! + est.pm).toBeLessThanOrEqual(28_000_000n);
+    expect(c).toBeGreaterThanOrEqual(est.c - est.cd);
+    expect(p).toBeGreaterThanOrEqual(est.p);
+    expect(v).toBeGreaterThanOrEqual(est.v + 100_000n);
+  });
+});
