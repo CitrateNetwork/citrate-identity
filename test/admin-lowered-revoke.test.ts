@@ -1,7 +1,9 @@
 /**
- * MEMBER-TOKEN-064 (lead decision 2026-12-20): a refund or chargeback revokes the member token.
- * core-membership lowers the member with POST /admin/entitlements {sub, tier: 'public'}; the
- * route then calls `onLowered`, which server.ts points at the STARK attestor's leaf revoke.
+ * MEMBER-TOKEN-064 (owner decision 2026-12-20): the member token leaf is revoked ONLY when the
+ * money was returned. core-membership lowers the member with POST /admin/entitlements
+ * {sub, tier: 'public', reason}; the route calls `onLowered(sub, reason)`, which server.ts points
+ * at revokeMemberTokenOnLowered (refund, chargeback, sla_refund revoke; cancellation, expiry and
+ * no reason keep the leaf).
  * Real route code; the entitlement store records SQL in memory (TEST ONLY, Rule 1).
  */
 import { createServer, type Server } from 'node:http';
@@ -18,7 +20,7 @@ type Mw = (ctx: { method: string; path: string; req: unknown; res: unknown }, ne
 
 let server: Server;
 let baseUrl: string;
-let lowered: string[];
+let lowered: [string, string | null][];
 let fail: boolean;
 
 const pool: PgLike = { query: async () => ({ rows: [] }) };
@@ -29,9 +31,9 @@ beforeAll(async () => {
   const fake = { use: (fn: Mw) => void (mw = fn) } as unknown as Provider;
   mountAdminEntitlementsRoute(fake, {
     adminSecret: SECRET,
-    onLowered: async (sub) => {
+    onLowered: async (sub, reason) => {
       if (fail) throw new Error('stark attestor starting');
-      lowered.push(sub);
+      lowered.push([sub, reason]);
     },
   });
   server = createServer((req, res) => {
@@ -60,10 +62,19 @@ const post = (body: unknown) =>
   });
 
 describe('POST /admin/entitlements lowers a member: the member token is revoked', () => {
-  it('a public grant for a sub calls onLowered once, after the grant', async () => {
-    const r = await post({ sub: 'member-1', tier: 'public' });
-    expect(r.status).toBe(200);
-    expect(lowered).toEqual(['member-1']);
+  it('a public grant for a sub calls onLowered once with its reason (null when absent)', async () => {
+    expect((await post({ sub: 'member-1', tier: 'public', reason: 'refund' })).status).toBe(200);
+    expect((await post({ sub: 'member-1b', tier: 'public' })).status).toBe(200);
+    expect(lowered).toEqual([
+      ['member-1', 'refund'],
+      ['member-1b', null],
+    ]);
+  });
+
+  it('an unknown reason, or a reason on a raise, is refused 400 before anything is written', async () => {
+    expect((await post({ sub: 'member-x', tier: 'public', reason: 'because' })).status).toBe(400);
+    expect((await post({ sub: 'member-x', tier: 'commercial.kyc', reason: 'refund' })).status).toBe(400);
+    expect(lowered).toEqual([]);
   });
 
   it('a raise, or a public grant keyed only by wallet or email, does not', async () => {
@@ -75,7 +86,7 @@ describe('POST /admin/entitlements lowers a member: the member token is revoked'
 
   it('a revoke that cannot be recorded answers 503 so core-membership retries', async () => {
     fail = true;
-    const r = await post({ sub: 'member-3', tier: 'public' });
+    const r = await post({ sub: 'member-3', tier: 'public', reason: 'chargeback' });
     expect(r.status).toBe(503);
     expect(await r.json()).toMatchObject({ error: 'member_token_revoke_pending' });
   });
@@ -85,18 +96,30 @@ describe('revokeMemberTokenOnLowered', () => {
   const svc = (calls: string[]) =>
     ({ revokeForSub: async (sub: string) => (calls.push(sub), 'revoked' as const) }) as unknown as NonNullable<StarkBootState['service']>;
 
-  it('attestor off: nothing to revoke, no error', async () => {
-    await expect(revokeMemberTokenOnLowered({ starting: false }, 'a')).resolves.toBeUndefined();
-  });
-
-  it('attestor on but starting, or its boot refused: throws (never drops the revoke)', async () => {
-    await expect(revokeMemberTokenOnLowered({ starting: true, enabled: true }, 'a')).rejects.toThrow(/starting/);
-    await expect(revokeMemberTokenOnLowered({ starting: false, enabled: true }, 'a')).rejects.toThrow(/not running/);
-  });
-
-  it('attestor up: revokes the sub', async () => {
+  it('money returned (refund, chargeback, sla_refund) revokes the leaf', async () => {
     const calls: string[] = [];
-    await revokeMemberTokenOnLowered({ starting: false, enabled: true, service: svc(calls) }, 'member-9');
-    expect(calls).toEqual(['member-9']);
+    for (const reason of ['refund', 'chargeback', 'sla_refund']) {
+      await revokeMemberTokenOnLowered({ starting: false, enabled: true, service: svc(calls) }, `m-${reason}`, reason);
+    }
+    expect(calls).toEqual(['m-refund', 'm-chargeback', 'm-sla_refund']);
+  });
+
+  it('cancellation, expiry or no reason keeps the leaf (the token lapses and re-proves on it after a new payment)', async () => {
+    const calls: string[] = [];
+    for (const reason of ['cancellation', 'expiry', null]) {
+      await revokeMemberTokenOnLowered({ starting: false, enabled: true, service: svc(calls) }, 'm', reason);
+    }
+    // Not even a starting attestor makes these fail: there is nothing to revoke.
+    await expect(revokeMemberTokenOnLowered({ starting: true, enabled: true }, 'm', 'expiry')).resolves.toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it('attestor off: nothing to revoke, no error', async () => {
+    await expect(revokeMemberTokenOnLowered({ starting: false }, 'a', 'refund')).resolves.toBeUndefined();
+  });
+
+  it('attestor on but starting, or its boot refused: throws for a money-returned reason (never drops the revoke)', async () => {
+    await expect(revokeMemberTokenOnLowered({ starting: true, enabled: true }, 'a', 'refund')).rejects.toThrow(/starting/);
+    await expect(revokeMemberTokenOnLowered({ starting: false, enabled: true }, 'a', 'chargeback')).rejects.toThrow(/not running/);
   });
 });

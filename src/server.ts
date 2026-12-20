@@ -651,12 +651,12 @@ export async function createProvider(
 
   // AUTHSPINE S1-WP4: admin entitlement grant API (service-guarded; fail-closed
   // when ENTITLEMENTS_ADMIN_SECRET is unset). Grants/raises higher tiers + roles.
-  // MEMBER-TOKEN-064: a `public` grant for a sub (core-membership's refund or chargeback revoke)
-  // also revokes that member's token leaf. The STARK attestor mounts below; the hook reads its
-  // state at request time.
+  // MEMBER-TOKEN-064: a `public` grant for a sub whose reason says the money was returned
+  // (refund, chargeback, SLA refund) also revokes that member's token leaf. The STARK attestor
+  // mounts below; the hook reads its state at request time.
   let starkState: StarkBootState | undefined;
   mountAdminEntitlementsRoute(provider, {
-    onLowered: (sub) => revokeMemberTokenOnLowered(starkState ?? { starting: false }, sub),
+    onLowered: (sub, reason) => revokeMemberTokenOnLowered(starkState ?? { starting: false }, sub, reason),
   });
 
   // American Learning Federation enroll API (service-guarded; fail-closed when
