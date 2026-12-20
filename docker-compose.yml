@@ -105,6 +105,8 @@ services:
       # is refused at boot and is not passed), and the *_FILE paths point into the
       # read-only /etc/citrate-identity mount below.
       MEMBERSHIP_KYC_STATUS_SECRETS: ${MEMBERSHIP_KYC_STATUS_SECRETS:-}
+      # GET /membership/member-wallet callers (core-membership issuer); unset = endpoint off.
+      MEMBER_WALLET_LOOKUP_SECRETS: ${MEMBER_WALLET_LOOKUP_SECRETS:-}
       BUNDLER_KEY_ADMIN_SUBS: ${BUNDLER_KEY_ADMIN_SUBS:-}
       BUNDLER_REDIS_URL: ${BUNDLER_REDIS_URL:-}
       KYC_DEDUP_KEY_REF: ${KYC_DEDUP_KEY_REF:-}
