@@ -18,7 +18,10 @@ import {
   mountKycStatusRoute,
   mountKycReturnRoute,
 } from './kyc-routes.js';
-import { initKycProviderFromEnv } from './kyc-providers/index.js';
+import { getKycProvider, initKycProviderFromEnv } from './kyc-providers/index.js';
+import { InhouseKycProvider } from './kyc-providers/inhouse.js';
+import { deliverKycDecision } from './kyc-decision-delivery.js';
+import { redeliverMissingVerifiedClaims } from './kyc-claim-redeliver.js';
 import { mountVerifyRoutes } from './verify-routes.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
 import { reviewerReadingMode } from './kyc-person-link.js';
@@ -850,6 +853,7 @@ async function main(): Promise<void> {
     console.log(
       `citrate-identity listening on ${ISSUER_URL} — discovery at ${ISSUER_URL}/.well-known/openid-configuration`,
     );
+    void redeliverKycClaimsOnBoot();
   });
 
   // Clean shutdown: stop accepting connections, then close the shared Redis
@@ -873,6 +877,35 @@ async function main(): Promise<void> {
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
+}
+
+/**
+ * Lane TIER-064: once the listener is up, re-deliver verified decisions whose claim was never
+ * written (kyc-claim-redeliver.ts). In-house KYC only; `KYC_REDELIVER_ON_BOOT=off` skips it. Logs
+ * counts only. Never throws.
+ */
+async function redeliverKycClaimsOnBoot(): Promise<void> {
+  if ((process.env.KYC_REDELIVER_ON_BOOT ?? '').trim().toLowerCase() === 'off') return;
+  const p = getKycProvider();
+  const webhookSecret = process.env.KYC_INHOUSE_WEBHOOK_SECRET ?? '';
+  if (!(p instanceof InhouseKycProvider) || !webhookSecret) return;
+  try {
+    const sum = await redeliverMissingVerifiedClaims({
+      cases: p.caseStore,
+      claims: getKycStore(),
+      userExists: async (sub) => (await getUserStore().findById(sub)) !== undefined,
+      webhookSecret,
+      deliver: (signed) => deliverKycDecision(signed),
+    });
+    // eslint-disable-next-line no-console
+    console.log(
+      `[kyc] claim re-delivery: ${sum.candidates} current verified, ${sum.delivered} delivered, ${sum.failed} failed, ` +
+        `${sum.skippedHasClaim} already have a claim, ${sum.skippedNoAccount} without an account`,
+    );
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.warn(`[kyc] claim re-delivery skipped: ${(e as Error).message}`);
+  }
 }
 
 // Only auto-listen when run directly (tsx src/server.ts), not when imported by tests.

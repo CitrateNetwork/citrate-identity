@@ -190,6 +190,9 @@ tbody tr:last-child td { border-bottom:0; }
       }
       if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); b.disabled = false; return; }
       if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
+      // The decision is recorded on the case, but the member's verification claim is written only
+      // when the decision reaches /kyc/webhook. Say so when it did not, instead of looking done.
+      if (j.entitlementDelivered === false) alert('Decision recorded, but it was not delivered to the member account (the member status will not change yet). Approve again to retry, or check the service log.');
       load();
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
   });

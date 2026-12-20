@@ -677,6 +677,43 @@ export class KycCaseStore {
   }
 
   /**
+   * The member's latest DECIDED case (any status but `created` / `pending`), not tombstoned
+   * (lane TIER-064). An open case is a capture under way, not a decision, so it never hides an
+   * earlier verification from the membership gate (sbt/eligibility.ts) or from /kyc/start.
+   */
+  async getLatestDecidedCaseForUser(externalUserId: string): Promise<KycCase | undefined> {
+    const res = await this.pool.query(
+      `SELECT ${CASE_COLS} FROM kyc_cases
+       WHERE external_user_id = $1 AND tombstoned_at IS NULL AND status NOT IN ('created', 'pending')
+       ORDER BY created_at DESC LIMIT 1`,
+      [externalUserId],
+    );
+    const row = res.rows[0] as Record<string, unknown> | undefined;
+    return row ? rowToCase(row) : undefined;
+  }
+
+  /**
+   * One case per member: each member's latest decided case, when it is `verified`, not tombstoned
+   * and not expired at `now` (lane TIER-064, the claim re-delivery at boot). Ordered by member.
+   */
+  async listCurrentVerifiedCases(now: number): Promise<KycCase[]> {
+    const res = await this.pool.query(
+      `SELECT ${CASE_COLS} FROM kyc_cases
+       WHERE tombstoned_at IS NULL AND status NOT IN ('created', 'pending')
+       ORDER BY external_user_id, created_at DESC`,
+    );
+    const out: KycCase[] = [];
+    let last: string | undefined;
+    for (const row of res.rows as Record<string, unknown>[]) {
+      const c = rowToCase(row);
+      if (c.externalUserId === last) continue;
+      last = c.externalUserId;
+      if (c.status === 'verified' && (c.expiresAt === undefined || c.expiresAt > now)) out.push(c);
+    }
+    return out;
+  }
+
+  /**
    * Ids of every live credential: verified, not tombstoned, not expired at `now` (TOK1B X-2
    * re-screening). Ids only; the caller opens each case under its DEK.
    */

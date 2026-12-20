@@ -186,6 +186,12 @@ services:
       KYC_INFERENCE_URL: ${KYC_INFERENCE_URL:-}
       KYC_INFERENCE_TOKEN: ${KYC_INFERENCE_TOKEN:-}
       KYC_ADMIN_SUBS: ${KYC_ADMIN_SUBS:-}
+      # Where engine and admin decisions are delivered (src/kyc-decision-delivery.ts). Unset = this
+      # container on loopback (http://127.0.0.1:$PORT/kyc/webhook), which is what production needs:
+      # the container cannot reach its own public name. KYC_REDELIVER_ON_BOOT=off skips the boot
+      # re-delivery of verified decisions whose claim was never written (src/kyc-claim-redeliver.ts).
+      KYC_DECISION_DELIVERY_URL: ${KYC_DECISION_DELIVERY_URL:-}
+      KYC_REDELIVER_ON_BOOT: ${KYC_REDELIVER_ON_BOOT:-}
       # KYC confirmation email (same SMTP the landing/dataroom use). Unset → the
       # "you're verified" email is a logged no-op; verification itself still works.
       SMTP_HOST: ${SMTP_HOST:-}

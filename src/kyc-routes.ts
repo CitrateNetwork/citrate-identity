@@ -125,6 +125,11 @@ function refererReturn(req: IncomingMessage): string | undefined {
   }
 }
 
+/** This service's own /account page (where a member who is already verified is sent). */
+function accountPage(): string {
+  return `${(process.env.ISSUER_URL || 'https://auth.citrate.ai').replace(/\/+$/, '')}/account`;
+}
+
 /** Generic home when we can't tell where the user came from. */
 function defaultReturn(): string {
   return process.env.KYC_DEFAULT_RETURN || 'https://citrate.ai';
@@ -776,6 +781,19 @@ export function mountKycStartRoute(
         reason: 'KYC vendor name unavailable for SDK URL construction',
       });
       return;
+    }
+
+    // A member whose latest decided case is verified and current is not sent through a new
+    // capture (lane TIER-064). Opening one left an undecided case NEWER than the verification, and
+    // the membership gate reads the latest case (sbt/eligibility.ts), so the member looked
+    // unverified again and /account showed "In progress". They go back where they came from.
+    if (kycProvider instanceof InhouseKycProvider) {
+      const current = await kycProvider.caseStore.getLatestDecidedCaseForUser(accountId);
+      if (current && current.status === 'verified' && (current.expiresAt === undefined || current.expiresAt > Date.now())) {
+        ctx.res.writeHead(303, { location: returnTo ?? accountPage(), 'cache-control': 'no-store' });
+        ctx.res.end();
+        return;
+      }
     }
 
     try {
