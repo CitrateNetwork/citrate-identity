@@ -50,19 +50,14 @@ import { CAPTURE_COMPLETE, completeCapture, storeCapture, storeConsent, type Cap
 import { buildVerificationEngine } from './kyc-inference-client.js';
 import { getDedupGate } from './kyc-dedup-key-file.js';
 import { getSanctionsScreener } from './kyc-sanctions.js';
+import { deliverKycDecision } from './kyc-decision-delivery.js';
 
-/** POST a signed engine decision to the local /kyc/webhook — the entitlement path. */
+/**
+ * Deliver a signed engine decision to this service's /kyc/webhook (kyc-decision-delivery.ts).
+ * A failure is logged there; the case keeps its recorded decision.
+ */
 async function deliverDecision(signed: { body: Buffer; headers: Record<string, string> }): Promise<void> {
-  const issuer = (process.env.ISSUER_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
-  try {
-    await fetch(`${issuer}/kyc/webhook`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...signed.headers },
-      body: signed.body,
-    });
-  } catch {
-    /* fail-closed: case stays pending → manual review in the admin dashboard */
-  }
+  await deliverKycDecision(signed);
 }
 
 /** Max encrypted-artifact upload (a base64 ID/selfie image + envelope overhead). */

@@ -33,6 +33,7 @@ import { InhouseKycProvider } from './kyc-providers/inhouse.js';
 import { renderAdminKycUI } from './admin-kyc-ui.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DEV_DEFAULT_COOKIE_KEY, ISSUER_URL } from './config.js';
+import { deliverKycDecision } from './kyc-decision-delivery.js';
 import { getKycAuditLog } from './kyc-audit-pg.js';
 import { dedupGateMode, getDedupGate } from './kyc-dedup-key-file.js';
 import { kycPolicyOrStrict } from './kyc-policy.js';
@@ -200,19 +201,9 @@ async function adjudicationOnePerson(
   };
 }
 
-/** POST a signed decision to the local /kyc/webhook — the unchanged entitlement path. */
+/** Deliver a signed decision to this service's /kyc/webhook (kyc-decision-delivery.ts). */
 async function deliverDecision(signed: { body: Buffer; headers: Record<string, string> }): Promise<boolean> {
-  const issuer = (process.env.ISSUER_URL ?? 'http://localhost:3000').replace(/\/+$/, '');
-  try {
-    const r = await fetch(`${issuer}/kyc/webhook`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...signed.headers },
-      body: signed.body,
-    });
-    return r.ok;
-  } catch {
-    return false;
-  }
+  return (await deliverKycDecision(signed)).ok;
 }
 
 export function mountAdminKycRoutes(provider: Provider): void {
