@@ -357,6 +357,15 @@ export class KycCaseStore {
     return store;
   }
 
+  /**
+   * The database session this store reads and writes. For stores whose tables live in the same
+   * database (the verification move reads the member records next to the cases with it), so no
+   * caller reaches into this class's fields.
+   */
+  get database(): PgLike {
+    return this.pool;
+  }
+
   /** This store over another connection: the session of a {@link withCaseLock} transaction. */
   on(q: PgLike): KycCaseStore {
     return new KycCaseStore(q, this.limits);

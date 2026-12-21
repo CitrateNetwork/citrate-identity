@@ -26,6 +26,7 @@ import { adultCheck } from './kyc-adult.js';
 import type { DedupGate } from './kyc-dedup.js';
 import { linkCaseToPerson, type DocumentReading, type OnePersonOutcome } from './kyc-person-link.js';
 import { sameMember, sameSubject, type SubjectLinkage } from './kyc-subject-link.js';
+import type { PaidMembershipClient } from './sbt/paid-membership.js';
 
 /**
  * R2 verifier nit (PBA-L3a-006): a dual-control request (subpoena unlock or DSAR
@@ -547,21 +548,12 @@ export async function adjudicateCase(
     }
     // A case that is already verified keeps its dates: approving it again only binds its person.
     const alreadyVerified = verify && wasVerified;
-    if (!alreadyVerified) {
-      await s.setDecision(opts.caseId, {
-        decision: opts.decision,
-        screeningResult: c.screeningResult,
-        ...(verify
-          ? { verifiedAt: now, expiresAt: now + 365 * 864e5, retentionUntil: now + 365 * 864e5 }
-          : { retentionUntil: now + 365 * 864e5 }),
-      });
-    }
-    // The policy and assurance of a hand approval (kyc-policy.ts); a rejection records none.
-    const policyName = approvalAssurance(op, readingSource).policy;
-    const assurance = !verify ? 'none' : approvalAssurance(op, readingSource).assurance;
-    if (!alreadyVerified) await s.setAssurance(opts.caseId, { policy: policyName, assurance }, now);
-    // BIPA: destroy the biometric once a decision is recorded (D3.2).
-    const biometricsDestroyed = await s.destroyBiometricsForCase(opts.caseId, now);
+    const { policy: policyName, assurance, biometricsDestroyed } = await recordHandDecision(
+      s,
+      opts.caseId,
+      { decision: opts.decision, screeningResult: c.screeningResult, op, readingSource, alreadyVerified },
+      now,
+    );
     // Last write of the transaction: the audit row commits with the decision and the person.
     await a.record({
       actor: opts.actor,
@@ -624,6 +616,43 @@ function signedDecision(
     'utf8',
   );
   return { body, headers: { 'x-citrate-kyc-sig': createHmac('sha256', secret).update(body).digest('hex') } };
+}
+
+/**
+ * The writes that record a decision made by hand, shared by the approval and the verification
+ * move (Rule 9: one place for the dates and the assurance):
+ *   - unless the case is already verified (an approval that only binds its person keeps its
+ *     dates), the decision with its dates (verified: valid for a year; both: kept a year) and the
+ *     policy and assurance (kyc-policy.ts; a rejection records `none`);
+ *   - BIPA: the biometric is destroyed once a decision is recorded (D3.2).
+ * Run on the case lock's session.
+ */
+async function recordHandDecision(
+  s: KycCaseStore,
+  caseId: string,
+  d: {
+    decision: 'verified' | 'rejected';
+    screeningResult: KycCase['screeningResult'];
+    op: AdjudicationOnePerson | undefined;
+    readingSource: ReadingSource | undefined;
+    alreadyVerified: boolean;
+  },
+  now: number,
+): Promise<{ policy: string; assurance: string; biometricsDestroyed: number }> {
+  const verify = d.decision === 'verified';
+  const year = 365 * 864e5;
+  if (!d.alreadyVerified) {
+    await s.setDecision(caseId, {
+      decision: d.decision,
+      screeningResult: d.screeningResult,
+      ...(verify ? { verifiedAt: now, expiresAt: now + year, retentionUntil: now + year } : { retentionUntil: now + year }),
+    });
+  }
+  const a = approvalAssurance(d.op, d.readingSource);
+  const assurance = verify ? a.assurance : 'none';
+  if (!d.alreadyVerified) await s.setAssurance(caseId, { policy: a.policy, assurance }, now);
+  const biometricsDestroyed = await s.destroyBiometricsForCase(caseId, now);
+  return { policy: a.policy, assurance, biometricsDestroyed };
 }
 
 /** The policy and assurance recorded with a hand approval (kyc-policy.ts). */
@@ -803,6 +832,12 @@ export type MoveRefusal =
   | 'target_not_duplicate_person'
   /** The target case's own document readings do not lead to the old account's person. */
   | 'target_not_same_person'
+  /**
+   * The target's document could not be read by the analyzer. A move takes a verification away
+   * from another account, so it rests only on an authentic reading of the target's document,
+   * never on a typed name and date of birth (the lenient fallback) alone.
+   */
+  | 'move_requires_document_reading'
   | 'case_busy_try_again'
   | AdjudicationRefusal;
 
@@ -815,7 +850,19 @@ export interface OldAccountMember {
 }
 
 /**
+ * Paid membership (core-membership, keyed per account) of both accounts, read at the move and
+ * reported, never moved. `not_configured` when this service has no paid-status check.
+ */
+export interface MovePaidMembership {
+  oldAccount: 'paid' | 'not_paid' | 'unavailable' | 'not_configured';
+  newAccount: 'paid' | 'not_paid' | 'unavailable' | 'not_configured';
+}
+
+/**
  * Follow-up notes a move reports for the old account's member records. Codes only.
+ *   - `paid_membership_not_moved`: the old account has paid membership and the new one does not;
+ *     paid membership is per account and a move does not carry it over.
+ *   - `paid_membership_unreadable`: the paid status of an account could not be read.
  *   - `registration_handed_over`: the old account's STARK member registration row was handed
  *     over (stark-commitment-store.ts handOverForMove): the new account registers a fresh
  *     commitment.
@@ -837,7 +884,9 @@ export type MoveFollowUp =
   | 'new_account_registration_held_by_old_account'
   | 'old_account_token_mint_on_record'
   | 'new_account_token_mint_held_by_old_account'
-  | 'old_account_member_records_unreadable';
+  | 'old_account_member_records_unreadable'
+  | 'paid_membership_not_moved'
+  | 'paid_membership_unreadable';
 
 export type MoveResult =
   | {
@@ -852,20 +901,39 @@ export type MoveResult =
       oldAccountMember: OldAccountMember;
       /** The old account's STARK registration hand-over (KYC-MOVE-065 option a). */
       registrationHandover: RegistrationHandover;
+      paidMembership: MovePaidMembership;
       followUp: MoveFollowUp[];
       /** For the entitlement path (/kyc/webhook): the new account verified, the old one not. */
       signedWebhooks: SignedDecision[];
     }
+  | MovePreview
   | { ok: false; error: MoveRefusal };
+
+/**
+ * What a move WOULD rest on, shown to the super admin before the confirm (`preview: true`): every
+ * check before the move's unit has passed. Nothing is written, nothing is audited, the rate limit
+ * is not used. The unit re-checks all of it under the lock.
+ */
+export interface MovePreview {
+  ok: true;
+  preview: true;
+  fromSub: string;
+  toSub: string;
+  fromCaseId: string;
+  toCaseId: string;
+  readingSource: ReadingSource;
+  policy: string;
+  assurance: string;
+  oldAccountMember: OldAccountMember;
+  paidMembership: MovePaidMembership;
+}
 
 /**
  * The old account's member records, read with the stores that own them (no schema is created;
  * a store that cannot be read reports `unknown`). Read before the move's unit and outside it, so
  * a missing table never aborts the transaction. Never returns a commitment, a person id or a tag.
  */
-async function readOldAccountMember(store: KycCaseStore, sub: string): Promise<OldAccountMember> {
-  // The case store's own pool (the same narrow access listCases uses): one database.
-  const pool = (store as unknown as { ['pool']: PgLike }).pool;
+async function readOldAccountMember(pool: PgLike, sub: string): Promise<OldAccountMember> {
   let registration: OldAccountMember['registration'];
   try {
     const row = await new PgStarkCommitmentStore(pool).getBySub(sub);
@@ -890,8 +958,24 @@ export interface RegistrationHandover {
   pendingRevokes: number;
 }
 
-function followUpOf(m: OldAccountMember, h: RegistrationHandover): MoveFollowUp[] {
+/** Both accounts' paid status; a check that throws or answers otherwise is `unavailable`. */
+async function readPaidMembership(client: PaidMembershipClient | null | undefined, fromSub: string, toSub: string): Promise<MovePaidMembership> {
+  if (!client) return { oldAccount: 'not_configured', newAccount: 'not_configured' };
+  const one = async (sub: string): Promise<MovePaidMembership['oldAccount']> => {
+    try {
+      const v = await client.check(sub);
+      return v === 'paid' || v === 'not_paid' ? v : 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
+  };
+  return { oldAccount: await one(fromSub), newAccount: await one(toSub) };
+}
+
+function followUpOf(m: OldAccountMember, h: RegistrationHandover, paid: MovePaidMembership): MoveFollowUp[] {
   const out: MoveFollowUp[] = [];
+  if (paid.oldAccount === 'paid' && paid.newAccount !== 'paid') out.push('paid_membership_not_moved');
+  if (paid.oldAccount === 'unavailable' || paid.newAccount === 'unavailable') out.push('paid_membership_unreadable');
   if (h.handedOver) {
     out.push('registration_handed_over');
     if (h.pendingRevokes > 0) out.push('old_account_leaf_revoke_pending_confirm');
@@ -946,11 +1030,17 @@ function heldAsDuplicatePerson(rows: Awaited<ReturnType<KycAuditLog['list']>>): 
  *   - the membership gate (sbt/eligibility.ts checkKycPerson, read by the STARK registration,
  *     the attestor mint, the standing and the paid paths) then refuses the old account and
  *     passes the new one;
+ *   - the target must be bound from the analyzer's authentic reading of its document
+ *     (`move_requires_document_reading` otherwise, before anything is written): a typed name and
+ *     date of birth alone (the lenient fallback) never moves a verification between accounts;
  *   - nothing is sent on chain. In the same unit the old account's STARK registration row is
  *     handed over (option a, owner 2026-12-21): the row leaves, so the new account registers a
  *     fresh commitment, and the old leaf's revoke is HELD (`registrationHandover`,
  *     `old_account_leaf_revoke_pending_confirm`) until a super admin confirms it
  *     ({@link confirmMoveRevoke}). The token mint row is read and reported, not changed;
+ *   - both accounts' paid membership is read and reported (`paidMembership`), not moved;
+ *   - `preview: true` runs every check before the unit and answers what the move would rest on
+ *     ({@link MovePreview}): nothing written or audited, the rate limit not used;
  *   - idempotent: a repeat of a move already made writes nothing and returns the same result
  *     (`alreadyMoved`). A refusal for an existing target case is audited (code only).
  * Never logs. The audit rows carry subjects, case ids, the reason and codes; never a person id,
@@ -972,23 +1062,28 @@ export async function moveVerificationToAccount(
     onePerson: AdjudicationOnePerson;
     linkage?: SubjectLinkage;
     limiter?: { hit(key: string, limit: number, windowMs: number): Promise<boolean> };
+    /** Paid-status check (core-membership); null or absent reports `not_configured`. */
+    paid?: PaidMembershipClient | null;
+    /** Answer what the move would rest on; write nothing (see {@link MovePreview}). */
+    preview?: boolean;
     now?: number;
   },
 ): Promise<MoveResult> {
-  if (opts.limiter && !(await opts.limiter.hit(`kyc-move:${opts.actor}`, MOVE_RATE_LIMIT, MOVE_RATE_WINDOW_MS))) {
+  const preview = opts.preview === true;
+  if (!preview && opts.limiter && !(await opts.limiter.hit(`kyc-move:${opts.actor}`, MOVE_RATE_LIMIT, MOVE_RATE_WINDOW_MS))) {
     return { ok: false, error: 'rate_limited' };
   }
   const c0 = await store.getCase(opts.toCaseId);
   if (!c0) return { ok: false, error: 'case_not_found' };
   if (c0.tombstonedAt) return { ok: false, error: 'case_tombstoned' };
   const refused = async (error: MoveRefusal): Promise<{ ok: false; error: MoveRefusal }> => {
-    // PII-free: the refusal code only.
-    await audit.record({ actor: opts.actor, action: 'kyc.person.move.refused', caseId: opts.toCaseId, detail: { error } });
+    // PII-free: the refusal code only. A preview writes nothing.
+    if (!preview) await audit.record({ actor: opts.actor, action: 'kyc.person.move.refused', caseId: opts.toCaseId, detail: { error } });
     return { ok: false, error };
   };
   if (!opts.superAdmins.some((s) => sameSubject(s, opts.actor))) return refused('super_admin_required');
   const reason = (opts.reason ?? '').trim();
-  if (reason.length < MOVE_REASON_MIN || reason.length > MOVE_REASON_MAX) return refused('reason_required');
+  if (!preview && (reason.length < MOVE_REASON_MIN || reason.length > MOVE_REASON_MAX)) return refused('reason_required');
   const fromSub = opts.fromSub.trim();
   const toSub = c0.externalUserId;
   if (opts.toSub !== undefined && !sameSubject(opts.toSub, toSub)) return refused('target_case_not_owned_by_to_sub');
@@ -1030,6 +1125,7 @@ export async function moveVerificationToAccount(
       readingSource: d['readingSource'] as ReadingSource,
       oldAccountMember: d['oldAccountMember'] as OldAccountMember,
       registrationHandover: (d['registrationHandover'] as RegistrationHandover | undefined) ?? { handedOver: false, pendingRevokes: 0 },
+      paidMembership: (d['paidMembership'] as MovePaidMembership | undefined) ?? { oldAccount: 'not_configured', newAccount: 'not_configured' },
       followUp: (d['followUp'] as MoveFollowUp[] | undefined) ?? [],
       signedWebhooks: webhooks(fromCaseId, verifiedAt),
     };
@@ -1046,11 +1142,18 @@ export async function moveVerificationToAccount(
   if (!op.gate) return refused('one_person_gate_unavailable');
   const gate = op.gate;
   const prepared = await prepareReading(opts.toCaseId, op);
-  const oldAccountMember = await readOldAccountMember(store, fromSub);
+  // Only an authentic reading of the target's document moves a verification (re-checked below).
+  if (!usable(prepared.analyzer)) return refused('move_requires_document_reading');
+  const oldAccountMember = await readOldAccountMember(store.database, fromSub);
+  const paidMembership = await readPaidMembership(opts.paid, fromSub, toSub);
+  if (preview) {
+    const { policy, assurance } = approvalAssurance(op, 'analyzer');
+    return { ok: true, preview: true, fromSub, toSub, fromCaseId, toCaseId: opts.toCaseId, readingSource: 'analyzer', policy, assurance, oldAccountMember, paidMembership };
+  }
   // The hand-over runs inside the unit; its table must exist before (a failed statement would
   // abort the transaction). Only when the old account's registration could be read.
   const starkReadable = oldAccountMember.registration === 'active' || oldAccountMember.registration === 'revoked';
-  if (starkReadable) await new PgStarkCommitmentStore((store as unknown as { ['pool']: PgLike }).pool).ensureHandoverSchema();
+  if (starkReadable) await new PgStarkCommitmentStore(store.database).ensureHandoverSchema();
   const now = opts.now ?? Date.now();
 
   type Done =
@@ -1092,6 +1195,7 @@ export async function moveVerificationToAccount(
     const r = await bindLocked(s, a, g, c.caseId, op, prepared, now, undefined, true);
     if (!r.ok) return stop(r.error.startsWith('one_person_check_refused:') ? 'target_not_same_person' : r.error);
     if (r.outcome !== 'already-bound') return stop('target_not_same_person');
+    if (r.readingSource !== 'analyzer') return stop('move_requires_document_reading');
 
     // The old verification stops counting; the record, its retention and any legal hold stay.
     await s.setStatus(f.caseId, 'revoked');
@@ -1100,18 +1204,14 @@ export async function moveVerificationToAccount(
     const registrationHandover: RegistrationHandover = starkReadable
       ? await new PgStarkCommitmentStore(q).handOverForMove(binding.personId, fromSub, { fromCaseId: f.caseId, toCaseId: c.caseId, toSub }, now)
       : { handedOver: false, pendingRevokes: 0 };
-    const followUp = followUpOf(oldAccountMember, registrationHandover);
-    // The target is recorded as an approval records it.
-    const { policy, assurance } = approvalAssurance(op, r.readingSource);
-    await s.setDecision(c.caseId, {
-      decision: 'verified',
-      screeningResult: c.screeningResult,
-      verifiedAt: now,
-      expiresAt: now + 365 * 864e5,
-      retentionUntil: now + 365 * 864e5,
-    });
-    await s.setAssurance(c.caseId, { policy, assurance }, now);
-    const biometricsDestroyed = await s.destroyBiometricsForCase(c.caseId, now);
+    const followUp = followUpOf(oldAccountMember, registrationHandover, paidMembership);
+    // The target is recorded as an approval records it (the same write block).
+    const { policy, assurance, biometricsDestroyed } = await recordHandDecision(
+      s,
+      c.caseId,
+      { decision: 'verified', screeningResult: c.screeningResult, op, readingSource: r.readingSource, alreadyVerified: false },
+      now,
+    );
     const detail = {
       fromSub,
       toSub,
@@ -1125,6 +1225,7 @@ export async function moveVerificationToAccount(
       selfMove,
       oldAccountMember,
       registrationHandover,
+      paidMembership,
       followUp,
       biometricsDestroyed,
     };
@@ -1154,6 +1255,7 @@ export async function moveVerificationToAccount(
     readingSource: done.readingSource,
     oldAccountMember,
     registrationHandover: done.registrationHandover,
+    paidMembership,
     followUp: done.followUp,
     signedWebhooks: webhooks(fromCaseId, now),
   };

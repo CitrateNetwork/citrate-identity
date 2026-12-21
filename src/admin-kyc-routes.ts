@@ -17,7 +17,8 @@
  *   POST /reopen                   {caseId, reason} take a case an admin rejected by hand back to
  *                                  capture (never an approval; audited `case.reopen`). The engine's
  *                                  automatic rejection and a screening hit are refused.
- *   POST /move-person              {fromSub, toCaseId, reason, toSub?} SUPER ADMIN ONLY
+ *   POST /move-person              {fromSub, toCaseId, reason, toSub?, preview?} SUPER ADMIN ONLY
+ *                                  (`preview: true`: what the move would rest on, nothing written)
  *                                  (KYC_SUPER_ADMIN_SUBS; unset refuses everyone): move a member's
  *                                  verification from their old account to the new account's case
  *                                  that the one-person rule holds as a duplicate (KYC-MOVE-065,
@@ -58,6 +59,7 @@ import { subjectLinkageOf } from './kyc-subject-link.js';
 import { getWalletRegistry } from './identity-registry.js';
 import { getUserStore } from './auth/stores.js';
 import { InMemoryRateLimiter } from './auth/rate-limit.js';
+import { paidMembershipFromEnv, type PaidMembershipClient } from './sbt/paid-membership.js';
 import {
   adjudicateCase,
   type AdjudicationOnePerson,
@@ -212,7 +214,38 @@ const MOVE_REFUSAL_STATUS: Record<string, number> = {
   self_move_refused: 403,
   case_busy_try_again: 409,
   rate_limited: 429,
+  // A dependency (the subject-link registry) failed; nothing was changed.
+  self_move_check_unavailable: 503,
 };
+
+/** The HTTP status of a move refusal (400 unless listed). */
+export function moveRefusalStatus(code: string): number {
+  return MOVE_REFUSAL_STATUS[code] ?? 400;
+}
+
+/**
+ * Deliver a move's two decision notices to /kyc/webhook, in order: the new account verified,
+ * then the old account not verified. Reports each delivery; a failed one is repaired by
+ * repeating the move (a repeat re-sends both, and the webhook reports the stored state).
+ */
+export async function deliverMoveDecisions(
+  hooks: readonly { body: Buffer; headers: Record<string, string> }[],
+  deliver: (signed: { body: Buffer; headers: Record<string, string> }) => Promise<boolean> = deliverDecision,
+): Promise<{ newAccount: boolean; oldAccount: boolean }> {
+  const [toHook, fromHook] = hooks;
+  const newAccount = toHook ? await deliver(toHook) : false;
+  const oldAccount = fromHook ? await deliver(fromHook) : false;
+  return { newAccount, oldAccount };
+}
+
+/** The paid-status check for the move's report; a half-set or malformed config reports `not_configured`. */
+function movePaidClient(): PaidMembershipClient | null {
+  try {
+    return paidMembershipFromEnv(process.env);
+  } catch {
+    return null;
+  }
+}
 
 const CONFIRM_REVOKE_STATUS: Record<string, number> = {
   case_not_found: 404,
@@ -507,7 +540,9 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
         const toCaseId = str(body['toCaseId']);
         const reason = str(body['reason']);
         const toSub = str(body['toSub']);
-        if (!fromSub || !toCaseId || !reason) return sendJson(ctx.res, 400, { ok: false, error: 'fromSub_toCaseId_reason_required' });
+        // A preview (shown before the confirm) needs no reason and writes nothing.
+        const preview = body['preview'] === true;
+        if (!fromSub || !toCaseId || (!reason && !preview)) return sendJson(ctx.res, 400, { ok: false, error: 'fromSub_toCaseId_reason_required' });
         const linkage = subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() });
         const r = await moveVerificationToAccount(store, audit, {
           actor,
@@ -516,21 +551,27 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
           fromSub,
           toCaseId,
           ...(toSub ? { toSub } : {}),
-          reason,
+          reason: reason ?? '',
           webhookSecret,
           onePerson: await adjudicationOnePerson(undefined, store, getDek),
           linkage,
           limiter: moveLimiter,
+          paid: movePaidClient(),
+          preview,
         });
-        if (!r.ok) return sendJson(ctx.res, MOVE_REFUSAL_STATUS[r.error] ?? 400, r);
+        if (!r.ok) return sendJson(ctx.res, moveRefusalStatus(r.error), r);
+        if ('preview' in r) return sendJson(ctx.res, 200, r);
+        if (preview) {
+          // A preview of a move already made: its result, nothing delivered.
+          const { signedWebhooks: _unsent, ...made } = r;
+          return sendJson(ctx.res, 200, made);
+        }
         // Both decisions go to the unchanged /kyc/webhook entitlement path: the new account's
         // verified claim, and the old account's claim recorded as not verified. A repeat re-sends
         // them (the webhook reports the stored state, so a repeat changes nothing).
-        const [toHook, fromHook] = r.signedWebhooks;
-        const toDelivered = toHook ? await deliverDecision(toHook) : false;
-        const fromDelivered = fromHook ? await deliverDecision(fromHook) : false;
+        const entitlementDelivered = await deliverMoveDecisions(r.signedWebhooks);
         const { signedWebhooks: _hooks, ...result } = r;
-        return sendJson(ctx.res, 200, { ...result, entitlementDelivered: { newAccount: toDelivered, oldAccount: fromDelivered } });
+        return sendJson(ctx.res, 200, { ...result, entitlementDelivered });
       }
       if (
         ctx.path === '/admin/kyc/unlock/request' ||
