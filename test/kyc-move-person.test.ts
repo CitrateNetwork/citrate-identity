@@ -153,7 +153,7 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     expect(await memberGate('sub-old')).toEqual({ ok: false, code: 'kyc_not_verified' });
     expect(await memberGate('sub-new')).toMatchObject({ ok: true, personId });
     // Both decisions go to the entitlement path: the new account verified, the old one not.
-    expect(r.ok && r.signedWebhooks.map((w) => JSON.parse(w.body.toString()).kind)).toEqual(['verified', 'rejected']);
+    expect(r.ok && 'signedWebhooks' in r && r.signedWebhooks.map((w) => JSON.parse(w.body.toString()).kind)).toEqual(['verified', 'rejected']);
   });
 
   it('writes one audit row per case (kyc.person.move) with actor, subs, case ids and reason, no PII, and the chain verifies', async () => {
@@ -356,29 +356,6 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     const r = await move(newId);
     expect(r).toMatchObject({ ok: true, oldAccountMember: { registration: 'unknown', tokenMint: 'unknown' } });
   });
-});
-
-describe('super-admin configuration (KYC-MOVE-065)', () => {
-  it('KYC_SUPER_ADMIN_SUBS parses like KYC_ADMIN_SUBS and is empty when unset', () => {
-    expect(superAdminSubs({})).toEqual([]);
-    expect(superAdminSubs({ KYC_SUPER_ADMIN_SUBS: ' a , ,b ' })).toEqual(['a', 'b']);
-  });
-  it('KYC_SUPER_ADMIN_SELF_MOVE is off unless exactly "on"; a malformed value is off', () => {
-    expect(superAdminSelfMoveEnabled({})).toBe(false);
-    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: 'off' })).toBe(false);
-    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: ' ON ' })).toBe(true);
-    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: 'yes' })).toBe(false);
-  });
-  it('the console offers the move only to a super admin, with a confirm step and a reason', () => {
-    expect(renderAdminKycUI('tok')).toContain('const SUPER_ADMIN = false;');
-    const html = renderAdminKycUI('tok', { superAdmin: true });
-    expect(html).toContain('const SUPER_ADMIN = true;');
-    expect(html).toContain('/admin/kyc/move-person');
-    expect(html).toContain('confirm(');
-    for (const code of ['super_admin_required', 'self_move_refused', 'target_not_duplicate_person', 'target_not_same_person', 'rate_limited']) {
-      expect(html).toContain(code);
-    }
-  });
 
   describe('review REV-065 hardening', () => {
     /** The new account's typed name and date of birth match the old account's document (the lenient fallback). */
@@ -466,7 +443,7 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
       const a = await duplicateNew('sub-new');
       const r = await move(a, { paid: { check: async () => 'unavailable' as const } });
       expect(r).toMatchObject({ ok: true, paidMembership: { oldAccount: 'unavailable', newAccount: 'unavailable' }, followUp: expect.arrayContaining(['paid_membership_unreadable']) });
-      expect(r.ok && r.followUp).not.toContain('paid_membership_not_moved');
+      expect(r.ok && 'followUp' in r && r.followUp).not.toContain('paid_membership_not_moved');
       await verifiedOld('sub-old-2', BOB);
       const b = await pendingCase('sub-new-2', { ...BOB }, { person: 'refused', personReason: 'duplicate-person' });
       const r2 = await move(b, { fromSub: 'sub-old-2' });
@@ -477,7 +454,7 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
       await verifiedOld();
       const newId = await duplicateNew();
       const r = await move(newId);
-      if (!r.ok) throw new Error('move refused');
+      if (!r.ok || !('signedWebhooks' in r)) throw new Error('move refused');
       const sent: string[] = [];
       const deliver = (fail: 'verified' | 'rejected' | null) => async (w: { body: Buffer }) => {
         const kind = JSON.parse(w.body.toString()).kind as string;
@@ -490,7 +467,7 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
       expect(sent).toEqual(['verified', 'rejected', 'verified', 'rejected', 'verified', 'rejected']);
       // The resend path: repeating the move answers alreadyMoved with both notices again.
       const again = await move(newId);
-      expect(again.ok && again.alreadyMoved && again.signedWebhooks.map((w) => JSON.parse(w.body.toString()).kind)).toEqual(['verified', 'rejected']);
+      expect(again.ok && 'signedWebhooks' in again && again.alreadyMoved && again.signedWebhooks.map((w) => JSON.parse(w.body.toString()).kind)).toEqual(['verified', 'rejected']);
       expect(await deliverMoveDecisions([], deliver(null))).toEqual({ newAccount: false, oldAccount: false });
     });
 
@@ -519,4 +496,28 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
       expect(html).toContain('paid_membership_not_moved');
     });
   });
+});
+
+describe('super-admin configuration (KYC-MOVE-065)', () => {
+  it('KYC_SUPER_ADMIN_SUBS parses like KYC_ADMIN_SUBS and is empty when unset', () => {
+    expect(superAdminSubs({})).toEqual([]);
+    expect(superAdminSubs({ KYC_SUPER_ADMIN_SUBS: ' a , ,b ' })).toEqual(['a', 'b']);
+  });
+  it('KYC_SUPER_ADMIN_SELF_MOVE is off unless exactly "on"; a malformed value is off', () => {
+    expect(superAdminSelfMoveEnabled({})).toBe(false);
+    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: 'off' })).toBe(false);
+    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: ' ON ' })).toBe(true);
+    expect(superAdminSelfMoveEnabled({ KYC_SUPER_ADMIN_SELF_MOVE: 'yes' })).toBe(false);
+  });
+  it('the console offers the move only to a super admin, with a confirm step and a reason', () => {
+    expect(renderAdminKycUI('tok')).toContain('const SUPER_ADMIN = false;');
+    const html = renderAdminKycUI('tok', { superAdmin: true });
+    expect(html).toContain('const SUPER_ADMIN = true;');
+    expect(html).toContain('/admin/kyc/move-person');
+    expect(html).toContain('confirm(');
+    for (const code of ['super_admin_required', 'self_move_refused', 'target_not_duplicate_person', 'target_not_same_person', 'rate_limited']) {
+      expect(html).toContain(code);
+    }
+  });
+
 });

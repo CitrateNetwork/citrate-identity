@@ -270,7 +270,7 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
       // Two processes at once: one move commits, the other is answered as the idempotent repeat.
       const [a, b] = await Promise.all([p1.move('sub-old', newId), p2.move('sub-old', newId)]);
       expect(a.ok && b.ok).toBe(true);
-      expect([a, b].filter((r) => r.ok && r.alreadyMoved).length).toBe(1);
+      expect([a, b].filter((r) => r.ok && 'alreadyMoved' in r && r.alreadyMoved).length).toBe(1);
       expect((await p1.gate.caseBinding(newId))?.personId).toBe(personId);
       expect(await p1.gate.caseBinding(oldId)).toBeNull();
       expect((await p1.store.getCase(oldId))?.status).toBe('revoked');

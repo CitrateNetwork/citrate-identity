@@ -127,22 +127,25 @@ tbody tr:last-child td { border-bottom:0; }
     super_admin_required: 'Only a super admin can move a verification. Nothing was changed.',
     self_move_refused: 'You cannot move a verification to or from your own account. Nothing was changed.',
     self_move_check_unavailable: 'The check that neither account is yours could not be completed, so nothing was changed. Try again.',
+    move_requires_document_reading: 'This case\\'s document could not be read, so a move cannot rest on it (a typed name and date of birth are not enough to move a verification). The member must verify again with a readable document. Nothing was changed.',
     same_account: 'The old account and this case belong to the same account. Nothing was changed.',
     target_case_not_owned_by_to_sub: 'This case belongs to a different account than the one named. Nothing was changed.',
     target_case_not_pending: 'This case is not waiting for review, so there is nothing to move. Nothing was changed.',
     target_case_superseded: 'The new account has a newer case; move to that one. Nothing was changed.',
     from_not_verified: 'The old account has no live verification to move. Nothing was changed.',
-    from_not_bound: 'The old account\'s verification is not linked to a person record, so there is nothing to move. Nothing was changed.',
+    from_not_bound: 'The old account\\'s verification is not linked to a person record, so there is nothing to move. Nothing was changed.',
     target_not_duplicate_person: 'This case is not waiting because its document matched an already verified member, so a move does not apply. Review it normally. Nothing was changed.',
-    target_not_same_person: 'This case\'s document does not belong to the same person as the old account. Nothing was changed.',
+    target_not_same_person: 'This case\\'s document does not belong to the same person as the old account. Nothing was changed.',
     rate_limited: 'Too many moves in the last hour. Nothing was changed; try again later.',
   };
   const FOLLOW_UP = {
-    old_account_registration_kept_on_chain: 'The old account\'s member registration stays on chain; its standing has lapsed because the old account is no longer verified. A revoke on chain is a separate step.',
-    new_account_registration_held_by_old_account: 'The new account cannot register as a member until the old account\'s registration record is handled.',
+    old_account_registration_kept_on_chain: 'The old account\\'s member registration stays on chain; its standing has lapsed because the old account is no longer verified. A revoke on chain is a separate step.',
+    new_account_registration_held_by_old_account: 'The new account cannot register as a member until the old account\\'s registration record is handled.',
     old_account_token_mint_on_record: 'The old account has a member token mint on record.',
-    new_account_token_mint_held_by_old_account: 'The new account cannot get a member token until the old account\'s mint record is handled.',
-    old_account_member_records_unreadable: 'The old account\'s member records could not be read; check them by hand.',
+    new_account_token_mint_held_by_old_account: 'The new account cannot get a member token until the old account\\'s mint record is handled.',
+    old_account_member_records_unreadable: 'The old account\\'s member records could not be read; check them by hand.',
+    paid_membership_not_moved: 'The old account has paid membership and the new account does not. Paid membership is per account and was not moved; handle it in the membership service.',
+    paid_membership_unreadable: 'The paid membership status of an account could not be read; check it in the membership service.',
   };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = (t) => { try { return new Date(t).toLocaleString(); } catch { return String(t); } };
@@ -162,7 +165,7 @@ tbody tr:last-child td { border-bottom:0; }
         const act = canAct
           ? '<div class="act"><button class="approve" data-id="' + esc(c.caseId) + '" data-d="verified">Approve</button>'
             + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button>'
-            + (SUPER_ADMIN ? '<button class="move" data-move="' + esc(c.caseId) + '" data-sub="' + esc(c.externalUserId) + '" title="Super admin: move a member\'s verification from their old account to this case.">Move verification here</button>' : '')
+            + (SUPER_ADMIN ? '<button class="move" data-move="' + esc(c.caseId) + '" data-sub="' + esc(c.externalUserId) + '" title="Super admin: move a member\\'s verification from their old account to this case.">Move verification here</button>' : '')
             + '</div>'
           : canReopen
             ? '<div class="act"><button class="reopen" data-reopen="' + esc(c.caseId) + '" title="Send this case back to capture. This does not approve it.">Reopen</button></div>'
@@ -200,19 +203,40 @@ tbody tr:last-child td { border-bottom:0; }
     const toCaseId = b.getAttribute('data-move'), toSub = b.getAttribute('data-sub');
     const fromSub = prompt('Move a verification to this account. Old account subject (the account that holds the verification now):');
     if (!fromSub) return;
-    const reason = prompt('Why is this verification being moved? (required, at least 10 characters; recorded in the audit log)');
-    if (reason === null) return;
-    const ok = confirm('Move the verification from the old account\n  ' + fromSub.trim() + '\nto this account\n  ' + toSub + '\n\nThe old account stops being verified, this case becomes verified, and the move is recorded in the audit log. Nothing is written on chain. Continue?');
-    if (!ok) return;
+    const post = async (body) => {
+      const r = await fetch('/admin/kyc/move-person', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify(body) });
+      return { r, j: await r.json() };
+    };
     b.disabled = true;
     try {
-      const r = await fetch('/admin/kyc/move-person', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify({ fromSub: fromSub.trim(), toCaseId, toSub, reason }) });
-      const j = await r.json();
+      // First what the move would rest on (nothing is written), shown before the confirm.
+      const p = await post({ fromSub: fromSub.trim(), toCaseId, toSub, preview: true });
+      if (!p.r.ok) { alert(REFUSALS[p.j.error] || ('Failed: ' + (p.j.reason || p.j.error || p.r.status))); b.disabled = false; return; }
+      const pv = p.j;
+      const paid = pv.paidMembership || {};
+      const facts = 'Identity link: ' + (pv.readingSource === 'analyzer' ? 'the document reading of this case (readingSource ' + pv.readingSource + ')' : 'readingSource ' + pv.readingSource)
+        + '\\nAssurance: ' + pv.assurance + ' (policy ' + pv.policy + ')'
+        + '\\nPaid membership: old account ' + (paid.oldAccount || 'unknown') + ', new account ' + (paid.newAccount || 'unknown');
+      if (pv.alreadyMoved) { alert('This move was already made.\\n\\n' + facts); b.disabled = false; return; }
+      const reason = prompt('Why is this verification being moved? (required, at least 10 characters; recorded in the audit log)');
+      if (reason === null) { b.disabled = false; return; }
+      const ok = confirm('Move the verification from the old account\\n  ' + fromSub.trim() + '\\nto this account\\n  ' + toSub + '\\n\\n' + facts + '\\n\\nThe old account stops being verified, this case becomes verified, and the move is recorded in the audit log. Nothing is written on chain. Continue?');
+      if (!ok) { b.disabled = false; return; }
+      let { r, j } = await post({ fromSub: fromSub.trim(), toCaseId, toSub, reason });
       if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); b.disabled = false; return; }
       if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
-      const notes = (j.followUp || []).map((k) => '- ' + (FOLLOW_UP[k] || k)).join('\n');
-      const delivered = j.entitlementDelivered && j.entitlementDelivered.newAccount === false ? '\n\nThe decision was not delivered to the new account (its status will not change yet). Repeat the move to retry.' : '';
-      alert((j.alreadyMoved ? 'This move was already made; nothing changed.' : 'Moved. This account is now verified and the old account is not.') + (notes ? '\n\n' + notes : '') + delivered);
+      const notes = (j.followUp || []).map((k) => '- ' + (FOLLOW_UP[k] || k)).join('\\n');
+      alert((j.alreadyMoved ? 'This move was already made; nothing changed.' : 'Moved. This account is now verified and the old account is not.') + (notes ? '\\n\\n' + notes : ''));
+      // Either decision notice may fail; repeating the move re-sends both and changes nothing else.
+      for (;;) {
+        const failed = [];
+        if (j.entitlementDelivered && j.entitlementDelivered.newAccount === false) failed.push('the new account (its verified status is not delivered yet)');
+        if (j.entitlementDelivered && j.entitlementDelivered.oldAccount === false) failed.push('the old account (its verified claim stays until this is delivered)');
+        if (!failed.length) break;
+        if (!confirm('The decision was not delivered to ' + failed.join(' and ') + '.\\n\\nRe-send both notices now? (The move itself is already made; re-sending changes nothing else.)')) break;
+        ({ r, j } = await post({ fromSub: fromSub.trim(), toCaseId, toSub, reason }));
+        if (!r.ok) { alert(REFUSALS[j.error] || ('Failed: ' + (j.reason || j.error || r.status))); break; }
+      }
       load();
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
   }
