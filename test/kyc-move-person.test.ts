@@ -501,6 +501,14 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
       expect(moveRefusalStatus('case_not_found')).toBe(404);
     });
 
+    it('the console script parses for a super admin and for a plain admin (the page is one template literal)', () => {
+      for (const superAdmin of [true, false]) {
+        const html = renderAdminKycUI('tok', { superAdmin });
+        const script = html.slice(html.indexOf('<script>') + '<script>'.length, html.indexOf('</script>'));
+        expect(() => new Function(script), `superAdmin=${superAdmin}`).not.toThrow();
+      }
+    });
+
     it('the console previews the move (reading source and assurance) before the confirm, and warns when either notice failed', () => {
       const html = renderAdminKycUI('tok', { superAdmin: true });
       expect(html).toContain('preview: true');
