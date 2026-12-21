@@ -67,6 +67,7 @@ import {
   approveDsar,
   deleteUser,
   listCases,
+  casesWithHeldRevoke,
   confirmMoveRevoke,
   type HandoverRevokeConfirmer,
   moveVerificationToAccount,
@@ -460,7 +461,11 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/cases') {
       const status = str(ctx.query['status']) as CaseStatus | undefined;
-      return sendJson(ctx.res, 200, { cases: await listCases(store, status) });
+      const cases = await listCases(store, status);
+      // Super admins: flag the cases whose move holds an old-leaf revoke for a confirm.
+      if (!superAdminSubs().includes(actor)) return sendJson(ctx.res, 200, { cases });
+      const held = await casesWithHeldRevoke(store, cases.filter((c) => c.status === 'verified').map((c) => c.caseId));
+      return sendJson(ctx.res, 200, { cases: cases.map((c) => (held.has(c.caseId) ? { ...c, heldRevoke: true } : c)) });
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/case') {
       const caseId = str(ctx.query['caseId']);

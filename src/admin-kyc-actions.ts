@@ -51,14 +51,14 @@ export interface CaseSummary {
 /** List cases (metadata only — never ciphertext or biometrics). */
 export async function listCases(store: KycCaseStore, status: CaseStatus | undefined, limit = 100): Promise<CaseSummary[]> {
   // The store has no bulk list yet; add a narrow query here to keep the surface small.
-  const anyStore = store as unknown as { ['pool']: { query(t: string, p?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> } };
+  const db = store.database;
   const res = status
-    ? await anyStore.pool.query(
+    ? await db.query(
         `SELECT case_id, external_user_id, status, decision, screening_result, created_at, updated_at
          FROM kyc_cases WHERE status = $1 AND tombstoned_at IS NULL ORDER BY created_at DESC LIMIT ${Math.min(Math.max(1, limit), 1000)}`,
         [status],
       )
-    : await anyStore.pool.query(
+    : await db.query(
         `SELECT case_id, external_user_id, status, decision, screening_result, created_at, updated_at
          FROM kyc_cases WHERE tombstoned_at IS NULL ORDER BY created_at DESC LIMIT ${Math.min(Math.max(1, limit), 1000)}`,
       );
@@ -1150,14 +1150,15 @@ export async function moveVerificationToAccount(
     const { policy, assurance } = approvalAssurance(op, 'analyzer');
     return { ok: true, preview: true, fromSub, toSub, fromCaseId, toCaseId: opts.toCaseId, readingSource: 'analyzer', policy, assurance, oldAccountMember, paidMembership };
   }
-  // The hand-over runs inside the unit; its table must exist before (a failed statement would
-  // abort the transaction). Only when the old account's registration could be read.
-  const starkReadable = oldAccountMember.registration === 'active' || oldAccountMember.registration === 'revoked';
+  // The hand-over runs inside the unit whenever the registration table exists (it re-reads the
+  // row there, so a registration made after this read is handed over too). Its own table must
+  // exist before the unit: a failed statement would abort the transaction.
+  const starkReadable = oldAccountMember.registration !== 'unknown';
   if (starkReadable) await new PgStarkCommitmentStore(store.database).ensureHandoverSchema();
   const now = opts.now ?? Date.now();
 
   type Done =
-    | { ok: true; readingSource: ReadingSource; registrationHandover: RegistrationHandover; followUp: MoveFollowUp[] }
+    | { ok: true; readingSource: ReadingSource; oldAccountMember: OldAccountMember; registrationHandover: RegistrationHandover; followUp: MoveFollowUp[] }
     | { ok: false; error: MoveRefusal }
     | { ok: 'verified_meanwhile' };
   const unit = store.withCaseLock<Done>(opts.toCaseId, async (q) => {
@@ -1201,10 +1202,17 @@ export async function moveVerificationToAccount(
     await s.setStatus(f.caseId, 'revoked');
     // Option (a): hand the old account's STARK registration over (one row per person), holding
     // the old leaf revoke for a super-admin confirm. Nothing reaches the outbox here.
-    const registrationHandover: RegistrationHandover = starkReadable
-      ? await new PgStarkCommitmentStore(q).handOverForMove(binding.personId, fromSub, { fromCaseId: f.caseId, toCaseId: c.caseId, toSub }, now)
+    // The row as it is now, under the move's transaction: reported even when it appeared after
+    // the first read (another person's row under the old account is reported, never handed over).
+    const starkQ = new PgStarkCommitmentStore(q);
+    const seen = starkReadable ? await starkQ.getBySub(fromSub) : null;
+    const memberNow: OldAccountMember = starkReadable
+      ? { ...oldAccountMember, registration: !seen ? 'none' : seen.status === 'active' ? 'active' : 'revoked' }
+      : oldAccountMember;
+    const registrationHandover: RegistrationHandover = seen
+      ? await starkQ.handOverForMove(binding.personId, fromSub, { fromCaseId: f.caseId, toCaseId: c.caseId, toSub }, now)
       : { handedOver: false, pendingRevokes: 0 };
-    const followUp = followUpOf(oldAccountMember, registrationHandover, paidMembership);
+    const followUp = followUpOf(memberNow, registrationHandover, paidMembership);
     // The target is recorded as an approval records it (the same write block).
     const { policy, assurance, biometricsDestroyed } = await recordHandDecision(
       s,
@@ -1223,7 +1231,7 @@ export async function moveVerificationToAccount(
       policy,
       assurance,
       selfMove,
-      oldAccountMember,
+      oldAccountMember: memberNow,
       registrationHandover,
       paidMembership,
       followUp,
@@ -1232,7 +1240,7 @@ export async function moveVerificationToAccount(
     // Last writes of the transaction: the audit rows commit with the move or not at all.
     await a.record({ actor: opts.actor, action: 'kyc.person.move', caseId: f.caseId, detail: { side: 'from', ...detail } }, now);
     await a.record({ actor: opts.actor, action: 'kyc.person.move', caseId: c.caseId, detail: { side: 'to', ...detail } }, now);
-    return { commit: true, value: { ok: true, readingSource: r.readingSource, registrationHandover, followUp } };
+    return { commit: true, value: { ok: true, readingSource: r.readingSource, oldAccountMember: memberNow, registrationHandover, followUp } };
   });
   let done: Done;
   try {
@@ -1253,12 +1261,25 @@ export async function moveVerificationToAccount(
     fromCaseId,
     toCaseId: opts.toCaseId,
     readingSource: done.readingSource,
-    oldAccountMember,
+    oldAccountMember: done.oldAccountMember,
     registrationHandover: done.registrationHandover,
     paidMembership,
     followUp: done.followUp,
     signedWebhooks: webhooks(fromCaseId, now),
   };
+}
+
+/**
+ * Of the given case ids, those with a held old-leaf revoke still waiting for a super-admin
+ * confirm (the console shows "Revoke old leaf" only on those). A database without the hand-over
+ * table flags none.
+ */
+export async function casesWithHeldRevoke(store: KycCaseStore, caseIds: readonly string[]): Promise<Set<string>> {
+  try {
+    return await new PgStarkCommitmentStore(store.database).casesWithPendingHandover(caseIds);
+  } catch {
+    return new Set();
+  }
 }
 
 export type ConfirmRevokeRefusal =

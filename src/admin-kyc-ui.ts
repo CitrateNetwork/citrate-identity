@@ -174,7 +174,7 @@ tbody tr:last-child td { border-bottom:0; }
             + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button>'
             + (SUPER_ADMIN ? '<button class="move" data-move="' + esc(c.caseId) + '" data-sub="' + esc(c.externalUserId) + '" title="Super admin: move a member\\'s verification from their old account to this case.">Move verification here</button>' : '')
             + '</div>'
-          : (SUPER_ADMIN && c.status === 'verified')
+          : (SUPER_ADMIN && c.heldRevoke)
             ? '<div class="act"><button class="move" data-revoke="' + esc(c.caseId) + '" title="Super admin: after a verification move, send the held revoke of the old account\\'s member leaf.">Revoke old leaf</button></div>'
           : canReopen
             ? '<div class="act"><button class="reopen" data-reopen="' + esc(c.caseId) + '" title="Send this case back to capture. This does not approve it.">Reopen</button></div>'

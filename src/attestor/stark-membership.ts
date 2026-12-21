@@ -244,6 +244,11 @@ export class StarkMembershipService {
    *   - `absent` but still waiting as an addition: refused (`old_leaf_add_pending`) and nothing
    *     claimed, because a flush posts revocations before additions and would add the leaf after
    *     dropping the revoke. Confirm again once the addition is posted.
+   * The outbox is read ONCE, BEFORE any chain status. The hand-over deleted the row, so no new
+   * addition of a held commitment can be queued afterwards: an addition not waiting at that read
+   * has either landed already (the later status read says `live`) or was never queued. Reading
+   * the outbox after the status instead would let a worker flush in between turn a queued
+   * addition into a live leaf that this confirm then records as `not_on_chain`.
    * Then each held row is claimed pending -> sent by compare-and-swap, so of two confirms at once
    * exactly one reports it (`confirmedNow`) and the outbox holds one revoke. A later confirm
    * reports `already` and sends nothing. Never returns a commitment: keccak refs only.
@@ -266,16 +271,15 @@ export class StarkMembershipService {
     if (held.length === 0) return { ok: false, error: 'no_pending_revoke' };
     const ref = (c: Hex): Hex => keccak256(c.toLowerCase() as Hex);
     const pending = held.filter((h) => h.status === 'pending');
+    // First the outbox, then the chain (see above).
+    const queuedAdds = new Set((await outbox.pending(KYC)).adds.map((c) => c.toLowerCase()));
     const plan: { commitment: Hex; outcome: HandoverOutcome }[] = [];
     for (const h of pending) {
       const s = await client.status(KYC, h.commitment);
       if (s.state === 'live') plan.push({ commitment: h.commitment, outcome: 'queued' });
       else if (s.state === 'revoked') plan.push({ commitment: h.commitment, outcome: 'already_revoked' });
-      else {
-        const adds = (await outbox.pending(KYC)).adds.map((c) => c.toLowerCase());
-        if (adds.includes(h.commitment.toLowerCase())) return { ok: false, error: 'old_leaf_add_pending' };
-        plan.push({ commitment: h.commitment, outcome: 'not_on_chain' });
-      }
+      else if (queuedAdds.has(h.commitment.toLowerCase())) return { ok: false, error: 'old_leaf_add_pending' };
+      else plan.push({ commitment: h.commitment, outcome: 'not_on_chain' });
     }
     const confirmedNow: { commitmentRef: Hex; outcome: HandoverOutcome }[] = [];
     for (const p of plan) {

@@ -193,6 +193,17 @@ export class PgStarkCommitmentStore {
     }));
   }
 
+  /** Of the given case ids, those with a held revoke still pending (the console's "Revoke old leaf"). */
+  async casesWithPendingHandover(caseIds: readonly string[]): Promise<Set<string>> {
+    if (caseIds.length === 0) return new Set();
+    const ids = caseIds.slice(0, 1000);
+    const r = await this.pool.query(
+      `SELECT DISTINCT to_case_id FROM stark_member_handover_revokes WHERE status = 'pending' AND to_case_id IN (${ids.map((_, i) => `$${i + 1}`).join(', ')})`,
+      ids,
+    );
+    return new Set((r.rows as Record<string, unknown>[]).map((x) => String(x.to_case_id)));
+  }
+
   /** Compare-and-swap pending -> sent. True for exactly one caller per commitment. */
   async markHandoverSent(commitment: Hex, outcome: HandoverOutcome, actor: string, now: number): Promise<boolean> {
     const r = await this.pool.query(
