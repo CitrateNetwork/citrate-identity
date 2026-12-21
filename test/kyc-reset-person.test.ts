@@ -233,6 +233,33 @@ describe('super-admin reset of a verification (KYC-RESET-065)', () => {
     expect((await memberGate('sub-member')).ok).toBe(true);
   });
 
+  it('a super admin cannot reset their own account (by subject or a recorded link) unless KYC_SUPER_ADMIN_SELF_MOVE is on', async () => {
+    const id = await verified('sub-member');
+    // By subject.
+    expect(await reset('sub-member', { actor: 'sub-member', superAdmins: ['sub-member'] })).toEqual({ ok: false, error: 'self_reset_refused' });
+    // By a recorded link: the super admin and the member share a wallet.
+    const linked = {
+      walletsOf: async (sub: string) => (sub === 'sub-member' || sub === SUPER ? [WALLET] : []),
+      ownerOf: async () => null,
+    };
+    expect(await reset('sub-member', { linkage: linked })).toEqual({ ok: false, error: 'self_reset_refused' });
+    // A link source that cannot be read refuses (fail closed).
+    const down = { walletsOf: async () => { throw new Error('down'); }, ownerOf: async () => null };
+    expect(await reset('sub-member', { linkage: down })).toEqual({ ok: false, error: 'self_reset_check_unavailable' });
+    expect((await audit.list({ caseId: id, limit: 1000 })).filter((e) => e.action === 'kyc.person.reset.refused').map((e) => e.detail?.['error'])).toEqual([
+      'self_reset_refused',
+      'self_reset_refused',
+      'self_reset_check_unavailable',
+    ]);
+    expect((await memberGate('sub-member')).ok).toBe(true);
+    // The same flag as the move (Rule 9) allows it, and the row says so.
+    expect(await reset('sub-member', { actor: 'sub-member', superAdmins: ['sub-member'], allowSelfReset: true })).toMatchObject({ ok: true });
+    expect((await rows('kyc.person.reset'))[0]!.detail).toMatchObject({ selfReset: true });
+    expect(resetRefusalStatus('self_reset_refused')).toBe(403);
+    expect(resetRefusalStatus('self_reset_check_unavailable')).toBe(503);
+    expect(renderAdminKycUI('tok', { superAdmin: true })).toContain('self_reset_refused');
+  });
+
   it('is idempotent: a second reset of the same account changes nothing and says so', async () => {
     await verified();
     expect((await reset('sub-member')).ok).toBe(true);
