@@ -31,6 +31,7 @@ const ROUTES = [
   '/admin/kyc/adjudicate',
   '/admin/kyc/reopen',
   '/admin/kyc/move-person',
+  '/admin/kyc/move-person/confirm-revoke',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',

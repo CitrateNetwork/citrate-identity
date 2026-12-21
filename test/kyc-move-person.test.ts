@@ -7,6 +7,7 @@ import { KycAuditLog } from '../src/kyc-audit-pg.js';
 import { newDek, openBytes, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
 import {
   adjudicateCase,
+  confirmMoveRevoke,
   moveVerificationToAccount,
   MOVE_RATE_LIMIT,
   type AdjudicationOnePerson,
@@ -18,7 +19,13 @@ import { InMemoryRateLimiter } from '../src/auth/rate-limit.js';
 import { PgStarkCommitmentStore } from '../src/attestor/stark-commitment-store.js';
 import { superAdminSelfMoveEnabled, superAdminSubs } from '../src/admin-kyc-routes.js';
 import { renderAdminKycUI } from '../src/admin-kyc-ui.js';
-import type { Hex } from 'viem';
+import { getAddress, type Address, type Hex } from 'viem';
+import { AttestorClient } from '../src/attestor/attestor-client.js';
+import { PgAttestorOutbox } from '../src/attestor/outbox-pg.js';
+import { SCOPE_KYC_INDIVIDUAL as KYC_SCOPE } from '../src/attestor/registry-port.js';
+import { StarkMembershipService } from '../src/attestor/stark-membership.js';
+import { AttestorRegistryModel } from './helpers/attestor-registry-model.js';
+import { A, B } from './helpers/stark-vectors.js';
 
 /**
  * KYC-MOVE-065: a super admin moves a member's verification from an old account to a new one.
@@ -326,7 +333,7 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     expect((await store.getCase(newId))?.status).toBe('pending');
   });
 
-  it('records the old account member registration without touching it (no chain write); the leaf stays and its standing lapses', async () => {
+  it('hands the old account registration over: its row leaves (one per person), the old leaf revoke is held, nothing on chain', async () => {
     const oldId = await verifiedOld();
     const personId = (await gate.caseBinding(oldId))!.personId;
     const stark = new PgStarkCommitmentStore(pool);
@@ -339,15 +346,95 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     expect(r).toMatchObject({
       ok: true,
       oldAccountMember: { registration: 'active' },
-      followUp: expect.arrayContaining(['old_account_registration_kept_on_chain', 'new_account_registration_held_by_old_account']),
+      registrationHandover: { handedOver: true, pendingRevokes: 1 },
+      followUp: expect.arrayContaining(['registration_handed_over', 'old_account_leaf_revoke_pending_confirm']),
     });
-    // Nothing of the registration itself is in the response or the audit row.
+    expect(r.ok && r.followUp).not.toContain('new_account_registration_held_by_old_account');
+    // Nothing of the registration itself is in the response or the audit rows.
     const text = JSON.stringify(r) + JSON.stringify(await audit.list({ limit: 1000 }));
     expect(text).not.toContain('abab');
     expect(text).not.toContain(personId);
-    expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ oldAccountMember: { registration: 'active' } });
-    // The row is unchanged: still active, still the old account's.
-    expect(await stark.getBySub('sub-old')).toMatchObject({ status: 'active', personId });
+    expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ registrationHandover: { handedOver: true, pendingRevokes: 1 } });
+    // The old row is gone, the revoke is held for a confirm, and nothing reached the outbox.
+    expect(await stark.getBySub('sub-old')).toBeNull();
+    expect((await stark.handoverRevokes(newId)).map((h) => h.status)).toEqual(['pending']);
+  });
+
+  describe('confirm the held revoke of the old leaf (POST /admin/kyc/move-person/confirm-revoke)', () => {
+    const ATT: Address = getAddress('0x00000000000000000000000000000000000a77e5');
+    /** The real STARK service over the same database, the registry an in-memory model (TEST ONLY). */
+    async function attestor() {
+      const model = new AttestorRegistryModel();
+      model.addAttestor(ATT, KYC_SCOPE);
+      const outbox = new PgAttestorOutbox(pool as never, ATT);
+      await outbox.ensureSchema();
+      const stark = new PgStarkCommitmentStore(pool);
+      await stark.ensureSchema();
+      const client = AttestorClient.create({ attestor: ATT, registry: model.port(ATT), outbox, options: { maxAttempts: 2, sleep: async () => undefined } });
+      const svc = new StarkMembershipService({
+        paid: { check: async () => 'paid' },
+        config: { batch: 1, flushMs: 1, rotateMinMs: 0 },
+        client,
+        outbox,
+        store: stark,
+        cases: store,
+        dedup: gate,
+        audit,
+      });
+      return { svc, model, outbox, stark };
+    }
+    const confirm = (toCaseId: string, svc: StarkMembershipService | undefined, actor = SUPER) =>
+      confirmMoveRevoke(store, audit, { actor, superAdmins: [SUPER], toCaseId, attestor: svc });
+
+    it('the new account registers, the confirm queues the old leaf revoke once, the worker posts it once, all audited', async () => {
+      const a = await attestor();
+      const oldId = await verifiedOld();
+      await a.svc.register('sub-old', A, false);
+      await a.svc.tick();
+      const newId = await duplicateNew();
+      const moved = await move(newId);
+      expect(moved).toMatchObject({ ok: true, registrationHandover: { handedOver: true, pendingRevokes: 1 } });
+      void oldId;
+
+      // The old token's standing lapses through the KYC gate; the new account registers fresh.
+      expect(await memberGate('sub-old')).toEqual({ ok: false, code: 'kyc_not_verified' });
+      await a.svc.register('sub-new', B, false);
+      await a.svc.tick();
+      const tree = () => a.model.tree(ATT, KYC_SCOPE);
+      expect(tree().leaves.get(A.toLowerCase() as never)).toEqual({ revoked: false });
+      expect(tree().state.revoked).toBe(0n);
+
+      expect(await confirm(newId, a.svc, 'admin-x')).toEqual({ ok: false, error: 'super_admin_required' });
+      const r = await confirm(newId, a.svc);
+      expect(r).toMatchObject({ ok: true, alreadyConfirmed: false, fromSub: 'sub-old', toSub: 'sub-new', revokes: [{ outcome: 'queued' }] });
+      await a.svc.tick();
+      expect(tree().leaves.get(A.toLowerCase() as never)).toEqual({ revoked: true });
+      expect(tree().state.revoked).toBe(1n);
+
+      const again = await confirm(newId, a.svc);
+      expect(again).toMatchObject({ ok: true, alreadyConfirmed: true, revokes: [{ outcome: 'queued' }] });
+      await a.svc.tick();
+      expect(tree().state.revoked).toBe(1n);
+      expect(tree().leaves.get(B.toLowerCase() as never)).toEqual({ revoked: false });
+
+      const confirmed = await rows(newId, 'kyc.person.move.revoke_confirmed');
+      expect(confirmed.length).toBe(1);
+      expect(confirmed[0]!.actor).toBe(SUPER);
+      expect(confirmed[0]!.detail).toMatchObject({ fromSub: 'sub-old', toSub: 'sub-new', revokes: [{ outcome: 'queued' }] });
+      const text = JSON.stringify(await audit.list({ limit: 1000 })) + JSON.stringify(r);
+      expect(text).not.toContain(A.slice(2).toLowerCase());
+      expect(text).not.toContain('Testa');
+      expect((await audit.verifyChain()).ok).toBe(true);
+    });
+
+    it('refuses a case with no move on record, and answers attestor_unavailable when the attestor is not running', async () => {
+      await verifiedOld();
+      const newId = await duplicateNew();
+      expect(await confirm(newId, undefined)).toEqual({ ok: false, error: 'no_move_on_record' });
+      expect((await move(newId)).ok).toBe(true);
+      expect(await confirm(newId, undefined)).toEqual({ ok: false, error: 'attestor_unavailable' });
+      expect(await confirm('case_missing', undefined)).toEqual({ ok: false, error: 'case_not_found' });
+    });
   });
 
   it('reports the old account member records as unknown when they cannot be read, and still moves', async () => {
@@ -375,7 +462,8 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
     expect(html).toContain('const SUPER_ADMIN = true;');
     expect(html).toContain('/admin/kyc/move-person');
     expect(html).toContain('confirm(');
-    for (const code of ['super_admin_required', 'self_move_refused', 'target_not_duplicate_person', 'target_not_same_person', 'rate_limited']) {
+    expect(html).toContain('/admin/kyc/move-person/confirm-revoke');
+    for (const code of ['super_admin_required', 'self_move_refused', 'target_not_duplicate_person', 'target_not_same_person', 'rate_limited', 'old_leaf_add_pending', 'attestor_unavailable']) {
       expect(html).toContain(code);
     }
   });
