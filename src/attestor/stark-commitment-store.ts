@@ -156,8 +156,43 @@ export class PgStarkCommitmentStore {
   ): Promise<{ handedOver: boolean; pendingRevokes: number }> {
     const r = await this.getBySub(fromSub);
     if (!r || r.personId !== personId) return { handedOver: false, pendingRevokes: 0 };
+    return { handedOver: true, pendingRevokes: await this.holdAndRemove(r, ctx, now) };
+  }
+
+  /**
+   * KYC-RESET-065: hand off the registration rows of an account that a super admin resets: the
+   * row under `sub` and the row of each of the account's persons (one row per person; they are
+   * usually the same row). Held exactly as a move holds them ({@link handOverForMove}): the old
+   * leaf revokes wait in the hand-over table for the same confirm, keyed by `ctx.toCaseId`.
+   * Run on the reset's transaction session.
+   */
+  async handOverForReset(
+    sub: string,
+    personIds: readonly string[],
+    ctx: { caseId: string },
+    now: number,
+  ): Promise<{ handedOver: boolean; pendingRevokes: number }> {
+    const rows = new Map<string, StarkCommitmentRow>();
+    const bySub = await this.getBySub(sub);
+    if (bySub) rows.set(bySub.personId, bySub);
+    for (const p of personIds) {
+      const r = await this.getByPerson(p);
+      if (r) rows.set(r.personId, r);
+    }
+    let pendingRevokes = 0;
+    for (const r of rows.values()) {
+      pendingRevokes += await this.holdAndRemove(r, { fromCaseId: ctx.caseId, toCaseId: ctx.caseId, toSub: sub }, now);
+    }
+    return { handedOver: rows.size > 0, pendingRevokes };
+  }
+
+  /**
+   * Record a row's possibly-live commitments as held revokes and remove the row. An active row:
+   * its leaf is live or queued. A row not synced yet: its current (and replaced) commitment may
+   * still become a leaf. A revoked row already synced: its revoke is queued, nothing to hold.
+   */
+  private async holdAndRemove(r: StarkCommitmentRow, ctx: { fromCaseId: string; toCaseId: string; toSub: string }, now: number): Promise<number> {
     const held = new Set<Hex>();
-    // An active row: its leaf is live or queued. A revoked row already synced: its revoke is queued.
     if (r.status === 'active' || !r.synced) held.add(r.commitment);
     if (r.prevCommitment && !r.synced) held.add(r.prevCommitment);
     for (const c of held) {
@@ -165,11 +200,11 @@ export class PgStarkCommitmentStore {
         `INSERT INTO stark_member_handover_revokes
            (commitment, person_id, from_sub, to_sub, from_case_id, to_case_id, status, outcome, created_at, confirmed_at, confirmed_by)
          VALUES ($1, $2, $3, $4, $5, $6, 'pending', NULL, $7, NULL, NULL) ON CONFLICT DO NOTHING`,
-        [c.toLowerCase(), personId, fromSub, ctx.toSub, ctx.fromCaseId, ctx.toCaseId, now],
+        [c.toLowerCase(), r.personId, r.sub, ctx.toSub, ctx.fromCaseId, ctx.toCaseId, now],
       );
     }
-    await this.pool.query('DELETE FROM stark_member_commitments WHERE person_id = $1 AND sub = $2', [personId, fromSub]);
-    return { handedOver: true, pendingRevokes: held.size };
+    await this.pool.query('DELETE FROM stark_member_commitments WHERE person_id = $1 AND sub = $2', [r.personId, r.sub]);
+    return held.size;
   }
 
   /** The held revokes of one move (by the new account's case), oldest first. */

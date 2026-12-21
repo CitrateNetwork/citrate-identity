@@ -17,6 +17,7 @@
  */
 
 import { createHmac } from 'node:crypto';
+import { keccak256, toHex } from 'viem';
 import { CaseBusyError, captureEvidenceIds, isCaptureKind, type KycCase, type KycCaseStore, type CaseStatus, type PgLike } from './kyc-cases-pg.js';
 import { PgStarkCommitmentStore } from './attestor/stark-commitment-store.js';
 import { PgMintStore } from './sbt/mint-store-pg.js';
@@ -1331,7 +1332,10 @@ export async function confirmMoveRevoke(
     return { ok: false as const, error };
   };
   if (!opts.superAdmins.some((s) => sameSubject(s, opts.actor))) return refused('super_admin_required');
-  const moved = (await audit.list({ caseId: opts.toCaseId, limit: 1000 })).find((r) => r.action === 'kyc.person.move' && r.detail?.['side'] === 'to');
+  // A move held the revoke on its target case; a reset holds it on the reset account's latest case.
+  const moved = (await audit.list({ caseId: opts.toCaseId, limit: 1000 })).find(
+    (r) => (r.action === 'kyc.person.move' && r.detail?.['side'] === 'to') || r.action === 'kyc.person.reset',
+  );
   if (!moved) return refused('no_move_on_record');
   if (!opts.attestor) return refused('attestor_unavailable');
   const r = await opts.attestor.confirmHandoverRevokes(opts.toCaseId, opts.actor);
@@ -1344,7 +1348,8 @@ export async function confirmMoveRevoke(
       detail: {
         fromSub: r.fromSub,
         toSub: r.toSub,
-        fromCaseId: String(moved.detail?.['fromCaseId'] ?? ''),
+        source: moved.action === 'kyc.person.reset' ? 'reset' : 'move',
+        fromCaseId: String(moved.detail?.['fromCaseId'] ?? opts.toCaseId),
         toCaseId: opts.toCaseId,
         revokes: r.confirmedNow,
       },
@@ -1352,6 +1357,364 @@ export async function confirmMoveRevoke(
     return { ok: true, alreadyConfirmed: false, fromSub: r.fromSub, toSub: r.toSub, revokes: r.confirmedNow };
   }
   return { ok: true, alreadyConfirmed: true, fromSub: r.fromSub, toSub: r.toSub, revokes: r.already };
+}
+
+// ── KYC-RESET-065: reset a member's verification so they can verify again ───────
+
+export const RESET_REASON_MIN = REOPEN_REASON_MIN;
+export const RESET_REASON_MAX = REOPEN_REASON_MAX;
+/** Resets per super admin per window (the route's limiter; repeats count too, previews do not). */
+export const RESET_RATE_LIMIT = 10;
+export const RESET_RATE_WINDOW_MS = 60 * 60 * 1000;
+
+export type ResetRefusal =
+  | 'rate_limited'
+  | 'super_admin_required'
+  | 'reason_required'
+  /** No account with a KYC record matches the identifier. */
+  | 'identifier_not_found'
+  /** The identifier matches more than one account with a KYC record. */
+  | 'identifier_ambiguous'
+  /** The user store or wallet registry could not be read; nothing was changed. */
+  | 'identity_lookup_unavailable'
+  /** A case of the account is on legal hold. */
+  | 'legal_hold'
+  /** The account's person is verified on another account too; releasing it would leave that one unbound. */
+  | 'person_verified_on_other_account'
+  | 'one_person_gate_unavailable'
+  | 'case_busy_try_again'
+  /** The account's cases changed between the first read and the lock; try again. */
+  | 'changed_meanwhile_try_again';
+
+/** How an identifier is resolved to an account (user store and wallet registry; read only). */
+export interface ResetLookup {
+  /** The account of a (verified) email, or null. */
+  subByEmail(email: string): Promise<string | null>;
+  /** The account a wallet is linked to, or null. */
+  ownerOfWallet(address: string): Promise<string | null>;
+}
+
+export type ResetMatch = 'email' | 'sub' | 'wallet' | 'case_id';
+
+/**
+ * Follow-up notes of a reset. Codes only.
+ *   - `registration_handed_over` / `old_leaf_revoke_pending_confirm`: the account's STARK
+ *     registration row was removed and its leaf revoke is held for the super-admin confirm
+ *     (POST /admin/kyc/move-person/confirm-revoke with the reset's case id);
+ *   - `token_mint_on_record`: an attestor-path member token mint is on record for the account
+ *     (not changed, not revoked on chain);
+ *   - `member_records_unreadable`: a member record could not be read; check by hand;
+ *   - `paid_membership_kept`: paid membership is per account and stays;
+ *   - `paid_membership_unreadable`: the paid status could not be read.
+ */
+export type ResetFollowUp =
+  | 'registration_handed_over'
+  | 'old_leaf_revoke_pending_confirm'
+  | 'token_mint_on_record'
+  | 'member_records_unreadable'
+  | 'paid_membership_kept'
+  | 'paid_membership_unreadable';
+
+type ResetPaid = 'paid' | 'not_paid' | 'unavailable' | 'not_configured';
+
+export type ResetResult =
+  | {
+      ok: true;
+      sub: string;
+      matchedBy: ResetMatch;
+      /** The account's latest case: the audit row and any held revoke are keyed by it. */
+      caseId: string;
+      /** The cases whose status was changed to `revoked` (verified, pending or created). */
+      casesReset: string[];
+      accountMember: OldAccountMember;
+      registrationHandover: RegistrationHandover;
+      paidMembership: ResetPaid;
+      followUp: ResetFollowUp[];
+      /** For the entitlement path (/kyc/webhook): the account is no longer verified. */
+      signedWebhooks: SignedDecision[];
+    }
+  /** A repeat: nothing written; the decision notice is signed again so a failed delivery can be re-sent. */
+  | { ok: true; alreadyReset: true; sub: string; matchedBy: ResetMatch; caseId: string; signedWebhooks: SignedDecision[] }
+  | {
+      ok: true;
+      preview: true;
+      sub: string;
+      matchedBy: ResetMatch;
+      cases: { caseId: string; status: CaseStatus; legalHold: boolean }[];
+      verified: boolean;
+      personBound: boolean;
+      accountMember: OldAccountMember;
+      paidMembership: ResetPaid;
+    }
+  | { ok: false; error: ResetRefusal };
+
+const looksLikeWallet = (s: string): boolean => /^0x[0-9a-fA-F]{40}$/.test(s);
+
+/**
+ * The one account an identifier names, among accounts with a KYC record: a case id (`case_...`),
+ * an email (contains `@`, read from the user store), or an identity subject and, for a wallet
+ * address, the account it is linked to (wallet registry). More than one account is ambiguous.
+ */
+async function resolveResetSubject(
+  store: KycCaseStore,
+  lookup: ResetLookup,
+  identifier: string,
+): Promise<{ sub: string; matchedBy: ResetMatch } | { error: 'identifier_not_found' | 'identifier_ambiguous' | 'identity_lookup_unavailable' }> {
+  const id = identifier.trim();
+  if (!id) return { error: 'identifier_not_found' };
+  const hasKyc = async (sub: string) => (await store.getLatestCaseForUser(sub)) !== undefined;
+  if (id.startsWith('case_')) {
+    const c = await store.getCase(id);
+    return c && !c.tombstonedAt ? { sub: c.externalUserId, matchedBy: 'case_id' } : { error: 'identifier_not_found' };
+  }
+  if (id.includes('@')) {
+    let sub: string | null;
+    try {
+      sub = await lookup.subByEmail(id.toLowerCase());
+    } catch {
+      return { error: 'identity_lookup_unavailable' };
+    }
+    return sub && (await hasKyc(sub)) ? { sub, matchedBy: 'email' } : { error: 'identifier_not_found' };
+  }
+  const found = new Map<string, ResetMatch>();
+  for (const s of new Set(looksLikeWallet(id) ? [id, id.toLowerCase()] : [id])) if (await hasKyc(s)) found.set(s, 'sub');
+  if (looksLikeWallet(id)) {
+    let owner: string | null;
+    try {
+      owner = await lookup.ownerOfWallet(id.toLowerCase());
+    } catch {
+      return { error: 'identity_lookup_unavailable' };
+    }
+    if (owner && !found.has(owner) && (await hasKyc(owner))) found.set(owner, 'wallet');
+  }
+  if (found.size === 0) return { error: 'identifier_not_found' };
+  if (found.size > 1) return { error: 'identifier_ambiguous' };
+  const [[sub, matchedBy]] = [...found];
+  return { sub: sub!, matchedBy: matchedBy! };
+}
+
+async function readAccountPaid(client: PaidMembershipClient | null | undefined, sub: string): Promise<ResetPaid> {
+  if (!client) return 'not_configured';
+  try {
+    const v = await client.check(sub);
+    return v === 'paid' || v === 'not_paid' ? v : 'unavailable';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+function resetFollowUpOf(m: OldAccountMember, h: RegistrationHandover, paid: ResetPaid): ResetFollowUp[] {
+  const out: ResetFollowUp[] = [];
+  if (h.handedOver) out.push('registration_handed_over');
+  if (h.pendingRevokes > 0) out.push('old_leaf_revoke_pending_confirm');
+  if (m.tokenMint !== 'none' && m.tokenMint !== 'unknown') out.push('token_mint_on_record');
+  if (m.registration === 'unknown' || m.tokenMint === 'unknown') out.push('member_records_unreadable');
+  if (paid === 'paid') out.push('paid_membership_kept');
+  if (paid === 'unavailable') out.push('paid_membership_unreadable');
+  return out;
+}
+
+/**
+ * Super-admin "Reset verification" (owner request 2026-12-21: flush a member out of the KYC
+ * system by an identifier and let them verify again from scratch).
+ *
+ * What this guarantees:
+ *   - only a super admin (KYC_SUPER_ADMIN_SUBS), with a written reason, at most
+ *     {@link RESET_RATE_LIMIT} per window; the identifier must name exactly one account with a
+ *     KYC record (email, identity subject, linked wallet, or case id) and the email itself is
+ *     never returned or recorded;
+ *   - refused while any case of the account is on legal hold, and while the account's person is
+ *     verified on ANOTHER account (releasing the person would leave that account unbound);
+ *   - ONE transaction under the account's latest case lock, every other case row of the account
+ *     locked too, everything re-read there: the account's verified, pending and created cases
+ *     turn `revoked` (kept, not deleted; retention untouched), so the membership gate refuses the
+ *     account and /kyc/start opens a fresh case; the one-person record of each of its persons is
+ *     released (person, tags, issuer tags, person tag, links: DedupGate.releasePerson), so the
+ *     same document passes the one-person check again; the STARK registration rows of the account
+ *     are removed with the old leaf revokes HELD for the same super-admin confirm as a move
+ *     (stark-commitment-store.ts handOverForReset, confirmMoveRevoke); one audit row
+ *     `kyc.person.reset` on the latest case. Any refusal writes none of it;
+ *   - nothing is written on chain. Paid membership and the token mint are reported, not changed;
+ *   - idempotent: once reset (no live case, no person bound, a reset on record), a repeat writes
+ *     nothing and answers `alreadyReset`;
+ *   - `preview: true` answers what was found (cases, statuses, holds, member records, paid
+ *     standing) and writes nothing; the rate limit is not used.
+ * Never logs. The audit row carries the subject, case ids, the reason, codes and a keccak hash of
+ * each released person id; never a person id, a document reading, an email or a commitment.
+ */
+export async function resetVerification(
+  store: KycCaseStore,
+  audit: KycAuditLog,
+  opts: {
+    actor: string;
+    superAdmins: readonly string[];
+    identifier: string;
+    reason: string;
+    webhookSecret: string;
+    gate: DedupGate | undefined;
+    lookup: ResetLookup;
+    paid?: PaidMembershipClient | null;
+    limiter?: { hit(key: string, limit: number, windowMs: number): Promise<boolean> };
+    preview?: boolean;
+    now?: number;
+  },
+): Promise<ResetResult> {
+  const preview = opts.preview === true;
+  if (!preview && opts.limiter && !(await opts.limiter.hit(`kyc-reset:${opts.actor}`, RESET_RATE_LIMIT, RESET_RATE_WINDOW_MS))) {
+    return { ok: false, error: 'rate_limited' };
+  }
+  if (!opts.superAdmins.some((s) => sameSubject(s, opts.actor))) return { ok: false, error: 'super_admin_required' };
+  const reason = (opts.reason ?? '').trim();
+  if (!preview && (reason.length < RESET_REASON_MIN || reason.length > RESET_REASON_MAX)) return { ok: false, error: 'reason_required' };
+  const resolved = await resolveResetSubject(store, opts.lookup, opts.identifier);
+  if ('error' in resolved) return { ok: false, error: resolved.error };
+  const { sub, matchedBy } = resolved;
+  if (!opts.gate) return { ok: false, error: 'one_person_gate_unavailable' };
+  const gate = opts.gate;
+  const now = opts.now ?? Date.now();
+
+  const cases0 = await store.listCasesForUser(sub);
+  const anchor = cases0[cases0.length - 1];
+  if (!anchor) return { ok: false, error: 'identifier_not_found' };
+  // Refusals for an existing account are audited on its latest case (codes only).
+  const refused = async (error: ResetRefusal): Promise<{ ok: false; error: ResetRefusal }> => {
+    if (!preview) await audit.record({ actor: opts.actor, action: 'kyc.person.reset.refused', caseId: anchor.caseId, detail: { error } });
+    return { ok: false, error };
+  };
+  const personsOf = async (g: DedupGate, cs: KycCase[]) => {
+    const out = new Set<string>();
+    for (const c of cs) {
+      const b = await g.caseBinding(c.caseId);
+      if (b) out.add(b.personId);
+    }
+    return out;
+  };
+  /** Whether a person is verified (current) on a case of another account. */
+  const verifiedElsewhere = async (s: KycCaseStore, g: DedupGate, persons: Set<string>, own: Set<string>) => {
+    for (const p of persons) {
+      for (const caseId of await g.casesOfPerson(p)) {
+        if (own.has(caseId)) continue;
+        const c = await s.getCase(caseId);
+        if (c && !c.tombstonedAt && c.status === 'verified' && !sameSubject(c.externalUserId, sub) && (c.expiresAt === undefined || c.expiresAt > now)) return true;
+      }
+    }
+    return false;
+  };
+  const live = (c: KycCase) => c.status === 'verified' || c.status === 'pending' || c.status === 'created';
+
+  if (cases0.some((c) => c.legalHold)) return refused('legal_hold');
+  const persons0 = await personsOf(gate, cases0);
+  const own0 = new Set(cases0.map((c) => c.caseId));
+  if (await verifiedElsewhere(store, gate, persons0, own0)) return refused('person_verified_on_other_account');
+  const accountMember = await readOldAccountMember(store.database, sub);
+  const paidMembership = await readAccountPaid(opts.paid, sub);
+  if (preview) {
+    return {
+      ok: true,
+      preview: true,
+      sub,
+      matchedBy,
+      cases: cases0.map((c) => ({ caseId: c.caseId, status: c.status, legalHold: c.legalHold })),
+      verified: cases0.some((c) => c.status === 'verified' && (c.expiresAt === undefined || c.expiresAt > now)),
+      personBound: persons0.size > 0,
+      accountMember,
+      paidMembership,
+    };
+  }
+  // Idempotent: nothing left to reset and a reset on record.
+  const resetOnRecord = async () =>
+    (await audit.list({ caseId: anchor.caseId, limit: 1000 })).some((r) => r.action === 'kyc.person.reset' && sameSubject(String(r.detail?.['sub'] ?? ''), sub));
+  if (!cases0.some(live) && persons0.size === 0 && accountMember.registration !== 'active' && (await resetOnRecord())) {
+    return {
+      ok: true,
+      alreadyReset: true,
+      sub,
+      matchedBy,
+      caseId: anchor.caseId,
+      signedWebhooks: [signedDecision(opts.webhookSecret, { caseId: anchor.caseId, externalUserId: sub, kind: 'rejected', occurredAt: anchor.updatedAt })],
+    };
+  }
+  // The hand-over table must exist before the unit (a failed statement would abort it).
+  const starkReadable = accountMember.registration !== 'unknown';
+  if (starkReadable) await new PgStarkCommitmentStore(store.database).ensureHandoverSchema();
+
+  type Done =
+    | { ok: true; casesReset: string[]; accountMember: OldAccountMember; registrationHandover: RegistrationHandover; followUp: ResetFollowUp[] }
+    | { ok: false; error: ResetRefusal };
+  const unit = store.withCaseLock<Done>(anchor.caseId, async (q) => {
+    const s = store.on(q);
+    const a = audit.on(q);
+    const g = gate.on(q);
+    const stop = (error: ResetRefusal) => ({ commit: false, value: { ok: false as const, error } });
+    for (const c of [...cases0].filter((c) => c.caseId !== anchor.caseId).sort((x, y) => (x.caseId < y.caseId ? -1 : 1))) {
+      await s.lockCaseRow(c.caseId);
+    }
+    // Everything again under the locks.
+    const cases = await s.listCasesForUser(sub);
+    if (cases.length !== cases0.length || cases.some((c) => !own0.has(c.caseId))) return stop('changed_meanwhile_try_again');
+    if (cases.some((c) => c.legalHold)) return stop('legal_hold');
+    const persons = await personsOf(g, cases);
+    if (await verifiedElsewhere(s, g, persons, own0)) return stop('person_verified_on_other_account');
+
+    const casesReset: string[] = [];
+    for (const c of cases) {
+      if (!live(c)) continue;
+      await s.setStatus(c.caseId, 'revoked');
+      casesReset.push(c.caseId);
+    }
+    const starkQ = new PgStarkCommitmentStore(q);
+    const seen = starkReadable ? await starkQ.getBySub(sub) : null;
+    const memberNow: OldAccountMember = starkReadable
+      ? { ...accountMember, registration: !seen ? 'none' : seen.status === 'active' ? 'active' : 'revoked' }
+      : accountMember;
+    const registrationHandover: RegistrationHandover = starkReadable
+      ? await starkQ.handOverForReset(sub, [...persons], { caseId: anchor.caseId }, now)
+      : { handedOver: false, pendingRevokes: 0 };
+    // Release the one-person record last among the writes that need it (the hand-over reads by person).
+    for (const p of persons) await g.releasePerson(p);
+    const followUp = resetFollowUpOf(memberNow, registrationHandover, paidMembership);
+    await a.record(
+      {
+        actor: opts.actor,
+        action: 'kyc.person.reset',
+        caseId: anchor.caseId,
+        detail: {
+          sub,
+          matchedBy,
+          caseIds: cases.map((c) => c.caseId),
+          casesReset,
+          reason,
+          personRefs: [...persons].map((p) => keccak256(toHex(p))),
+          accountMember: memberNow,
+          registrationHandover,
+          paidMembership,
+          followUp,
+        },
+      },
+      now,
+    );
+    return { commit: true, value: { ok: true, casesReset, accountMember: memberNow, registrationHandover, followUp } };
+  });
+  let done: Done;
+  try {
+    done = await unit;
+  } catch (e) {
+    if (e instanceof CaseBusyError) return { ok: false, error: 'case_busy_try_again' };
+    throw e;
+  }
+  if (!done.ok) return refused(done.error);
+  return {
+    ok: true,
+    sub,
+    matchedBy,
+    caseId: anchor.caseId,
+    casesReset: done.casesReset,
+    accountMember: done.accountMember,
+    registrationHandover: done.registrationHandover,
+    paidMembership,
+    followUp: done.followUp,
+    signedWebhooks: [signedDecision(opts.webhookSecret, { caseId: anchor.caseId, externalUserId: sub, kind: 'rejected', occurredAt: now })],
+  };
 }
 
 /** Step 1 of dual control: an admin requests a subpoena/dispute unlock. */

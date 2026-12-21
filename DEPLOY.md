@@ -117,6 +117,8 @@ again.
 
 A verification move also hands the old account's STARK member registration over: its row leaves `stark_member_commitments` (one row per person) so the new account can register its own commitment, and the old leaf's revoke is held in `stark_member_handover_revokes` (created on boot by the STARK attestor, or by the first move that needs it). Nothing is posted on chain until a super admin confirms it (`POST /admin/kyc/move-person/confirm-revoke`, console button "Revoke old leaf"); the confirm queues the revoke once on the attestor outbox and the worker posts it at its next run. Until then the old account's member standing lapses through the KYC gate. Rollback note: rolling back to a build before this one does not restore the `stark_member_commitments` rows a move removed, and held revokes stay pending (unsent) until a build with the confirm route is back.
 
+**Reset verification (super admins, `POST /admin/kyc/reset-person`, console box "Reset verification").** Finds one account by email, identity subject, linked wallet or case id (ambiguous refused) and, in one transaction: marks its verified, pending and created cases `revoked` (kept), releases its one-person record (person, tags, links) so the same document can verify again, and removes its STARK registration with the old leaf revoke held for the same confirm as a move (`/admin/kyc/move-person/confirm-revoke`, keyed by the reset's case id). Refused while a case is on legal hold or while the person is verified on another account. Paid membership and any token mint are reported, not changed. Audited as `kyc.person.reset` (hashed person refs, no PII). No new env vars or tables.
+
 \*`KYC_WEBHOOK_SECRET` is only needed when the KYC vendor webhook is wired; safe to
 set now so it's ready.
 
