@@ -103,6 +103,8 @@ again.
 | `REDIS_PASSWORD` | **yes** | compose builds `REDIS_URL` from it. (Or set `REDIS_URL` directly.) |
 | `KYC_WEBHOOK_SECRET` | **yes**\* | shared secret for `POST /kyc/_set`,`/kyc/_revoke`; unset = those endpoints disabled |
 | `KYC_STATUS_SECRETS` / `KYC_STATUS_SECRET` | for `GET /kyc/status` | per-caller status secrets `name:secret,…` (one per relying service, e.g. `membership:…,treasury-signer:…`) and/or one `KYC_STATUS_SECRET`. **No fallback to `KYC_WEBHOOK_SECRET`**: unset = `/kyc/status` disabled (503), and a status secret equal to the webhook secret also disables it |
+| `KYC_SUPER_ADMIN_SUBS` | optional | comma-separated subjects (each also in `KYC_ADMIN_SUBS`) allowed to move a member's verification to a new account (`POST /admin/kyc/move-person`, the console's "Move verification here"). Unset = nobody can (fail closed). Regular KYC admins never can |
+| `KYC_SUPER_ADMIN_SELF_MOVE` | optional | `on` lets a super admin move a verification to or from **their own** account. Off by default (any other value is off). Switch it on only for a deliberate test of the move on your own accounts, and off again after |
 | `CITRATE_RPC_URL` | optional | chain-40204 RPC; enables EIP-1271 (Safe/contract-wallet) logins. EOA + WalletConnect work without it |
 | `WALLETCONNECT_PROJECT_ID` | optional | enables the login-page QR/mobile connector (not fail-closed) |
 | `LINKEDIN_CLIENT_ID` / `LINKEDIN_CLIENT_SECRET` | optional | LinkedIn app for `GET /oauth/linkedin/start` and `/oauth/linkedin/callback`; either unset = `/start` answers 503. Own 1Password item `identity.linkedin-relay`; see [`docs/OAUTH_LINKEDIN.md`](docs/OAUTH_LINKEDIN.md) |

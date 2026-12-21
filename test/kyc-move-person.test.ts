@@ -195,19 +195,86 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ selfMove: true });
   });
 
-  it('refuses a target case of another person, leaving both accounts exactly as they were', async () => {
+  it('refuses a target case of another person: the unit rolls back and only the refusal row is written', async () => {
+    // The in-memory database does not roll back across statements, so the rollback itself is
+    // proven on a real Postgres (kyc-person-bind-real-pg.test.ts, "move"). Here: what is SENT.
     const oldId = await verifiedOld();
-    const personId = (await gate.caseBinding(oldId))!.personId;
-    // A different person's case, even one claiming a duplicate-person hold (a different person bound elsewhere).
+    // A different person's case, even one held as a duplicate (of a different verified person).
     await verifiedOld('sub-bob', BOB);
     const bobAgain = await pendingCase('sub-other', BOB, { person: 'refused', personReason: 'duplicate-person' });
-    expect(await move(bobAgain)).toEqual({ ok: false, error: 'target_not_same_person' });
+    const log: string[] = [];
+    const q = {
+      async query(text: string, params?: unknown[]) {
+        log.push(text.replace(/\s+/g, ' ').trim());
+        return pool.query(text, params as never);
+      },
+    };
+    const s = new KycCaseStore(q as never);
+    const g = new DedupGate({ index: new DedupIndex(q as never), keySource });
+    const r = await moveVerificationToAccount(s, new KycAuditLog(q as never), {
+      actor: SUPER,
+      superAdmins: [SUPER],
+      allowSelfMove: false,
+      fromSub: 'sub-old',
+      toCaseId: bobAgain,
+      reason: REASON,
+      webhookSecret: 'wh',
+      onePerson: onePerson({ gate: g }),
+    });
+    expect(r).toEqual({ ok: false, error: 'target_not_same_person' });
+    const isWrite = (t: string) => /^(INSERT|UPDATE|DELETE)\b/i.test(t);
+    const begin = log.indexOf('BEGIN');
+    const rollback = log.indexOf('ROLLBACK');
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(rollback).toBeGreaterThan(begin);
+    expect(log).not.toContain('COMMIT');
+    // Both case rows are locked before anything is written.
+    const locks = log.slice(begin, rollback).filter((t) => /^SELECT case_id FROM kyc_cases WHERE case_id = \$1 FOR UPDATE$/.test(t));
+    expect(locks.length).toBe(2);
+    // No write before the unit; after the rollback only the refusal row.
+    expect(log.slice(0, begin).filter(isWrite)).toEqual([]);
+    expect(log.slice(rollback).filter(isWrite).length).toBe(1);
+    expect(log[log.length - 1]).toMatch(/^INSERT INTO kyc_audit/);
     expect((await store.getCase(bobAgain))?.status).toBe('pending');
-    expect(await gate.caseBinding(bobAgain)).toBeNull();
     expect((await store.getCase(oldId))?.status).toBe('verified');
-    expect((await gate.caseBinding(oldId))?.personId).toBe(personId);
-    expect((await memberGate('sub-old')).ok).toBe(true);
-    expect((await audit.verifyChain()).ok).toBe(true);
+    expect((await rows(bobAgain, 'kyc.person.move.refused')).map((x) => x.detail?.['error'])).toEqual(['target_not_same_person']);
+  });
+
+  it('a move is one unit: both case rows locked, every write between BEGIN and COMMIT, the audit rows last', async () => {
+    await verifiedOld();
+    const newId = await duplicateNew();
+    const log: string[] = [];
+    const q = {
+      async query(text: string, params?: unknown[]) {
+        log.push(text.replace(/\s+/g, ' ').trim());
+        return pool.query(text, params as never);
+      },
+    };
+    const s = new KycCaseStore(q as never);
+    const g = new DedupGate({ index: new DedupIndex(q as never), keySource });
+    const r = await moveVerificationToAccount(s, new KycAuditLog(q as never), {
+      actor: SUPER,
+      superAdmins: [SUPER],
+      allowSelfMove: false,
+      fromSub: 'sub-old',
+      toCaseId: newId,
+      reason: REASON,
+      webhookSecret: 'wh',
+      onePerson: onePerson({ gate: g }),
+    });
+    expect(r.ok).toBe(true);
+    const isWrite = (t: string) => /^(INSERT|UPDATE|DELETE)\b/i.test(t);
+    const begin = log.indexOf('BEGIN');
+    const commit = log.indexOf('COMMIT');
+    expect(commit).toBeGreaterThan(begin);
+    expect(log).not.toContain('ROLLBACK');
+    expect(log.filter((t, i) => isWrite(t) && (i < begin || i > commit))).toEqual([]);
+    const writes = log.slice(begin, commit).filter(isWrite).map((t) => /^(?:INSERT INTO|UPDATE|DELETE FROM) (\w+)/i.exec(t)![1]);
+    for (const table of ['kyc_dedup_case_links', 'kyc_adult_checks', 'kyc_cases', 'kyc_audit']) expect(writes, table).toContain(table);
+    // Nothing new in the person or its tags: the one-person record stays one person.
+    expect(writes).not.toContain('kyc_dedup_persons');
+    expect(writes).not.toContain('kyc_dedup_tags');
+    expect(writes.slice(-2)).toEqual(['kyc_audit', 'kyc_audit']);
   });
 
   it('refuses unrelated or malformed requests with clear codes', async () => {

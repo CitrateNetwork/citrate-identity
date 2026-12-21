@@ -404,6 +404,16 @@ export class KycCaseStore {
     });
   }
 
+  /**
+   * Take the row lock of a SECOND case inside a {@link withCaseLock} unit (call it on
+   * `store.on(q)`). Bounded by the unit's lock timeout, so a unit holding the other case in the
+   * opposite order makes this one fail with {@link CaseBusyError} instead of waiting. Used by the
+   * super-admin verification move (admin-kyc-actions.ts), which changes two cases in one unit.
+   */
+  async lockCaseRow(caseId: string): Promise<void> {
+    await this.pool.query('SELECT case_id FROM kyc_cases WHERE case_id = $1 FOR UPDATE', [caseId]);
+  }
+
   async ensureSchema(): Promise<void> {
     await serializeSchema(async () => {
       if ((await this.pool.query(CASES_EXISTS_SQL)).rows.length === 0) {

@@ -11,11 +11,13 @@
 /**
  * @param opts.reviewerReading whether the server accepts a reviewer-entered document reading
  *   (KYC_REVIEWER_READING=on, never in production). Only then does the console ask for one.
+ * @param opts.superAdmin whether the signed-in admin is in KYC_SUPER_ADMIN_SUBS. Only then does a
+ *   waiting case offer "Move verification here" (KYC-MOVE-065). The server checks it again.
  * @param csrfToken session-bound token (PBA-L3a-001). Embedded in a meta tag and
  *   sent as `x-csrf-token` on every state-changing fetch; base64url, so safe in
  *   an attribute without escaping.
  */
-export function renderAdminKycUI(csrfToken: string, opts: { reviewerReading?: boolean } = {}): string {
+export function renderAdminKycUI(csrfToken: string, opts: { reviewerReading?: boolean; superAdmin?: boolean } = {}): string {
   if (!/^[A-Za-z0-9_-]*$/.test(csrfToken)) throw new Error('renderAdminKycUI: csrf token must be base64url');
   return `<!doctype html>
 <html lang="en" data-theme="light"><head>
@@ -62,6 +64,7 @@ tbody tr:last-child td { border-bottom:0; }
 .act .approve { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
 .act .reject { background:var(--surface-2); color:var(--danger); border-color:var(--border-strong); margin-left:.35rem; }
 .act .reopen { background:var(--surface-2); color:var(--text-1); border-color:var(--border-strong); }
+.act .move { background:var(--surface-2); color:var(--text-1); border-color:var(--border-strong); margin-left:.35rem; }
 .act button:hover { filter:brightness(1.04); }
 .empty { padding:2.5rem 1rem; text-align:center; color:var(--text-3); }
 .foot { color:var(--text-3); font-size:12px; margin-top:1rem; }
@@ -89,6 +92,7 @@ tbody tr:last-child td { border-bottom:0; }
   let filter = 'pending';
   const CSRF = document.querySelector('meta[name="csrf-token"]').getAttribute('content');
   const REVIEWER_READING = ${opts.reviewerReading === true ? 'true' : 'false'};
+  const SUPER_ADMIN = ${opts.superAdmin === true ? 'true' : 'false'};
   // What a refusal code means for the reviewer. Codes only: nothing here is case data.
   const REFUSALS = {
     document_unreadable_reverify_required: 'The document could not be read (name and date of birth). The member must verify again with a readable document. Nothing was changed.',
@@ -119,6 +123,26 @@ tbody tr:last-child td { border-bottom:0; }
     case_revoked: 'This credential was revoked and cannot be approved again.',
     one_person_gate_unavailable: 'The one-person check is not available, so nothing can be approved now.',
     'one_person_check_refused:duplicate-person': 'Refused: this document already belongs to a verified member. A second record is never created here. If the member believes this is wrong, they should contact support.',
+    // Move verification to a new account (super admins only).
+    super_admin_required: 'Only a super admin can move a verification. Nothing was changed.',
+    self_move_refused: 'You cannot move a verification to or from your own account. Nothing was changed.',
+    self_move_check_unavailable: 'The check that neither account is yours could not be completed, so nothing was changed. Try again.',
+    same_account: 'The old account and this case belong to the same account. Nothing was changed.',
+    target_case_not_owned_by_to_sub: 'This case belongs to a different account than the one named. Nothing was changed.',
+    target_case_not_pending: 'This case is not waiting for review, so there is nothing to move. Nothing was changed.',
+    target_case_superseded: 'The new account has a newer case; move to that one. Nothing was changed.',
+    from_not_verified: 'The old account has no live verification to move. Nothing was changed.',
+    from_not_bound: 'The old account\'s verification is not linked to a person record, so there is nothing to move. Nothing was changed.',
+    target_not_duplicate_person: 'This case is not waiting because its document matched an already verified member, so a move does not apply. Review it normally. Nothing was changed.',
+    target_not_same_person: 'This case\'s document does not belong to the same person as the old account. Nothing was changed.',
+    rate_limited: 'Too many moves in the last hour. Nothing was changed; try again later.',
+  };
+  const FOLLOW_UP = {
+    old_account_registration_kept_on_chain: 'The old account\'s member registration stays on chain; its standing has lapsed because the old account is no longer verified. A revoke on chain is a separate step.',
+    new_account_registration_held_by_old_account: 'The new account cannot register as a member until the old account\'s registration record is handled.',
+    old_account_token_mint_on_record: 'The old account has a member token mint on record.',
+    new_account_token_mint_held_by_old_account: 'The new account cannot get a member token until the old account\'s mint record is handled.',
+    old_account_member_records_unreadable: 'The old account\'s member records could not be read; check them by hand.',
   };
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
   const fmt = (t) => { try { return new Date(t).toLocaleString(); } catch { return String(t); } };
@@ -137,7 +161,9 @@ tbody tr:last-child td { border-bottom:0; }
         const canReopen = c.status === 'rejected' && c.screeningResult !== 'hit';
         const act = canAct
           ? '<div class="act"><button class="approve" data-id="' + esc(c.caseId) + '" data-d="verified">Approve</button>'
-            + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button></div>'
+            + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button>'
+            + (SUPER_ADMIN ? '<button class="move" data-move="' + esc(c.caseId) + '" data-sub="' + esc(c.externalUserId) + '" title="Super admin: move a member\'s verification from their old account to this case.">Move verification here</button>' : '')
+            + '</div>'
           : canReopen
             ? '<div class="act"><button class="reopen" data-reopen="' + esc(c.caseId) + '" title="Send this case back to capture. This does not approve it.">Reopen</button></div>'
             : '<span class="mono">—</span>';
@@ -168,8 +194,32 @@ tbody tr:last-child td { border-bottom:0; }
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
   }
 
+  // Super admin: move a verification from the member's old account to this (new) account's case.
+  // Confirm step and a written reason; the server re-checks everything and refuses by code.
+  async function movePerson(b) {
+    const toCaseId = b.getAttribute('data-move'), toSub = b.getAttribute('data-sub');
+    const fromSub = prompt('Move a verification to this account. Old account subject (the account that holds the verification now):');
+    if (!fromSub) return;
+    const reason = prompt('Why is this verification being moved? (required, at least 10 characters; recorded in the audit log)');
+    if (reason === null) return;
+    const ok = confirm('Move the verification from the old account\n  ' + fromSub.trim() + '\nto this account\n  ' + toSub + '\n\nThe old account stops being verified, this case becomes verified, and the move is recorded in the audit log. Nothing is written on chain. Continue?');
+    if (!ok) return;
+    b.disabled = true;
+    try {
+      const r = await fetch('/admin/kyc/move-person', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify({ fromSub: fromSub.trim(), toCaseId, toSub, reason }) });
+      const j = await r.json();
+      if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); b.disabled = false; return; }
+      if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); b.disabled = false; return; }
+      const notes = (j.followUp || []).map((k) => '- ' + (FOLLOW_UP[k] || k)).join('\n');
+      const delivered = j.entitlementDelivered && j.entitlementDelivered.newAccount === false ? '\n\nThe decision was not delivered to the new account (its status will not change yet). Repeat the move to retry.' : '';
+      alert((j.alreadyMoved ? 'This move was already made; nothing changed.' : 'Moved. This account is now verified and the old account is not.') + (notes ? '\n\n' + notes : '') + delivered);
+      load();
+    } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
+  }
+
   rows.addEventListener('click', async (ev) => {
     const ro = ev.target.closest('button[data-reopen]'); if (ro) { await reopen(ro); return; }
+    const mv = ev.target.closest('button[data-move]'); if (mv) { await movePerson(mv); return; }
     const b = ev.target.closest('button[data-id]'); if (!b) return;
     const caseId = b.getAttribute('data-id'), decision = b.getAttribute('data-d');
     const reason = decision === 'rejected' ? (prompt('Reason for rejection?') || 'rejected by admin') : 'approved by admin';

@@ -19,7 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { KycCaseStore, type PgLike } from '../src/kyc-cases-pg.js';
 import { KycAuditLog } from '../src/kyc-audit-pg.js';
 import { newDek, openBytes, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
-import { adjudicateCase, bindVerifiedCaseToPerson, type AdjudicationOnePerson } from '../src/admin-kyc-actions.js';
+import { adjudicateCase, bindVerifiedCaseToPerson, moveVerificationToAccount, type AdjudicationOnePerson } from '../src/admin-kyc-actions.js';
 import { DedupGate, DedupIndex, type DedupKeySource } from '../src/kyc-dedup.js';
 import { documentReaderOf, type DocumentReading } from '../src/kyc-person-link.js';
 import { checkKycPerson } from '../src/sbt/eligibility.js';
@@ -78,6 +78,17 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
       approve: (caseId: string, actor: string, log: KycAuditLog = audit) =>
         adjudicateCase(store, log, { actor, caseId, decision: 'verified', reason: 'manual review', webhookSecret: 'wh', onePerson: onePerson() }),
       backfill: (caseId: string) => bindVerifiedCaseToPerson(store, audit, { actor: 'admin-operator', caseId, onePerson: onePerson() }),
+      move: (fromSub: string, toCaseId: string) =>
+        moveVerificationToAccount(store, audit, {
+          actor: 'super-admin',
+          superAdmins: ['super-admin'],
+          allowSelfMove: false,
+          fromSub,
+          toCaseId,
+          reason: 'member lost access to the old account',
+          webhookSecret: 'wh',
+          onePerson: onePerson(),
+        }),
     };
   }
   type Proc = Awaited<ReturnType<typeof processOverDb>>;
@@ -227,5 +238,47 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
     }
     expect((await p2.approve(id, 'admin-2')).ok).toBe(true);
     await expectConsistent();
+  });
+  describe('move of a verification to a new account (KYC-MOVE-065)', () => {
+    /** The old account verified and bound; the new account's case held as a duplicate of that person. */
+    async function oldAndNew(newReading: DocumentReading) {
+      const ada: DocumentReading = { name: 'Testa Personne', dob: '1988-08-08', docNumber: 'TT9000001', issuingCountry: 'FRA' };
+      const oldId = await caseWithDocument('sub-old', 'pending', ada);
+      expect((await p1.approve(oldId, 'admin-1')).ok).toBe(true);
+      const newId = await caseWithDocument('sub-new', 'pending', newReading);
+      await p1.audit.record({ actor: 'system', action: 'case.auto_decision', caseId: newId, detail: { decision: 'needs-review', person: 'refused', personReason: 'duplicate-person' } });
+      const personId = (await p1.gate.caseBinding(oldId))!.personId;
+      return { oldId, newId, personId };
+    }
+
+    it('a refused move (the target is another person) leaves nothing: the old account keeps its link and its verification', async () => {
+      const { oldId, newId, personId } = await oldAndNew({ name: 'Other Sample', dob: '1990-01-02', docNumber: 'TT9000002', issuingCountry: 'FRA' });
+      expect(await p1.move('sub-old', newId)).toEqual({ ok: false, error: 'target_not_same_person' });
+      expect((await p1.gate.caseBinding(oldId))?.personId).toBe(personId);
+      expect(await p1.gate.caseBinding(newId)).toBeNull();
+      expect((await p1.store.getCase(oldId))?.status).toBe('verified');
+      expect((await p1.store.getCase(newId))?.status).toBe('pending');
+      expect((await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-old', Date.now())).ok).toBe(true);
+      expect((await p1.audit.verifyChain()).ok).toBe(true);
+      await expectConsistent();
+    });
+
+    it('a move commits as one: the new account verified with the same person, the old one revoked and unlinked', async () => {
+      const { oldId, newId, personId } = await oldAndNew({ name: 'PERSONNE TESTA', dob: '880808', docNumber: 'TT9000001', issuingCountry: 'FRA' });
+      // Two processes at once: one move commits, the other is answered as the idempotent repeat.
+      const [a, b] = await Promise.all([p1.move('sub-old', newId), p2.move('sub-old', newId)]);
+      expect(a.ok && b.ok).toBe(true);
+      expect([a, b].filter((r) => r.ok && r.alreadyMoved).length).toBe(1);
+      expect((await p1.gate.caseBinding(newId))?.personId).toBe(personId);
+      expect(await p1.gate.caseBinding(oldId)).toBeNull();
+      expect((await p1.store.getCase(oldId))?.status).toBe('revoked');
+      expect((await p1.store.getCase(newId))?.status).toBe('verified');
+      expect(await count('SELECT count(*)::int AS n FROM kyc_dedup_persons')).toBe(1);
+      expect(await count(`SELECT count(*)::int AS n FROM kyc_audit WHERE action = 'kyc.person.move'`)).toBe(2);
+      expect((await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-old', Date.now())).ok).toBe(false);
+      expect((await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-new', Date.now())).ok).toBe(true);
+      expect((await p1.audit.verifyChain()).ok).toBe(true);
+      await expectConsistent();
+    });
   });
 });

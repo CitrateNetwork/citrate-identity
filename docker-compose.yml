@@ -191,6 +191,12 @@ services:
       KYC_INFERENCE_URL: ${KYC_INFERENCE_URL:-}
       KYC_INFERENCE_TOKEN: ${KYC_INFERENCE_TOKEN:-}
       KYC_ADMIN_SUBS: ${KYC_ADMIN_SUBS:-}
+      # Super admins (also in KYC_ADMIN_SUBS): only they may move a member's verification to a new
+      # account (POST /admin/kyc/move-person). Unset = nobody. KYC_SUPER_ADMIN_SELF_MOVE=on lets a
+      # super admin move a verification to or from their own account (off by default; switch it on
+      # only for a deliberate test of the move and off again after).
+      KYC_SUPER_ADMIN_SUBS: ${KYC_SUPER_ADMIN_SUBS:-}
+      KYC_SUPER_ADMIN_SELF_MOVE: ${KYC_SUPER_ADMIN_SELF_MOVE:-}
       # Where engine and admin decisions are delivered (src/kyc-decision-delivery.ts). Unset = this
       # container on loopback (http://127.0.0.1:$PORT/kyc/webhook), which is what production needs:
       # the container cannot reach its own public name. KYC_REDELIVER_ON_BOOT=off skips the boot
