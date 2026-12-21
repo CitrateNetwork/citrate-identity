@@ -448,6 +448,12 @@ export class DedupIndex {
     return row ? String(row.person_id) : null;
   }
 
+  /** The cases linked to a person (any account). */
+  async casesOfPerson(personId: string): Promise<string[]> {
+    const r = await this.pool.query('SELECT case_id FROM kyc_dedup_case_links WHERE person_id = $1 ORDER BY case_id', [personId]);
+    return (r.rows as Record<string, unknown>[]).map((x) => String(x.case_id));
+  }
+
   /** Erase a person and every tag (right to erasure, retention end). */
   async erasePerson(personId: string): Promise<void> {
     await this.pool.query('DELETE FROM kyc_dedup_tags WHERE person_id = $1', [personId]);
@@ -514,6 +520,21 @@ export class DedupGate {
     if (!personId) return null;
     const p = await this.deps.index.getPerson(personId);
     return p ? { personId, status: p.status } : null;
+  }
+
+  /** The cases linked to a person, from any account (KYC-RESET-065). */
+  async casesOfPerson(personId: string): Promise<string[]> {
+    return this.deps.index.casesOfPerson(personId);
+  }
+
+  /**
+   * KYC-RESET-065: release a person's one-person record so the same document can verify again:
+   * the person, its tags, issuer tags, member-token person tag and case links are removed (the
+   * same rows as the right-to-erasure path, DedupIndex.erasePerson). Run on the reset's
+   * transaction session. The audit row of the reset keeps only a hash of the person id.
+   */
+  async releasePerson(personId: string): Promise<void> {
+    await this.deps.index.erasePerson(personId);
   }
 
   /**

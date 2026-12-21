@@ -26,6 +26,10 @@
  *                                  `kyc.person.move`). Not to or from the super admin's own account
  *                                  unless KYC_SUPER_ADMIN_SELF_MOVE=on. The old account's STARK
  *                                  registration is handed over and its old leaf revoke HELD.
+ *   POST /reset-person             {identifier, reason, preview?} SUPER ADMIN ONLY: reset a member's
+ *                                  verification by email, subject, linked wallet or case id so they
+ *                                  can verify again (KYC-RESET-065); the old leaf revoke is held
+ *                                  for the confirm below, keyed by the reset's case id.
  *   POST /move-person/confirm-revoke {toCaseId} SUPER ADMIN ONLY: queue the held old leaf revoke
  *                                  of a move on the attestor outbox, exactly once (audited
  *                                  `kyc.person.move.revoke_confirmed`). 503 while the attestor is
@@ -68,6 +72,8 @@ import {
   deleteUser,
   listCases,
   casesWithHeldRevoke,
+  resetVerification,
+  type ResetLookup,
   confirmMoveRevoke,
   type HandoverRevokeConfirmer,
   moveVerificationToAccount,
@@ -88,6 +94,7 @@ export const ADMIN_STATE_CHANGING_ROUTES: readonly string[] = [
   '/admin/kyc/reopen',
   '/admin/kyc/move-person',
   '/admin/kyc/move-person/confirm-revoke',
+  '/admin/kyc/reset-person',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',
@@ -246,6 +253,36 @@ function movePaidClient(): PaidMembershipClient | null {
   } catch {
     return null;
   }
+}
+
+const resetLimiter = new InMemoryRateLimiter();
+
+const RESET_REFUSAL_STATUS: Record<string, number> = {
+  identifier_not_found: 404,
+  identifier_ambiguous: 409,
+  legal_hold: 409,
+  person_verified_on_other_account: 409,
+  changed_meanwhile_try_again: 409,
+  case_busy_try_again: 409,
+  super_admin_required: 403,
+  rate_limited: 429,
+  identity_lookup_unavailable: 503,
+  one_person_gate_unavailable: 503,
+  self_reset_refused: 403,
+  self_reset_check_unavailable: 503,
+};
+
+/** The HTTP status of a reset refusal (400 unless listed). */
+export function resetRefusalStatus(code: string): number {
+  return RESET_REFUSAL_STATUS[code] ?? 400;
+}
+
+/** The identifier lookups of a reset: the user store (email) and the wallet registry. */
+function resetLookup(): ResetLookup {
+  return {
+    subByEmail: async (email) => (await getUserStore().findByEmail(email))?.id ?? null,
+    ownerOfWallet: (address) => getWalletRegistry().ownerOf(address),
+  };
 }
 
 const CONFIRM_REVOKE_STATUS: Record<string, number> = {
@@ -464,7 +501,7 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
       const cases = await listCases(store, status);
       // Super admins: flag the cases whose move holds an old-leaf revoke for a confirm.
       if (!superAdminSubs().includes(actor)) return sendJson(ctx.res, 200, { cases });
-      const held = await casesWithHeldRevoke(store, cases.filter((c) => c.status === 'verified').map((c) => c.caseId));
+      const held = await casesWithHeldRevoke(store, cases.map((c) => c.caseId));
       return sendJson(ctx.res, 200, { cases: cases.map((c) => (held.has(c.caseId) ? { ...c, heldRevoke: true } : c)) });
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/case') {
@@ -527,6 +564,37 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
         const r = await reopenRejectedCase(store, audit, { actor, caseId, reason, linkage });
         if (r.ok) return sendJson(ctx.res, 200, r);
         return sendJson(ctx.res, r.error === 'case_not_found' ? 404 : r.error === 'case_busy_try_again' ? 409 : 400, r);
+      }
+      if (ctx.path === '/admin/kyc/reset-person') {
+        // Super admins only, after the session, admin and CSRF guards above.
+        const superAdmins = superAdminSubs();
+        if (!superAdmins.includes(actor)) return sendJson(ctx.res, 403, { ok: false, error: 'super_admin_required' });
+        const identifier = str(body['identifier']);
+        const reason = str(body['reason']);
+        const preview = body['preview'] === true;
+        if (!identifier || (!reason && !preview)) return sendJson(ctx.res, 400, { ok: false, error: 'identifier_reason_required' });
+        const r = await resetVerification(store, audit, {
+          actor,
+          superAdmins,
+          identifier,
+          reason: reason ?? '',
+          webhookSecret,
+          gate: (await adjudicationOnePerson(undefined, store, getDek)).gate,
+          lookup: resetLookup(),
+          linkage: subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() }),
+          // One switch for the own-account rule of the move and the reset (Rule 9).
+          allowSelfReset: superAdminSelfMoveEnabled(),
+          paid: movePaidClient(),
+          limiter: resetLimiter,
+          preview,
+        });
+        if (!r.ok) return sendJson(ctx.res, resetRefusalStatus(r.error), r);
+        if (!('signedWebhooks' in r)) return sendJson(ctx.res, 200, r);
+        // The account's claim goes to the unchanged /kyc/webhook entitlement path as not verified.
+        const [hook] = r.signedWebhooks;
+        const entitlementDelivered = hook ? await deliverDecision(hook) : false;
+        const { signedWebhooks: _hooks, ...result } = r;
+        return sendJson(ctx.res, 200, { ...result, entitlementDelivered });
       }
       if (ctx.path === '/admin/kyc/move-person/confirm-revoke') {
         // Super admins only, after the session, admin and CSRF guards above.

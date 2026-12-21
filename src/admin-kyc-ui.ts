@@ -80,6 +80,7 @@ tbody tr:last-child td { border-bottom:0; }
     <button data-s="verified">Verified</button>
     <button data-s="rejected">Rejected</button>
   </div>
+  ${opts.superAdmin === true ? '<div class="card" style="padding:12px;margin-bottom:12px"><label for="reset-identifier"><b>Reset verification</b> (super admin): email, identity subject, linked wallet or case id</label><br><input id="reset-identifier" autocomplete="off" style="width:60%" placeholder="identifier"> <button id="reset-find" class="move">Find</button></div>' : ''}
   <div class="card"><table>
     <thead><tr><th>Subject</th><th>Status</th><th>Decision</th><th>Screening</th><th>Created</th><th>Action</th></tr></thead>
     <tbody id="rows"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
@@ -140,6 +141,15 @@ tbody tr:last-child td { border-bottom:0; }
     // Confirm the held revoke of the old account's member leaf (super admins only).
     no_move_on_record: 'No verification move is recorded for this case, so there is no old leaf to revoke. Nothing was changed.',
     no_pending_revoke: 'This move held no revoke: the old account had no member registration that could still be on chain. Nothing was changed.',
+    // Reset verification (super admins only).
+    identifier_not_found: 'No account with a KYC record matches that identifier. Nothing was changed.',
+    identifier_ambiguous: 'That identifier matches more than one account. Use the identity subject or a case id instead. Nothing was changed.',
+    identity_lookup_unavailable: 'The account lookup is not available right now. Nothing was changed; try again.',
+    legal_hold: 'A case of this account is on legal hold, so it cannot be reset. Nothing was changed.',
+    person_verified_on_other_account: 'This person\\'s current verification is on another account (for example after a move), so this account\\'s record cannot be released. Reset the account that holds the current verification instead, if that is what you mean. Nothing was changed.',
+    self_reset_refused: 'You cannot reset the verification of your own account. Nothing was changed.',
+    self_reset_check_unavailable: 'The check that this account is not yours could not be completed, so nothing was changed. Try again.',
+    changed_meanwhile_try_again: 'The account\\'s cases changed while this ran. Nothing was changed; try again.',
     old_leaf_add_pending: 'The old account\\'s member leaf is still waiting to be added on chain. Try again after the next root post. Nothing was changed.',
     attestor_unavailable: 'The member attestor is not running right now, so nothing can be queued. Nothing was changed; try again later.',
   };
@@ -263,6 +273,49 @@ tbody tr:last-child td { border-bottom:0; }
       alert(j.alreadyConfirmed ? 'The revoke was already confirmed; nothing more was sent.' : 'Revoke queued. The attestor posts it at its next run.');
     } catch (e) { alert('Error: ' + (e.message || e)); }
   }
+
+  const RESET_NOTES = {
+    registration_handed_over: 'The member registration was removed; the member registers again after verifying.',
+    old_leaf_revoke_pending_confirm: 'The old member leaf is still on chain (its standing has lapsed). Its revoke is held until you confirm it.',
+    token_mint_on_record: 'A member token mint is on record for this account. It was not changed.',
+    member_records_unreadable: 'The member records could not be read; check them by hand.',
+    paid_membership_kept: 'Paid membership is per account and stays.',
+    paid_membership_unreadable: 'The paid membership status could not be read.',
+  };
+  // Super admin: reset a member's verification by an identifier. Find (nothing written), then a
+  // reason and a confirm.
+  async function resetPerson() {
+    const box = document.getElementById('reset-identifier');
+    const identifier = (box.value || '').trim();
+    if (!identifier) return;
+    const post = async (body) => {
+      const r = await fetch('/admin/kyc/reset-person', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify(body) });
+      return { r, j: await r.json() };
+    };
+    try {
+      const p = await post({ identifier, preview: true });
+      if (!p.r.ok) { alert(REFUSALS[p.j.error] || ('Failed: ' + (p.j.reason || p.j.error || p.r.status))); return; }
+      const f = p.j;
+      const cases = (f.cases || []).map((c) => '  ' + c.caseId + '  ' + c.status + (c.legalHold ? '  (legal hold)' : '')).join('\\n');
+      const found = 'Found by ' + f.matchedBy + ': account\\n  ' + f.sub + '\\nVerified now: ' + (f.verified ? 'yes' : 'no') + '\\nPerson record: ' + (f.personBound ? 'yes' : 'no')
+        + '\\nMember registration: ' + (f.accountMember ? f.accountMember.registration : 'unknown') + ', token mint: ' + (f.accountMember ? f.accountMember.tokenMint : 'unknown')
+        + '\\nPaid membership: ' + f.paidMembership + '\\nCases:\\n' + cases;
+      const reason = prompt(found + '\\n\\nWhy is this verification being reset? (required, at least 10 characters; recorded in the audit log)');
+      if (reason === null) return;
+      if (!confirm('Reset the verification of\\n  ' + f.sub + '\\n\\nIts cases are marked revoked (kept), its verified standing ends, its one-person record is released so the member can verify again from scratch, and its member registration is removed (the old leaf revoke is held for your confirm). Nothing is written on chain now. Continue?')) return;
+      const { r, j } = await post({ identifier, reason });
+      if (!r.ok) { alert(REFUSALS[j.error] || ('Failed: ' + (j.reason || j.error || r.status))); return; }
+      if (j.alreadyReset) { alert('This account was already reset; nothing changed.' + (j.entitlementDelivered === false ? ' The decision notice could not be delivered; try again later.' : ' The decision notice was sent again.')); return; }
+      const notes = (j.followUp || []).map((k) => '- ' + (RESET_NOTES[k] || k)).join('\\n');
+      const delivered = j.entitlementDelivered === false ? '\\n\\nThe decision was not delivered to the account (its claim is not updated yet). Run the reset again to re-send.' : '';
+      alert('Reset. The member can sign in and verify again.' + (notes ? '\\n\\n' + notes : '') + delivered);
+      if (j.registrationHandover && j.registrationHandover.pendingRevokes > 0) await confirmRevoke(j.caseId);
+      box.value = '';
+      load();
+    } catch (e) { alert('Error: ' + (e.message || e)); }
+  }
+  const resetFind = document.getElementById('reset-find');
+  if (resetFind) resetFind.addEventListener('click', resetPerson);
 
   rows.addEventListener('click', async (ev) => {
     const rv = ev.target.closest('button[data-revoke]'); if (rv) { rv.disabled = true; await confirmRevoke(rv.getAttribute('data-revoke')); rv.disabled = false; return; }

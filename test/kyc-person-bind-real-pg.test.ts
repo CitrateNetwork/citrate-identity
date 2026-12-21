@@ -19,7 +19,8 @@ import { randomBytes } from 'node:crypto';
 import { KycCaseStore, type PgLike } from '../src/kyc-cases-pg.js';
 import { KycAuditLog } from '../src/kyc-audit-pg.js';
 import { newDek, openBytes, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
-import { adjudicateCase, bindVerifiedCaseToPerson, moveVerificationToAccount, type AdjudicationOnePerson } from '../src/admin-kyc-actions.js';
+import { adjudicateCase, bindVerifiedCaseToPerson, moveVerificationToAccount, resetVerification, type AdjudicationOnePerson } from '../src/admin-kyc-actions.js';
+import { PgStarkCommitmentStore } from '../src/attestor/stark-commitment-store.js';
 import { DedupGate, DedupIndex, type DedupKeySource } from '../src/kyc-dedup.js';
 import { documentReaderOf, type DocumentReading } from '../src/kyc-person-link.js';
 import { checkKycPerson } from '../src/sbt/eligibility.js';
@@ -241,6 +242,62 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
     expect((await p2.approve(id, 'admin-2')).ok).toBe(true);
     await expectConsistent();
   });
+  describe('reset of a verification (KYC-RESET-065)', () => {
+    it('a reset is one transaction: when its last write fails, the cases, the person record and the member registration are all intact; a retry resets', async () => {
+      const ada: DocumentReading = { name: 'Testa Personne', dob: '1988-08-08', docNumber: 'TT9000001', issuingCountry: 'FRA' };
+      const id = await caseWithDocument('sub-reset', 'pending', ada);
+      expect((await p1.approve(id, 'admin-1')).ok).toBe(true);
+      const personId = (await p1.gate.caseBinding(id))!.personId;
+      const stark = new PgStarkCommitmentStore(p1.pool);
+      await p1.pool.query('DROP TABLE IF EXISTS stark_member_commitments');
+      await p1.pool.query('DROP TABLE IF EXISTS stark_member_handover_revokes');
+      await stark.ensureSchema();
+      expect(await stark.insert(personId, 'sub-reset', `0x${'ab'.repeat(48)}`, Date.now())).toBe(true);
+      const tables = ['kyc_dedup_persons', 'kyc_dedup_tags', 'kyc_dedup_case_links', 'kyc_dedup_issuers', 'kyc_dedup_sbt_tags', 'stark_member_commitments', 'stark_member_handover_revokes'];
+      const snapshot = async () => Object.fromEntries(await Promise.all(tables.map(async (t) => [t, await count(`SELECT count(*)::int AS n FROM ${t}`)] as const)));
+      const before = await snapshot();
+      expect(before['stark_member_handover_revokes']).toBe(0);
+
+      const failing = Object.create(p1.audit) as KycAuditLog;
+      failing.on = (q) => {
+        const inner = p1.audit.on(q);
+        inner.record = async (entry, at) => {
+          if (entry.action === 'kyc.person.reset') throw new Error('audit store down');
+          return KycAuditLog.prototype.record.call(inner, entry, at);
+        };
+        return inner;
+      };
+      const reset = (store: KycCaseStore, audit: KycAuditLog, gate: DedupGate) =>
+        resetVerification(store, audit, {
+          actor: 'super-admin',
+          superAdmins: ['super-admin'],
+          identifier: 'sub-reset',
+          reason: 'member asked to start over',
+          webhookSecret: 'wh',
+          gate,
+          lookup: { subByEmail: async () => null, ownerOfWallet: async () => null },
+        });
+      await expect(reset(p1.store, failing, p1.gate)).rejects.toThrow(/audit store down/);
+      expect((await p1.store.getCase(id))?.status).toBe('verified');
+      expect((await p1.gate.caseBinding(id))?.personId).toBe(personId);
+      expect(await stark.getBySub('sub-reset')).toMatchObject({ personId, status: 'active' });
+      expect(await snapshot()).toEqual(before);
+      expect(await count(`SELECT count(*)::int AS n FROM kyc_audit WHERE action = 'kyc.person.reset'`)).toBe(0);
+      expect((await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-reset', Date.now())).ok).toBe(true);
+      await expectConsistent();
+
+      // A retry from another process resets.
+      expect(await reset(p2.store, p2.audit, p2.gate)).toMatchObject({ ok: true, casesReset: [id], registrationHandover: { handedOver: true, pendingRevokes: 1 } });
+      expect((await p1.store.getCase(id))?.status).toBe('revoked');
+      expect(await p1.gate.caseBinding(id)).toBeNull();
+      expect(await stark.getBySub('sub-reset')).toBeNull();
+      expect(await count('SELECT count(*)::int AS n FROM kyc_dedup_persons')).toBe(0);
+      expect(await count('SELECT count(*)::int AS n FROM stark_member_handover_revokes')).toBe(1);
+      expect((await p1.audit.verifyChain()).ok).toBe(true);
+      await expectConsistent();
+    });
+  });
+
   describe('move of a verification to a new account (KYC-MOVE-065)', () => {
     /** The old account verified and bound; the new account's case held as a duplicate of that person. */
     async function oldAndNew(newReading: DocumentReading) {

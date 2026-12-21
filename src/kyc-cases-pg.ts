@@ -695,6 +695,17 @@ export class KycCaseStore {
     return row ? rowToCase(row) : undefined;
   }
 
+  /** Every case of a member that is not tombstoned, oldest first (KYC-RESET-065). */
+  async listCasesForUser(externalUserId: string): Promise<KycCase[]> {
+    const res = await this.pool.query(
+      `SELECT ${CASE_COLS} FROM kyc_cases
+       WHERE external_user_id = $1 AND tombstoned_at IS NULL
+       ORDER BY created_at ASC, case_id ASC`,
+      [externalUserId],
+    );
+    return (res.rows as Record<string, unknown>[]).map(rowToCase);
+  }
+
   /**
    * The member's latest DECIDED case (any status but `created` / `pending`), not tombstoned
    * (lane TIER-064). An open case is a capture under way, not a decision, so it never hides an
