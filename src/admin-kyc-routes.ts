@@ -17,6 +17,14 @@
  *   POST /reopen                   {caseId, reason} take a case an admin rejected by hand back to
  *                                  capture (never an approval; audited `case.reopen`). The engine's
  *                                  automatic rejection and a screening hit are refused.
+ *   POST /move-person              {fromSub, toCaseId, reason, toSub?, preview?} SUPER ADMIN ONLY
+ *                                  (`preview: true`: what the move would rest on, nothing written)
+ *                                  (KYC_SUPER_ADMIN_SUBS; unset refuses everyone): move a member's
+ *                                  verification from their old account to the new account's case
+ *                                  that the one-person rule holds as a duplicate (KYC-MOVE-065,
+ *                                  admin-kyc-actions.ts moveVerificationToAccount; audited
+ *                                  `kyc.person.move`). Not to or from the super admin's own account
+ *                                  unless KYC_SUPER_ADMIN_SELF_MOVE=on.
  *   POST /unlock/request           {caseId, reason} dual-control step 1
  *   POST /unlock/approve           {unlockId} dual-control step 2 → decrypt once
  *   POST /delete                   {sub} delete/tombstone a user (D3)
@@ -45,6 +53,8 @@ import type { CaseStatus } from './kyc-cases-pg.js';
 import { subjectLinkageOf } from './kyc-subject-link.js';
 import { getWalletRegistry } from './identity-registry.js';
 import { getUserStore } from './auth/stores.js';
+import { InMemoryRateLimiter } from './auth/rate-limit.js';
+import { paidMembershipFromEnv, type PaidMembershipClient } from './sbt/paid-membership.js';
 import {
   adjudicateCase,
   type AdjudicationOnePerson,
@@ -52,6 +62,7 @@ import {
   approveDsar,
   deleteUser,
   listCases,
+  moveVerificationToAccount,
   reopenRejectedCase,
   requestDsar,
   requestUnlock,
@@ -67,6 +78,7 @@ import {
 export const ADMIN_STATE_CHANGING_ROUTES: readonly string[] = [
   '/admin/kyc/adjudicate',
   '/admin/kyc/reopen',
+  '/admin/kyc/move-person',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',
@@ -160,6 +172,70 @@ export function reviewerReadingEnabled(env: NodeJS.ProcessEnv = process.env): bo
     return reviewerReadingMode(env) === 'on';
   } catch {
     return false; // production with the opt-in set, or a malformed value: off (fail closed)
+  }
+}
+
+/**
+ * KYC-MOVE-065: the super admins (owner decision 2026-12-21), a separate allowlist from
+ * KYC_ADMIN_SUBS parsed the same way. Only they may move a verification to a new account; a
+ * regular KYC admin cannot. Unset or empty means nobody (fail closed).
+ */
+export function superAdminSubs(env: NodeJS.ProcessEnv = process.env): string[] {
+  return parseAdminSubs(env.KYC_SUPER_ADMIN_SUBS);
+}
+
+/**
+ * KYC-MOVE-065: whether a super admin may move a verification to or from their OWN account.
+ * Off unless KYC_SUPER_ADMIN_SELF_MOVE is exactly `on` (case and spaces ignored); any other value
+ * is off (fail closed). Meant to be switched on for a deliberate test of the move on the super
+ * admin's own accounts and off again afterwards.
+ */
+export function superAdminSelfMoveEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.KYC_SUPER_ADMIN_SELF_MOVE ?? '').trim().toLowerCase() === 'on';
+}
+
+/**
+ * Moves per super admin per hour, per process (MOVE_RATE_LIMIT). The move is rare and one-person;
+ * a per-process budget bounds a runaway console without needing Redis here.
+ */
+const moveLimiter = new InMemoryRateLimiter();
+
+const MOVE_REFUSAL_STATUS: Record<string, number> = {
+  case_not_found: 404,
+  super_admin_required: 403,
+  self_move_refused: 403,
+  case_busy_try_again: 409,
+  rate_limited: 429,
+  // A dependency (the subject-link registry) failed; nothing was changed.
+  self_move_check_unavailable: 503,
+};
+
+/** The HTTP status of a move refusal (400 unless listed). */
+export function moveRefusalStatus(code: string): number {
+  return MOVE_REFUSAL_STATUS[code] ?? 400;
+}
+
+/**
+ * Deliver a move's two decision notices to /kyc/webhook, in order: the new account verified,
+ * then the old account not verified. Reports each delivery; a failed one is repaired by
+ * repeating the move (a repeat re-sends both, and the webhook reports the stored state).
+ */
+export async function deliverMoveDecisions(
+  hooks: readonly { body: Buffer; headers: Record<string, string> }[],
+  deliver: (signed: { body: Buffer; headers: Record<string, string> }) => Promise<boolean> = deliverDecision,
+): Promise<{ newAccount: boolean; oldAccount: boolean }> {
+  const [toHook, fromHook] = hooks;
+  const newAccount = toHook ? await deliver(toHook) : false;
+  const oldAccount = fromHook ? await deliver(fromHook) : false;
+  return { newAccount, oldAccount };
+}
+
+/** The paid-status check for the move's report; a half-set or malformed config reports `not_configured`. */
+function movePaidClient(): PaidMembershipClient | null {
+  try {
+    return paidMembershipFromEnv(process.env);
+  } catch {
+    return null;
   }
 }
 
@@ -351,7 +427,12 @@ export function mountAdminKycRoutes(provider: Provider): void {
           `${ADMIN_COOKIE}=${adminBinding('cookie', sessionKey)}; Path=/admin/kyc; HttpOnly; Secure; SameSite=Strict; Max-Age=${ADMIN_COOKIE_MAX_AGE_SEC}`,
         ],
       });
-      ctx.res.end(renderAdminKycUI(adminBinding('csrf', sessionKey), { reviewerReading: reviewerReadingEnabled() }));
+      ctx.res.end(
+        renderAdminKycUI(adminBinding('csrf', sessionKey), {
+          reviewerReading: reviewerReadingEnabled(),
+          superAdmin: superAdminSubs().includes(actor),
+        }),
+      );
       return;
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/cases') {
@@ -418,6 +499,47 @@ export function mountAdminKycRoutes(provider: Provider): void {
         const r = await reopenRejectedCase(store, audit, { actor, caseId, reason, linkage });
         if (r.ok) return sendJson(ctx.res, 200, r);
         return sendJson(ctx.res, r.error === 'case_not_found' ? 404 : r.error === 'case_busy_try_again' ? 409 : 400, r);
+      }
+      if (ctx.path === '/admin/kyc/move-person') {
+        // Super admins only, checked after the session, admin and CSRF guards above.
+        const superAdmins = superAdminSubs();
+        if (!superAdmins.includes(actor)) return sendJson(ctx.res, 403, { ok: false, error: 'super_admin_required' });
+        const fromSub = str(body['fromSub']);
+        const toCaseId = str(body['toCaseId']);
+        const reason = str(body['reason']);
+        const toSub = str(body['toSub']);
+        // A preview (shown before the confirm) needs no reason and writes nothing.
+        const preview = body['preview'] === true;
+        if (!fromSub || !toCaseId || (!reason && !preview)) return sendJson(ctx.res, 400, { ok: false, error: 'fromSub_toCaseId_reason_required' });
+        const linkage = subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() });
+        const r = await moveVerificationToAccount(store, audit, {
+          actor,
+          superAdmins,
+          allowSelfMove: superAdminSelfMoveEnabled(),
+          fromSub,
+          toCaseId,
+          ...(toSub ? { toSub } : {}),
+          reason: reason ?? '',
+          webhookSecret,
+          onePerson: await adjudicationOnePerson(undefined, store, getDek),
+          linkage,
+          limiter: moveLimiter,
+          paid: movePaidClient(),
+          preview,
+        });
+        if (!r.ok) return sendJson(ctx.res, moveRefusalStatus(r.error), r);
+        if ('preview' in r) return sendJson(ctx.res, 200, r);
+        if (preview) {
+          // A preview of a move already made: its result, nothing delivered.
+          const { signedWebhooks: _unsent, ...made } = r;
+          return sendJson(ctx.res, 200, made);
+        }
+        // Both decisions go to the unchanged /kyc/webhook entitlement path: the new account's
+        // verified claim, and the old account's claim recorded as not verified. A repeat re-sends
+        // them (the webhook reports the stored state, so a repeat changes nothing).
+        const entitlementDelivered = await deliverMoveDecisions(r.signedWebhooks);
+        const { signedWebhooks: _hooks, ...result } = r;
+        return sendJson(ctx.res, 200, { ...result, entitlementDelivered });
       }
       if (
         ctx.path === '/admin/kyc/unlock/request' ||

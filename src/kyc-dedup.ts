@@ -434,6 +434,14 @@ export class DedupIndex {
     return (await this.personForCase(caseId)) ?? personId;
   }
 
+  /**
+   * Remove a case's link to a person (KYC-MOVE-065: the old account's case after a super-admin
+   * move). Only the link row of that case and that person; the person and its tags stay.
+   */
+  async unlinkCase(caseId: string, personId: string): Promise<void> {
+    await this.pool.query('DELETE FROM kyc_dedup_case_links WHERE case_id = $1 AND person_id = $2', [caseId, personId]);
+  }
+
   async personForCase(caseId: string): Promise<string | null> {
     const r = await this.pool.query('SELECT person_id FROM kyc_dedup_case_links WHERE case_id = $1', [caseId]);
     const row = r.rows[0] as { person_id: string } | undefined;
@@ -506,6 +514,30 @@ export class DedupGate {
     if (!personId) return null;
     const p = await this.deps.index.getPerson(personId);
     return p ? { personId, status: p.status } : null;
+  }
+
+  /**
+   * KYC-MOVE-065: move a person's case link from one case to another (a super admin moving a
+   * member's verification to their new account). Writes nothing to the person or its tags, so the
+   * one-person record stays one person. Run inside the target case's lock, with this gate bound to
+   * that transaction (`gate.on(q)`); the caller then runs {@link linkCaseToPerson} on the target so
+   * the target's own document readings must lead to this person (kyc-person-link.ts).
+   *   - `from_not_linked`: the source case is not linked to `personId` (nothing written);
+   *   - `to_linked_elsewhere`: the target case is linked to another person (nothing written).
+   */
+  async moveCaseLink(
+    fromCaseId: string,
+    toCaseId: string,
+    personId: string,
+    now: number,
+  ): Promise<'moved' | 'from_not_linked' | 'to_linked_elsewhere'> {
+    const { index } = this.deps;
+    if ((await index.personForCase(fromCaseId)) !== personId) return 'from_not_linked';
+    const holder = await index.personForCase(toCaseId);
+    if (holder !== null && holder !== personId) return 'to_linked_elsewhere';
+    if (holder === null && (await index.linkCase(toCaseId, personId, now)) !== personId) return 'to_linked_elsewhere';
+    await index.unlinkCase(fromCaseId, personId);
+    return 'moved';
   }
 
   /** The person's MemberSBTv2 person tag, fixed at first admission; null if none. */

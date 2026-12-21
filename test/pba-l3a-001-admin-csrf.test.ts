@@ -30,6 +30,7 @@ import { Jar, openConsole, sameOriginJson, siweLogin } from './helpers/admin-ses
 const ROUTES = [
   '/admin/kyc/adjudicate',
   '/admin/kyc/reopen',
+  '/admin/kyc/move-person',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',

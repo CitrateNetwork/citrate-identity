@@ -357,6 +357,15 @@ export class KycCaseStore {
     return store;
   }
 
+  /**
+   * The database session this store reads and writes. For stores whose tables live in the same
+   * database (the verification move reads the member records next to the cases with it), so no
+   * caller reaches into this class's fields.
+   */
+  get database(): PgLike {
+    return this.pool;
+  }
+
   /** This store over another connection: the session of a {@link withCaseLock} transaction. */
   on(q: PgLike): KycCaseStore {
     return new KycCaseStore(q, this.limits);
@@ -402,6 +411,16 @@ export class KycCaseStore {
         session?.release(broken);
       }
     });
+  }
+
+  /**
+   * Take the row lock of a SECOND case inside a {@link withCaseLock} unit (call it on
+   * `store.on(q)`). Bounded by the unit's lock timeout, so a unit holding the other case in the
+   * opposite order makes this one fail with {@link CaseBusyError} instead of waiting. Used by the
+   * super-admin verification move (admin-kyc-actions.ts), which changes two cases in one unit.
+   */
+  async lockCaseRow(caseId: string): Promise<void> {
+    await this.pool.query('SELECT case_id FROM kyc_cases WHERE case_id = $1 FOR UPDATE', [caseId]);
   }
 
   async ensureSchema(): Promise<void> {
