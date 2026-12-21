@@ -40,6 +40,9 @@ beforeEach(async () => {
   ]);
 });
 
+/** A hook run inside `client.status`, after the chain was read and before the answer returns. */
+type StatusHook = (() => Promise<void>) | undefined;
+
 async function world() {
   let t = 1_000_000;
   const now = () => t;
@@ -51,7 +54,26 @@ async function world() {
   await store.ensureSchema();
   const index = new DedupIndex(pool);
   await index.ensureSchema();
-  const client = AttestorClient.create({ attestor: ATT, registry: model.port(ATT), outbox, options: { maxAttempts: 2, sleep: async () => undefined } });
+  const real = AttestorClient.create({ attestor: ATT, registry: model.port(ATT), outbox, options: { maxAttempts: 2, sleep: async () => undefined } });
+  const hook: { afterStatusRead: StatusHook } = { afterStatusRead: undefined };
+  // TEST ONLY: the real client, with a seam to run the worker between a status read and its answer.
+  const client = new Proxy(real, {
+    get(target, prop, receiver) {
+      if (prop === 'status') {
+        return async (...args: Parameters<AttestorClient['status']>) => {
+          const s = await target.status(...args);
+          const h = hook.afterStatusRead;
+          if (h) {
+            hook.afterStatusRead = undefined;
+            await h();
+          }
+          return s;
+        };
+      }
+      const v = Reflect.get(target, prop, receiver);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
   const kycOf = new Map<string, KycCase>();
   const svc = new StarkMembershipService({
     paid: { check: async () => 'paid' },
@@ -98,7 +120,7 @@ async function world() {
   }
   const handOver = (personId: string) =>
     store.handOverForMove(personId, 'sub-old', { fromCaseId: 'case-old', toCaseId: 'case-new', toSub: 'sub-new' }, t);
-  return { svc, model, outbox, store, client, oldMember, moveKyc, handOver, advance: (ms: number) => (t += ms) };
+  return { svc, model, outbox, store, client, hook, oldMember, moveKyc, handOver, advance: (ms: number) => (t += ms) };
 }
 
 const leaf = (w: Awaited<ReturnType<typeof world>>, c: string) => w.model.tree(ATT, KYC).leaves.get(c.toLowerCase() as never);
@@ -175,6 +197,24 @@ describe('registration hand-over on a verification move (KYC-MOVE-065)', () => {
     // Once the addition is posted the confirm goes through.
     await w.svc.tick();
     expect(await w.svc.confirmHandoverRevokes('case-new', 'super-admin')).toMatchObject({ ok: true, confirmedNow: [{ outcome: 'queued' }] });
+  });
+
+  it('the worker posting the old leaf addition between the chain read and the outbox read cannot make the confirm miss it', async () => {
+    const w = await world();
+    const personId = await w.oldMember(false); // A queued as an addition, not on chain yet
+    await w.handOver(personId);
+    // The chain says `absent`; before that answer returns, the worker posts the queued addition.
+    w.hook.afterStatusRead = async () => {
+      await w.svc.tick();
+    };
+    expect(await w.svc.confirmHandoverRevokes('case-new', 'super-admin')).toEqual({ ok: false, error: 'old_leaf_add_pending' });
+    // The leaf is live now and nothing was claimed: the held revoke is still pending.
+    expect(leaf(w, A)).toEqual({ revoked: false });
+    expect((await w.store.handoverRevokes('case-new')).map((h) => h.status)).toEqual(['pending']);
+    // Confirming again queues it and the worker revokes it.
+    expect(await w.svc.confirmHandoverRevokes('case-new', 'super-admin')).toMatchObject({ ok: true, confirmedNow: [{ outcome: 'queued' }] });
+    await w.svc.tick();
+    expect(leaf(w, A)).toEqual({ revoked: true });
   });
 
   it('no registration on the old account: nothing to hand over, nothing to confirm', async () => {

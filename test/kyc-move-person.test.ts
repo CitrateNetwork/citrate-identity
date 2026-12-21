@@ -7,6 +7,7 @@ import { KycAuditLog } from '../src/kyc-audit-pg.js';
 import { newDek, openBytes, sealBytes, sealField, unwrapDek, wrapDek } from '../src/kyc-crypto.js';
 import {
   adjudicateCase,
+  casesWithHeldRevoke,
   confirmMoveRevoke,
   moveVerificationToAccount,
   MOVE_RATE_LIMIT,
@@ -331,6 +332,52 @@ describe('super-admin move of a verification to a new account (KYC-MOVE-065)', (
     }
     expect(await move(newId, { limiter })).toEqual({ ok: false, error: 'rate_limited' });
     expect((await store.getCase(newId))?.status).toBe('pending');
+  });
+
+  it('a registration the old account makes after the first read (mid-move) is still handed over and reported', async () => {
+    const oldId = await verifiedOld();
+    const personId = (await gate.caseBinding(oldId))!.personId;
+    const stark = new PgStarkCommitmentStore(pool);
+    await stark.ensureSchema();
+    const newId = await duplicateNew();
+    // The old account registers between the move's first read (none) and its unit: the paid
+    // check runs in between, so it is the seam here.
+    let registered = false;
+    const paid = {
+      check: async (sub: string) => {
+        if (sub === 'sub-old' && !registered) {
+          registered = true;
+          expect(await stark.insert(personId, 'sub-old', `0x${'cd'.repeat(48)}` as Hex, Date.now())).toBe(true);
+        }
+        return 'paid' as const;
+      },
+    };
+    const r = await move(newId, { paid });
+    expect(registered).toBe(true);
+    expect(r).toMatchObject({
+      ok: true,
+      oldAccountMember: { registration: 'active' },
+      registrationHandover: { handedOver: true, pendingRevokes: 1 },
+      followUp: expect.arrayContaining(['registration_handed_over', 'old_account_leaf_revoke_pending_confirm']),
+    });
+    expect(await stark.getBySub('sub-old')).toBeNull();
+    expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ oldAccountMember: { registration: 'active' } });
+  });
+
+  it('the case list flags only cases with a held revoke (the console shows "Revoke old leaf" only there)', async () => {
+    const oldId = await verifiedOld();
+    const personId = (await gate.caseBinding(oldId))!.personId;
+    const stark = new PgStarkCommitmentStore(pool);
+    await stark.ensureSchema();
+    expect(await stark.insert(personId, 'sub-old', `0x${'ab'.repeat(48)}` as Hex, Date.now())).toBe(true);
+    const newId = await duplicateNew();
+    expect((await move(newId)).ok).toBe(true);
+    expect([...(await casesWithHeldRevoke(store, [newId, oldId, 'case_other']))]).toEqual([newId]);
+    // No hand-over table at all: nothing is flagged, nothing fails.
+    const bare = new KycCaseStore(new (newDb().adapters.createPg().Pool)());
+    expect([...(await casesWithHeldRevoke(bare, [newId]))]).toEqual([]);
+    const html = renderAdminKycUI('tok', { superAdmin: true });
+    expect(html).toContain('c.heldRevoke');
   });
 
   it('hands the old account registration over: its row leaves (one per person), the old leaf revoke is held, nothing on chain', async () => {
