@@ -816,16 +816,23 @@ export interface OldAccountMember {
 
 /**
  * Follow-up notes a move reports for the old account's member records. Codes only.
- *   - `old_account_registration_kept_on_chain`: its member commitment stays in the registry; its
- *     standing lapses because the KYC gate now refuses the old account. A revoke on chain, if one
- *     is wanted, is a separate step.
- *   - `new_account_registration_held_by_old_account`: one registration per person, so the new
- *     account's registration is refused (`person_has_other_account`) until that row is handled.
+ *   - `registration_handed_over`: the old account's STARK member registration row was handed
+ *     over (stark-commitment-store.ts handOverForMove): the new account registers a fresh
+ *     commitment.
+ *   - `old_account_leaf_revoke_pending_confirm`: the old leaf stays live on chain (its standing
+ *     lapses because the KYC gate refuses the old account) and its revoke is HELD until a super
+ *     admin confirms it (POST /admin/kyc/move-person/confirm-revoke, {@link confirmMoveRevoke}).
+ *   - `old_account_registration_kept_on_chain` / `new_account_registration_held_by_old_account`:
+ *     the registration could not be handed over (not readable before the move, or another
+ *     person's row); one registration per person, so the new account is refused
+ *     (`person_has_other_account`) until that row is handled by hand.
  *   - `old_account_token_mint_on_record` / `new_account_token_mint_held_by_old_account`: the same
  *     for the attestor-path member token.
  *   - `old_account_member_records_unreadable`: a record could not be read; check by hand.
  */
 export type MoveFollowUp =
+  | 'registration_handed_over'
+  | 'old_account_leaf_revoke_pending_confirm'
   | 'old_account_registration_kept_on_chain'
   | 'new_account_registration_held_by_old_account'
   | 'old_account_token_mint_on_record'
@@ -843,6 +850,8 @@ export type MoveResult =
       toCaseId: string;
       readingSource: ReadingSource;
       oldAccountMember: OldAccountMember;
+      /** The old account's STARK registration hand-over (KYC-MOVE-065 option a). */
+      registrationHandover: RegistrationHandover;
       followUp: MoveFollowUp[];
       /** For the entitlement path (/kyc/webhook): the new account verified, the old one not. */
       signedWebhooks: SignedDecision[];
@@ -874,10 +883,22 @@ async function readOldAccountMember(store: KycCaseStore, sub: string): Promise<O
   return { registration, tokenMint };
 }
 
-function followUpOf(m: OldAccountMember): MoveFollowUp[] {
+/** What the move did with the old account's STARK registration row. */
+export interface RegistrationHandover {
+  handedOver: boolean;
+  /** Old leaf revokes held for a super-admin confirm (0 when nothing can still be a live leaf). */
+  pendingRevokes: number;
+}
+
+function followUpOf(m: OldAccountMember, h: RegistrationHandover): MoveFollowUp[] {
   const out: MoveFollowUp[] = [];
-  if (m.registration === 'active') out.push('old_account_registration_kept_on_chain');
-  if (m.registration === 'active' || m.registration === 'revoked') out.push('new_account_registration_held_by_old_account');
+  if (h.handedOver) {
+    out.push('registration_handed_over');
+    if (h.pendingRevokes > 0) out.push('old_account_leaf_revoke_pending_confirm');
+  } else {
+    if (m.registration === 'active') out.push('old_account_registration_kept_on_chain');
+    if (m.registration === 'active' || m.registration === 'revoked') out.push('new_account_registration_held_by_old_account');
+  }
   if (m.tokenMint !== 'none' && m.tokenMint !== 'unknown') out.push('old_account_token_mint_on_record', 'new_account_token_mint_held_by_old_account');
   if (m.registration === 'unknown' || m.tokenMint === 'unknown') out.push('old_account_member_records_unreadable');
   return out;
@@ -925,8 +946,11 @@ function heldAsDuplicatePerson(rows: Awaited<ReturnType<KycAuditLog['list']>>): 
  *   - the membership gate (sbt/eligibility.ts checkKycPerson, read by the STARK registration,
  *     the attestor mint, the standing and the paid paths) then refuses the old account and
  *     passes the new one;
- *   - nothing is written on chain. The old account's member registration and token mint are read
- *     and reported (`oldAccountMember`, `followUp`) and left as they are;
+ *   - nothing is sent on chain. In the same unit the old account's STARK registration row is
+ *     handed over (option a, owner 2026-12-21): the row leaves, so the new account registers a
+ *     fresh commitment, and the old leaf's revoke is HELD (`registrationHandover`,
+ *     `old_account_leaf_revoke_pending_confirm`) until a super admin confirms it
+ *     ({@link confirmMoveRevoke}). The token mint row is read and reported, not changed;
  *   - idempotent: a repeat of a move already made writes nothing and returns the same result
  *     (`alreadyMoved`). A refusal for an existing target case is audited (code only).
  * Never logs. The audit rows carry subjects, case ids, the reason and codes; never a person id,
@@ -1005,6 +1029,7 @@ export async function moveVerificationToAccount(
       toCaseId: opts.toCaseId,
       readingSource: d['readingSource'] as ReadingSource,
       oldAccountMember: d['oldAccountMember'] as OldAccountMember,
+      registrationHandover: (d['registrationHandover'] as RegistrationHandover | undefined) ?? { handedOver: false, pendingRevokes: 0 },
       followUp: (d['followUp'] as MoveFollowUp[] | undefined) ?? [],
       signedWebhooks: webhooks(fromCaseId, verifiedAt),
     };
@@ -1022,10 +1047,16 @@ export async function moveVerificationToAccount(
   const gate = op.gate;
   const prepared = await prepareReading(opts.toCaseId, op);
   const oldAccountMember = await readOldAccountMember(store, fromSub);
-  const followUp = followUpOf(oldAccountMember);
+  // The hand-over runs inside the unit; its table must exist before (a failed statement would
+  // abort the transaction). Only when the old account's registration could be read.
+  const starkReadable = oldAccountMember.registration === 'active' || oldAccountMember.registration === 'revoked';
+  if (starkReadable) await new PgStarkCommitmentStore((store as unknown as { ['pool']: PgLike }).pool).ensureHandoverSchema();
   const now = opts.now ?? Date.now();
 
-  type Done = { ok: true; readingSource: ReadingSource } | { ok: false; error: MoveRefusal } | { ok: 'verified_meanwhile' };
+  type Done =
+    | { ok: true; readingSource: ReadingSource; registrationHandover: RegistrationHandover; followUp: MoveFollowUp[] }
+    | { ok: false; error: MoveRefusal }
+    | { ok: 'verified_meanwhile' };
   const unit = store.withCaseLock<Done>(opts.toCaseId, async (q) => {
     const s = store.on(q);
     const a = audit.on(q);
@@ -1064,6 +1095,12 @@ export async function moveVerificationToAccount(
 
     // The old verification stops counting; the record, its retention and any legal hold stay.
     await s.setStatus(f.caseId, 'revoked');
+    // Option (a): hand the old account's STARK registration over (one row per person), holding
+    // the old leaf revoke for a super-admin confirm. Nothing reaches the outbox here.
+    const registrationHandover: RegistrationHandover = starkReadable
+      ? await new PgStarkCommitmentStore(q).handOverForMove(binding.personId, fromSub, { fromCaseId: f.caseId, toCaseId: c.caseId, toSub }, now)
+      : { handedOver: false, pendingRevokes: 0 };
+    const followUp = followUpOf(oldAccountMember, registrationHandover);
     // The target is recorded as an approval records it.
     const { policy, assurance } = approvalAssurance(op, r.readingSource);
     await s.setDecision(c.caseId, {
@@ -1087,13 +1124,14 @@ export async function moveVerificationToAccount(
       assurance,
       selfMove,
       oldAccountMember,
+      registrationHandover,
       followUp,
       biometricsDestroyed,
     };
     // Last writes of the transaction: the audit rows commit with the move or not at all.
     await a.record({ actor: opts.actor, action: 'kyc.person.move', caseId: f.caseId, detail: { side: 'from', ...detail } }, now);
     await a.record({ actor: opts.actor, action: 'kyc.person.move', caseId: c.caseId, detail: { side: 'to', ...detail } }, now);
-    return { commit: true, value: { ok: true, readingSource: r.readingSource } };
+    return { commit: true, value: { ok: true, readingSource: r.readingSource, registrationHandover, followUp } };
   });
   let done: Done;
   try {
@@ -1115,9 +1153,82 @@ export async function moveVerificationToAccount(
     toCaseId: opts.toCaseId,
     readingSource: done.readingSource,
     oldAccountMember,
-    followUp,
+    registrationHandover: done.registrationHandover,
+    followUp: done.followUp,
     signedWebhooks: webhooks(fromCaseId, now),
   };
+}
+
+export type ConfirmRevokeRefusal =
+  | 'case_not_found'
+  | 'super_admin_required'
+  /** No `kyc.person.move` is recorded for this case. */
+  | 'no_move_on_record'
+  /** The STARK attestor is off, starting or refused at boot: nothing can be queued now. */
+  | 'attestor_unavailable'
+  /** The move held no revoke (the old account had no registration that could be a live leaf). */
+  | 'no_pending_revoke'
+  /** The old leaf is still waiting as an addition; confirm again once it is posted. */
+  | 'old_leaf_add_pending';
+
+/** The attestor side of the confirm (stark-membership.ts StarkMembershipService). */
+export interface HandoverRevokeConfirmer {
+  confirmHandoverRevokes(
+    toCaseId: string,
+    actor: string,
+  ): Promise<
+    | { ok: true; fromSub: string; toSub: string; confirmedNow: { commitmentRef: string; outcome: string }[]; already: { commitmentRef: string; outcome: string }[] }
+    | { ok: false; error: 'no_pending_revoke' | 'old_leaf_add_pending' }
+  >;
+}
+
+/**
+ * KYC-MOVE-065 option (a): a super admin confirms the old leaf revoke that a verification move
+ * held. Only then is it queued on the attestor outbox (the worker posts it at its next tick).
+ *   - super admins only (KYC_SUPER_ADMIN_SUBS), and only for a case a move is recorded for;
+ *   - exactly once: the attestor claims each held revoke by compare-and-swap, so a repeat (also a
+ *     concurrent one) reports `alreadyConfirmed` and queues nothing more;
+ *   - audited: `kyc.person.move.revoke_confirmed` (actor, both subs, case ids, keccak refs of the
+ *     commitments and what was done) when this call confirmed something; a refusal for an
+ *     existing case writes `kyc.person.move.revoke_confirm.refused` (code only).
+ * Meanwhile the old member token lapses through the KYC gate (the old account is not verified).
+ */
+export async function confirmMoveRevoke(
+  store: KycCaseStore,
+  audit: KycAuditLog,
+  opts: { actor: string; superAdmins: readonly string[]; toCaseId: string; attestor: HandoverRevokeConfirmer | undefined },
+): Promise<
+  | { ok: true; alreadyConfirmed: boolean; fromSub: string; toSub: string; revokes: { commitmentRef: string; outcome: string }[] }
+  | { ok: false; error: ConfirmRevokeRefusal }
+> {
+  const c = await store.getCase(opts.toCaseId);
+  if (!c) return { ok: false, error: 'case_not_found' };
+  const refused = async (error: ConfirmRevokeRefusal) => {
+    await audit.record({ actor: opts.actor, action: 'kyc.person.move.revoke_confirm.refused', caseId: opts.toCaseId, detail: { error } });
+    return { ok: false as const, error };
+  };
+  if (!opts.superAdmins.some((s) => sameSubject(s, opts.actor))) return refused('super_admin_required');
+  const moved = (await audit.list({ caseId: opts.toCaseId, limit: 1000 })).find((r) => r.action === 'kyc.person.move' && r.detail?.['side'] === 'to');
+  if (!moved) return refused('no_move_on_record');
+  if (!opts.attestor) return refused('attestor_unavailable');
+  const r = await opts.attestor.confirmHandoverRevokes(opts.toCaseId, opts.actor);
+  if (!r.ok) return refused(r.error);
+  if (r.confirmedNow.length > 0) {
+    await audit.record({
+      actor: opts.actor,
+      action: 'kyc.person.move.revoke_confirmed',
+      caseId: opts.toCaseId,
+      detail: {
+        fromSub: r.fromSub,
+        toSub: r.toSub,
+        fromCaseId: String(moved.detail?.['fromCaseId'] ?? ''),
+        toCaseId: opts.toCaseId,
+        revokes: r.confirmedNow,
+      },
+    });
+    return { ok: true, alreadyConfirmed: false, fromSub: r.fromSub, toSub: r.toSub, revokes: r.confirmedNow };
+  }
+  return { ok: true, alreadyConfirmed: true, fromSub: r.fromSub, toSub: r.toSub, revokes: r.already };
 }
 
 /** Step 1 of dual control: an admin requests a subpoena/dispute unlock. */

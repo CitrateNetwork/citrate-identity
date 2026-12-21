@@ -44,6 +44,42 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS stark_member_commitments (
 
 const COLS = 'person_id, sub, commitment, prev_commitment, status, synced, created_at, updated_at, rotated_at';
 
+/**
+ * KYC-MOVE-065: the old leaf revokes a super-admin verification move HELD (one row per
+ * commitment). `pending` until a super admin confirms; `sent` once the confirm queued it (or
+ * found nothing left to revoke). The worker never reads this table: only the confirm moves a
+ * revoke from here to the outbox (stark-membership.ts confirmHandoverRevokes).
+ */
+const HANDOVER_SCHEMA = `CREATE TABLE IF NOT EXISTS stark_member_handover_revokes (
+  commitment   text PRIMARY KEY,
+  person_id    text NOT NULL,
+  from_sub     text NOT NULL,
+  to_sub       text NOT NULL,
+  from_case_id text NOT NULL,
+  to_case_id   text NOT NULL,
+  status       text NOT NULL,
+  outcome      text,
+  created_at   bigint NOT NULL,
+  confirmed_at bigint,
+  confirmed_by text
+)`;
+
+/** What the confirm found for a held revoke: queued to the outbox, already revoked, or never on chain. */
+export type HandoverOutcome = 'queued' | 'already_revoked' | 'not_on_chain';
+
+export interface HandoverRevoke {
+  commitment: Hex;
+  fromSub: string;
+  toSub: string;
+  fromCaseId: string;
+  toCaseId: string;
+  status: 'pending' | 'sent';
+  outcome?: HandoverOutcome;
+  createdAt: number;
+  confirmedAt?: number;
+  confirmedBy?: string;
+}
+
 type Raw = {
   person_id: string;
   sub: string;
@@ -76,7 +112,95 @@ export class PgStarkCommitmentStore {
   async ensureSchema(): Promise<void> {
     await serializeSchema(async () => {
       await this.pool.query(SCHEMA);
+      await this.createHandoverTable();
     });
+  }
+
+  /**
+   * CREATE ... IF NOT EXISTS for the hand-over table. The in-memory test database refuses that
+   * statement once the table exists, so a failure is accepted when the table is there.
+   */
+  private async createHandoverTable(): Promise<void> {
+    try {
+      await this.pool.query(HANDOVER_SCHEMA);
+    } catch (e) {
+      const there = await this.pool.query(
+        `SELECT 1 FROM information_schema.tables WHERE table_name = 'stark_member_handover_revokes' LIMIT 1`,
+      );
+      if (there.rows.length === 0) throw e;
+    }
+  }
+
+  /** Only the hand-over table (the verification move creates it when the attestor has not booted). */
+  async ensureHandoverSchema(): Promise<void> {
+    await serializeSchema(async () => {
+      await this.createHandoverTable();
+    });
+  }
+
+  /**
+   * KYC-MOVE-065: hand the person's registration over from `fromSub` for a verification move.
+   * Run on the move's transaction session (`new PgStarkCommitmentStore(q)`). When `fromSub` holds
+   * the person's row: every commitment of it that may be (or become) a leaf is recorded as a HELD
+   * revoke (the current one unless its revoke was already queued, and a replaced one whose revoke
+   * was not queued yet), and the row is deleted, so the person has no registration and the new
+   * account registers a fresh commitment (one row per person). Nothing is queued here: the leaf
+   * stays live on chain until a super admin confirms. A row of another person, or none, is left
+   * alone. Idempotent per commitment.
+   */
+  async handOverForMove(
+    personId: string,
+    fromSub: string,
+    ctx: { fromCaseId: string; toCaseId: string; toSub: string },
+    now: number,
+  ): Promise<{ handedOver: boolean; pendingRevokes: number }> {
+    const r = await this.getBySub(fromSub);
+    if (!r || r.personId !== personId) return { handedOver: false, pendingRevokes: 0 };
+    const held = new Set<Hex>();
+    // An active row: its leaf is live or queued. A revoked row already synced: its revoke is queued.
+    if (r.status === 'active' || !r.synced) held.add(r.commitment);
+    if (r.prevCommitment && !r.synced) held.add(r.prevCommitment);
+    for (const c of held) {
+      await this.pool.query(
+        `INSERT INTO stark_member_handover_revokes
+           (commitment, person_id, from_sub, to_sub, from_case_id, to_case_id, status, outcome, created_at, confirmed_at, confirmed_by)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', NULL, $7, NULL, NULL) ON CONFLICT DO NOTHING`,
+        [c.toLowerCase(), personId, fromSub, ctx.toSub, ctx.fromCaseId, ctx.toCaseId, now],
+      );
+    }
+    await this.pool.query('DELETE FROM stark_member_commitments WHERE person_id = $1 AND sub = $2', [personId, fromSub]);
+    return { handedOver: true, pendingRevokes: held.size };
+  }
+
+  /** The held revokes of one move (by the new account's case), oldest first. */
+  async handoverRevokes(toCaseId: string): Promise<HandoverRevoke[]> {
+    const r = await this.pool.query(
+      `SELECT commitment, from_sub, to_sub, from_case_id, to_case_id, status, outcome, created_at, confirmed_at, confirmed_by
+         FROM stark_member_handover_revokes WHERE to_case_id = $1 ORDER BY created_at, commitment`,
+      [toCaseId],
+    );
+    return (r.rows as Record<string, unknown>[]).map((x) => ({
+      commitment: String(x.commitment) as Hex,
+      fromSub: String(x.from_sub),
+      toSub: String(x.to_sub),
+      fromCaseId: String(x.from_case_id),
+      toCaseId: String(x.to_case_id),
+      status: x.status === 'sent' ? 'sent' : 'pending',
+      ...(x.outcome != null ? { outcome: String(x.outcome) as HandoverOutcome } : {}),
+      createdAt: Number(x.created_at),
+      ...(x.confirmed_at != null ? { confirmedAt: Number(x.confirmed_at) } : {}),
+      ...(x.confirmed_by != null ? { confirmedBy: String(x.confirmed_by) } : {}),
+    }));
+  }
+
+  /** Compare-and-swap pending -> sent. True for exactly one caller per commitment. */
+  async markHandoverSent(commitment: Hex, outcome: HandoverOutcome, actor: string, now: number): Promise<boolean> {
+    const r = await this.pool.query(
+      `UPDATE stark_member_handover_revokes SET status = 'sent', outcome = $2, confirmed_by = $3, confirmed_at = $4
+        WHERE commitment = $1 AND status = 'pending' RETURNING commitment`,
+      [commitment.toLowerCase(), outcome, actor, now],
+    );
+    return r.rows.length === 1;
   }
 
   async getByPerson(personId: string): Promise<StarkCommitmentRow | null> {

@@ -632,7 +632,11 @@ export async function createProvider(
   // VERI-S4: admin/compliance dashboard routes (/admin/kyc/*), gated by the
   // KYC_ADMIN_SUBS session-subject allowlist. Case review, dual-control subpoena
   // unlock, delete-user, DSAR, and the immutable audit log. Inhouse-only.
-  mountAdminKycRoutes(provider);
+  // Set once the STARK attestor routes mount (below); read at request time by the hooks here.
+  let starkState: StarkBootState | undefined;
+  // KYC-MOVE-065: the move's held old leaf revoke is confirmed through the STARK attestor, which
+  // boots in the background below; read at request time.
+  mountAdminKycRoutes(provider, { starkAttestor: () => starkState?.service });
 
   // AUTHSPINE S1-WP3: the Account Hub (/account) — the universal authenticated
   // surface every RP links to (identity, wallet, KYC status + CTA, access tier).
@@ -654,7 +658,6 @@ export async function createProvider(
   // MEMBER-TOKEN-064: a `public` grant for a sub whose reason says the money was returned
   // (refund, chargeback, SLA refund) also revokes that member's token leaf. The STARK attestor
   // mounts below; the hook reads its state at request time.
-  let starkState: StarkBootState | undefined;
   mountAdminEntitlementsRoute(provider, {
     onLowered: (sub, reason) => revokeMemberTokenOnLowered(starkState ?? { starting: false }, sub, reason),
   });
