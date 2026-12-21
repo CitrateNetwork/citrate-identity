@@ -12,11 +12,11 @@ import {
   type AdjudicationOnePerson,
 } from '../src/admin-kyc-actions.js';
 import { DedupGate, DedupIndex, type DedupKeySource } from '../src/kyc-dedup.js';
-import { declaredDobReaderOf, documentReaderOf, type DocumentReading } from '../src/kyc-person-link.js';
+import { declaredDobReaderOf, declaredIdentityReaderOf, documentReaderOf, type DocumentReading } from '../src/kyc-person-link.js';
 import { checkKycPerson } from '../src/sbt/eligibility.js';
 import { InMemoryRateLimiter } from '../src/auth/rate-limit.js';
 import { PgStarkCommitmentStore } from '../src/attestor/stark-commitment-store.js';
-import { superAdminSelfMoveEnabled, superAdminSubs } from '../src/admin-kyc-routes.js';
+import { deliverMoveDecisions, moveRefusalStatus, superAdminSelfMoveEnabled, superAdminSubs } from '../src/admin-kyc-routes.js';
 import { renderAdminKycUI } from '../src/admin-kyc-ui.js';
 import type { Hex } from 'viem';
 
@@ -378,5 +378,137 @@ describe('super-admin configuration (KYC-MOVE-065)', () => {
     for (const code of ['super_admin_required', 'self_move_refused', 'target_not_duplicate_person', 'target_not_same_person', 'rate_limited']) {
       expect(html).toContain(code);
     }
+  });
+
+  describe('review REV-065 hardening', () => {
+    /** The new account's typed name and date of birth match the old account's document (the lenient fallback). */
+    async function typedLikeAda(caseId: string) {
+      const dek = (await getDek(caseId))!;
+      await store.setIdentityCiphertext(caseId, sealField(JSON.stringify({ name: ADA.name, dob: ADA.dob }), dek));
+    }
+    const lenient = () => onePerson({ policy: 'lenient', declaredIdentity: declaredIdentityReaderOf({ store, getDek }) });
+
+    it('refuses a move that would rest on a self-attested name and date of birth (lenient, unreadable document): nothing changes', async () => {
+      const oldId = await verifiedOld();
+      const personId = (await gate.caseBinding(oldId))!.personId;
+      const newId = await duplicateNew();
+      await typedLikeAda(newId);
+      analyzerReads.set(newId, { authentic: false });
+      expect(await move(newId, { onePerson: lenient() })).toEqual({ ok: false, error: 'move_requires_document_reading' });
+      // Strict policy, unreadable document: the same code.
+      expect(await move(newId)).toEqual({ ok: false, error: 'move_requires_document_reading' });
+      expect((await store.getCase(newId))?.status).toBe('pending');
+      expect((await store.getCase(oldId))?.status).toBe('verified');
+      expect((await gate.caseBinding(oldId))?.personId).toBe(personId);
+      expect(await gate.caseBinding(newId)).toBeNull();
+      expect(await rows(newId, 'kyc.person.move')).toEqual([]);
+      expect((await rows(newId, 'kyc.person.move.refused')).map((r) => r.detail?.['error'])).toEqual([
+        'move_requires_document_reading',
+        'move_requires_document_reading',
+      ]);
+      expect((await memberGate('sub-old')).ok).toBe(true);
+    });
+
+    it('lenient policy with a readable document: the move binds from the document reading (assurance standard)', async () => {
+      await verifiedOld();
+      const newId = await duplicateNew();
+      await typedLikeAda(newId);
+      const r = await move(newId, { onePerson: lenient() });
+      expect(r).toMatchObject({ ok: true, readingSource: 'analyzer' });
+      expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ readingSource: 'analyzer', policy: 'lenient', assurance: 'standard' });
+      expect(await store.getAssurance(newId)).toMatchObject({ policy: 'lenient', assurance: 'standard' });
+    });
+
+    it('preview: reports the reading source, assurance, member records and paid standing; writes nothing and is not rate limited', async () => {
+      const oldId = await verifiedOld();
+      const newId = await duplicateNew();
+      const before = (await audit.list({ limit: 1000 })).length;
+      const limiter = new InMemoryRateLimiter();
+      const paid = { check: async (sub: string) => (sub === 'sub-old' ? ('paid' as const) : ('not_paid' as const)) };
+      for (let i = 0; i <= MOVE_RATE_LIMIT; i++) {
+        const p = await move(newId, { preview: true, limiter, paid, reason: '' });
+        expect(p).toEqual({
+          ok: true,
+          preview: true,
+          fromSub: 'sub-old',
+          toSub: 'sub-new',
+          fromCaseId: oldId,
+          toCaseId: newId,
+          readingSource: 'analyzer',
+          policy: 'strict',
+          assurance: 'standard',
+          oldAccountMember: { registration: 'unknown', tokenMint: 'unknown' },
+          paidMembership: { oldAccount: 'paid', newAccount: 'not_paid' },
+        });
+      }
+      expect((await audit.list({ limit: 1000 })).length).toBe(before);
+      expect((await store.getCase(newId))?.status).toBe('pending');
+      // A preview refusal is answered by code and not written either.
+      analyzerReads.set(newId, { authentic: false });
+      expect(await move(newId, { preview: true })).toEqual({ ok: false, error: 'move_requires_document_reading' });
+      expect((await audit.list({ limit: 1000 })).length).toBe(before);
+      // The previews did not use the limit up.
+      analyzerReads.set(newId, { authentic: true, extracted: { ...ADA, name: 'PERSONNE TESTA' } });
+      expect((await move(newId, { limiter })).ok).toBe(true);
+    });
+
+    it('reports (does not move) paid membership per account, in the result and the audit row', async () => {
+      await verifiedOld();
+      const newId = await duplicateNew();
+      const paid = { check: async (sub: string) => (sub === 'sub-old' ? ('paid' as const) : ('not_paid' as const)) };
+      const r = await move(newId, { paid });
+      expect(r).toMatchObject({ ok: true, paidMembership: { oldAccount: 'paid', newAccount: 'not_paid' }, followUp: expect.arrayContaining(['paid_membership_not_moved']) });
+      expect((await rows(newId, 'kyc.person.move'))[0]!.detail).toMatchObject({ paidMembership: { oldAccount: 'paid', newAccount: 'not_paid' } });
+    });
+
+    it('paid membership that cannot be read is reported as such; with no paid check configured it says so', async () => {
+      await verifiedOld();
+      const a = await duplicateNew('sub-new');
+      const r = await move(a, { paid: { check: async () => 'unavailable' as const } });
+      expect(r).toMatchObject({ ok: true, paidMembership: { oldAccount: 'unavailable', newAccount: 'unavailable' }, followUp: expect.arrayContaining(['paid_membership_unreadable']) });
+      expect(r.ok && r.followUp).not.toContain('paid_membership_not_moved');
+      await verifiedOld('sub-old-2', BOB);
+      const b = await pendingCase('sub-new-2', { ...BOB }, { person: 'refused', personReason: 'duplicate-person' });
+      const r2 = await move(b, { fromSub: 'sub-old-2' });
+      expect(r2).toMatchObject({ ok: true, paidMembership: { oldAccount: 'not_configured', newAccount: 'not_configured' } });
+    });
+
+    it('the two decision notices: both delivered in order, a failed delivery to either account is reported, and a repeat re-sends both', async () => {
+      await verifiedOld();
+      const newId = await duplicateNew();
+      const r = await move(newId);
+      if (!r.ok) throw new Error('move refused');
+      const sent: string[] = [];
+      const deliver = (fail: 'verified' | 'rejected' | null) => async (w: { body: Buffer }) => {
+        const kind = JSON.parse(w.body.toString()).kind as string;
+        sent.push(kind);
+        return kind !== fail;
+      };
+      expect(await deliverMoveDecisions(r.signedWebhooks, deliver(null))).toEqual({ newAccount: true, oldAccount: true });
+      expect(await deliverMoveDecisions(r.signedWebhooks, deliver('rejected'))).toEqual({ newAccount: true, oldAccount: false });
+      expect(await deliverMoveDecisions(r.signedWebhooks, deliver('verified'))).toEqual({ newAccount: false, oldAccount: true });
+      expect(sent).toEqual(['verified', 'rejected', 'verified', 'rejected', 'verified', 'rejected']);
+      // The resend path: repeating the move answers alreadyMoved with both notices again.
+      const again = await move(newId);
+      expect(again.ok && again.alreadyMoved && again.signedWebhooks.map((w) => JSON.parse(w.body.toString()).kind)).toEqual(['verified', 'rejected']);
+      expect(await deliverMoveDecisions([], deliver(null))).toEqual({ newAccount: false, oldAccount: false });
+    });
+
+    it('status codes: a failed own-account check is a dependency failure (503); the document-reading refusal is a 400', () => {
+      expect(moveRefusalStatus('self_move_check_unavailable')).toBe(503);
+      expect(moveRefusalStatus('move_requires_document_reading')).toBe(400);
+      expect(moveRefusalStatus('super_admin_required')).toBe(403);
+      expect(moveRefusalStatus('case_not_found')).toBe(404);
+    });
+
+    it('the console previews the move (reading source and assurance) before the confirm, and warns when either notice failed', () => {
+      const html = renderAdminKycUI('tok', { superAdmin: true });
+      expect(html).toContain('preview: true');
+      expect(html).toContain('readingSource');
+      expect(html).toContain('assurance');
+      expect(html).toContain('move_requires_document_reading');
+      expect(html).toContain('entitlementDelivered.oldAccount === false');
+      expect(html).toContain('paid_membership_not_moved');
+    });
   });
 });

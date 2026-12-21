@@ -77,6 +77,8 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
       gate,
       approve: (caseId: string, actor: string, log: KycAuditLog = audit) =>
         adjudicateCase(store, log, { actor, caseId, decision: 'verified', reason: 'manual review', webhookSecret: 'wh', onePerson: onePerson() }),
+      reject: (caseId: string, actor: string) =>
+        adjudicateCase(store, audit, { actor, caseId, decision: 'rejected', reason: 'manual review', webhookSecret: 'wh', onePerson: onePerson() }),
       backfill: (caseId: string) => bindVerifiedCaseToPerson(store, audit, { actor: 'admin-operator', caseId, onePerson: onePerson() }),
       move: (fromSub: string, toCaseId: string) =>
         moveVerificationToAccount(store, audit, {
@@ -279,6 +281,36 @@ describe.skipIf(!URL)('the person binding on real Postgres', () => {
       expect((await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-new', Date.now())).ok).toBe(true);
       expect((await p1.audit.verifyChain()).ok).toBe(true);
       await expectConsistent();
+    });
+
+    it('a move racing an approve or a reject of the target from another process: serialised, and the state is consistent either way', async () => {
+      for (const other of ['approve', 'reject'] as const) {
+        for (const t of TABLES) await p1.pool.query(`DELETE FROM ${t}`);
+        const { oldId, newId, personId } = await oldAndNew({ name: 'PERSONNE TESTA', dob: '880808', docNumber: 'TT9000001', issuingCountry: 'FRA' });
+        const [m, o] = await Promise.all([p1.move('sub-old', newId), other === 'approve' ? p2.approve(newId, 'admin-2') : p2.reject(newId, 'admin-2')]);
+        const target = (await p1.store.getCase(newId))!;
+        const old = (await p1.store.getCase(oldId))!;
+        const oldPasses = (await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-old', Date.now())).ok;
+        const newPasses = (await checkKycPerson({ cases: p1.store, dedup: p1.gate }, 'sub-new', Date.now())).ok;
+        // Never two verified accounts for one person, never a second person.
+        expect(oldPasses && newPasses, other).toBe(false);
+        expect(await count('SELECT count(*)::int AS n FROM kyc_dedup_persons')).toBe(1);
+        if (m.ok) {
+          // The move committed: the person is on the new case, the old case revoked and unlinked.
+          expect(old.status).toBe('revoked');
+          expect(await p1.gate.caseBinding(oldId)).toBeNull();
+          expect((await p1.gate.caseBinding(newId))?.personId).toBe(personId);
+        } else {
+          // The other decision came first: the old account keeps its verification and its link.
+          expect(old.status).toBe('verified');
+          expect((await p1.gate.caseBinding(oldId))?.personId).toBe(personId);
+          expect(target.status === 'rejected' || (target.status === 'pending' && !o.ok), other).toBe(true);
+        }
+        // An approve of a duplicate never binds the person twice.
+        if (other === 'approve' && !m.ok) expect(o.ok).toBe(false);
+        expect((await p1.audit.verifyChain()).ok).toBe(true);
+        await expectConsistent();
+      }
     });
   });
 });
