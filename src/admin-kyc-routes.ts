@@ -24,7 +24,12 @@
  *                                  that the one-person rule holds as a duplicate (KYC-MOVE-065,
  *                                  admin-kyc-actions.ts moveVerificationToAccount; audited
  *                                  `kyc.person.move`). Not to or from the super admin's own account
- *                                  unless KYC_SUPER_ADMIN_SELF_MOVE=on.
+ *                                  unless KYC_SUPER_ADMIN_SELF_MOVE=on. The old account's STARK
+ *                                  registration is handed over and its old leaf revoke HELD.
+ *   POST /move-person/confirm-revoke {toCaseId} SUPER ADMIN ONLY: queue the held old leaf revoke
+ *                                  of a move on the attestor outbox, exactly once (audited
+ *                                  `kyc.person.move.revoke_confirmed`). 503 while the attestor is
+ *                                  not running.
  *   POST /unlock/request           {caseId, reason} dual-control step 1
  *   POST /unlock/approve           {unlockId} dual-control step 2 → decrypt once
  *   POST /delete                   {sub} delete/tombstone a user (D3)
@@ -62,6 +67,9 @@ import {
   approveDsar,
   deleteUser,
   listCases,
+  casesWithHeldRevoke,
+  confirmMoveRevoke,
+  type HandoverRevokeConfirmer,
   moveVerificationToAccount,
   reopenRejectedCase,
   requestDsar,
@@ -79,6 +87,7 @@ export const ADMIN_STATE_CHANGING_ROUTES: readonly string[] = [
   '/admin/kyc/adjudicate',
   '/admin/kyc/reopen',
   '/admin/kyc/move-person',
+  '/admin/kyc/move-person/confirm-revoke',
   '/admin/kyc/unlock/request',
   '/admin/kyc/unlock/approve',
   '/admin/kyc/delete',
@@ -239,6 +248,21 @@ function movePaidClient(): PaidMembershipClient | null {
   }
 }
 
+const CONFIRM_REVOKE_STATUS: Record<string, number> = {
+  case_not_found: 404,
+  super_admin_required: 403,
+  attestor_unavailable: 503,
+  old_leaf_add_pending: 409,
+};
+
+export interface AdminKycRouteOptions {
+  /**
+   * The running STARK attestor service, read at request time (it boots in the background after
+   * these routes mount). Undefined when it is off, starting or refused at boot.
+   */
+  starkAttestor?: () => HandoverRevokeConfirmer | undefined;
+}
+
 /**
  * The one-person inputs for a `verified` adjudication (TOK1B I1-2). The gate is required unless
  * explicitly off outside production (kyc-dedup-key-file.ts dedupGateMode); a required gate that
@@ -282,7 +306,7 @@ async function deliverDecision(signed: { body: Buffer; headers: Record<string, s
   return (await deliverKycDecision(signed)).ok;
 }
 
-export function mountAdminKycRoutes(provider: Provider): void {
+export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRouteOptions = {}): void {
   // R-2: warn loudly at boot if dual-control can't function (subpoena unlock is disabled).
   if (parseAdminSubs(process.env.KYC_ADMIN_SUBS).length < 2) {
     // eslint-disable-next-line no-console
@@ -437,7 +461,11 @@ export function mountAdminKycRoutes(provider: Provider): void {
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/cases') {
       const status = str(ctx.query['status']) as CaseStatus | undefined;
-      return sendJson(ctx.res, 200, { cases: await listCases(store, status) });
+      const cases = await listCases(store, status);
+      // Super admins: flag the cases whose move holds an old-leaf revoke for a confirm.
+      if (!superAdminSubs().includes(actor)) return sendJson(ctx.res, 200, { cases });
+      const held = await casesWithHeldRevoke(store, cases.filter((c) => c.status === 'verified').map((c) => c.caseId));
+      return sendJson(ctx.res, 200, { cases: cases.map((c) => (held.has(c.caseId) ? { ...c, heldRevoke: true } : c)) });
     }
     if (ctx.method === 'GET' && ctx.path === '/admin/kyc/case') {
       const caseId = str(ctx.query['caseId']);
@@ -499,6 +527,15 @@ export function mountAdminKycRoutes(provider: Provider): void {
         const r = await reopenRejectedCase(store, audit, { actor, caseId, reason, linkage });
         if (r.ok) return sendJson(ctx.res, 200, r);
         return sendJson(ctx.res, r.error === 'case_not_found' ? 404 : r.error === 'case_busy_try_again' ? 409 : 400, r);
+      }
+      if (ctx.path === '/admin/kyc/move-person/confirm-revoke') {
+        // Super admins only, after the session, admin and CSRF guards above.
+        const superAdmins = superAdminSubs();
+        if (!superAdmins.includes(actor)) return sendJson(ctx.res, 403, { ok: false, error: 'super_admin_required' });
+        const toCaseId = str(body['toCaseId']);
+        if (!toCaseId) return sendJson(ctx.res, 400, { ok: false, error: 'toCaseId_required' });
+        const r = await confirmMoveRevoke(store, audit, { actor, superAdmins, toCaseId, attestor: routeOpts.starkAttestor?.() });
+        return sendJson(ctx.res, r.ok ? 200 : (CONFIRM_REVOKE_STATUS[r.error] ?? 400), r);
       }
       if (ctx.path === '/admin/kyc/move-person') {
         // Super admins only, checked after the session, admin and CSRF guards above.

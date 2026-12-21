@@ -115,6 +115,8 @@ again.
 | `ASANA_CLIENT_ID` / `ASANA_CLIENT_SECRET`, `HUBSPOT_CLIENT_ID` / `HUBSPOT_CLIENT_SECRET` | optional | Core Asana and HubSpot MCP apps for the relay; same rules as GitHub |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | optional | Core Google Desktop client for the relay (Drive, Sheets, Calendar); same rules as GitHub. Not the `CITRATE_AA_GOOGLE_*` sign-in client |
 
+A verification move also hands the old account's STARK member registration over: its row leaves `stark_member_commitments` (one row per person) so the new account can register its own commitment, and the old leaf's revoke is held in `stark_member_handover_revokes` (created on boot by the STARK attestor, or by the first move that needs it). Nothing is posted on chain until a super admin confirms it (`POST /admin/kyc/move-person/confirm-revoke`, console button "Revoke old leaf"); the confirm queues the revoke once on the attestor outbox and the worker posts it at its next run. Until then the old account's member standing lapses through the KYC gate. Rollback note: rolling back to a build before this one does not restore the `stark_member_commitments` rows a move removed, and held revokes stay pending (unsent) until a build with the confirm route is back.
+
 \*`KYC_WEBHOOK_SECRET` is only needed when the KYC vendor webhook is wired; safe to
 set now so it's ready.
 

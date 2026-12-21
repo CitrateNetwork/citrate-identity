@@ -138,6 +138,18 @@ describe('POST /admin/kyc/move-person (route)', () => {
     expect(r.json).toEqual({ ok: false, error: 'case_not_found' });
   });
 
+  it('confirm-revoke: super admins only, a case is required, a case with no move on record is refused', async () => {
+    const post = async (body: Record<string, unknown>) => {
+      const r = await fetch(`${baseUrl}/admin/kyc/move-person/confirm-revoke`, { method: 'POST', headers: sameOriginJson(baseUrl, jar, csrf), body: JSON.stringify(body) });
+      return { status: r.status, json: (await r.json()) as Record<string, unknown> };
+    };
+    const caseId = await pendingCase();
+    expect(await post({ toCaseId: caseId })).toEqual({ status: 403, json: { ok: false, error: 'super_admin_required' } });
+    process.env.KYC_SUPER_ADMIN_SUBS = admin.address;
+    expect(await post({})).toEqual({ status: 400, json: { ok: false, error: 'toCaseId_required' } });
+    expect(await post({ toCaseId: caseId })).toEqual({ status: 400, json: { ok: false, error: 'no_move_on_record' } });
+  });
+
   it('the console shows the move to a super admin only', async () => {
     const page = async () => (await fetch(`${baseUrl}/admin/kyc`, { headers: { cookie: jar.header(), accept: 'text/html' } })).text();
     expect(await page()).toContain('const SUPER_ADMIN = false;');

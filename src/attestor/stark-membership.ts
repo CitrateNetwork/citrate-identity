@@ -35,7 +35,7 @@ import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from '../sb
 import { NOT_PAID, paidRefusal, type PaidMembershipClient } from '../sbt/paid-membership.js';
 import type { AttestorClient, AttestorOutbox, FlushReport } from './attestor-client.js';
 import { SCOPE_KYC_INDIVIDUAL } from './registry-port.js';
-import type { PgStarkCommitmentStore, StarkCommitmentRow } from './stark-commitment-store.js';
+import type { HandoverOutcome, PgStarkCommitmentStore, StarkCommitmentRow } from './stark-commitment-store.js';
 import { canonicalCommitment } from './stark-tree.js';
 
 export type StarkRefusal =
@@ -231,6 +231,68 @@ export class StarkMembershipService {
     const after = await store.getByPerson(row.personId);
     await this.audit('membership.stark.commitment.revoked', after ?? { ...row, status: 'revoked' });
     return 'revoked';
+  }
+
+  /**
+   * KYC-MOVE-065: a super admin confirms the old leaf revoke a verification move held
+   * (`stark_member_handover_revokes`, written by the move's hand-over). For each held revoke of
+   * the move (by the new account's case id), what the chain says decides:
+   *   - `live`: the revoke is queued (`enqueueRevoke`, idempotent); the next tick posts it at once
+   *     (revocations never wait for a batch);
+   *   - `revoked`: nothing to send;
+   *   - `absent` and not waiting as an addition: never on chain, nothing to send;
+   *   - `absent` but still waiting as an addition: refused (`old_leaf_add_pending`) and nothing
+   *     claimed, because a flush posts revocations before additions and would add the leaf after
+   *     dropping the revoke. Confirm again once the addition is posted.
+   * The outbox is read ONCE, BEFORE any chain status. The hand-over deleted the row, so no new
+   * addition of a held commitment can be queued afterwards: an addition not waiting at that read
+   * has either landed already (the later status read says `live`) or was never queued. Reading
+   * the outbox after the status instead would let a worker flush in between turn a queued
+   * addition into a live leaf that this confirm then records as `not_on_chain`.
+   * Then each held row is claimed pending -> sent by compare-and-swap, so of two confirms at once
+   * exactly one reports it (`confirmedNow`) and the outbox holds one revoke. A later confirm
+   * reports `already` and sends nothing. Never returns a commitment: keccak refs only.
+   */
+  async confirmHandoverRevokes(
+    toCaseId: string,
+    actor: string,
+  ): Promise<
+    | {
+        ok: true;
+        fromSub: string;
+        toSub: string;
+        confirmedNow: { commitmentRef: Hex; outcome: HandoverOutcome }[];
+        already: { commitmentRef: Hex; outcome: HandoverOutcome }[];
+      }
+    | { ok: false; error: 'no_pending_revoke' | 'old_leaf_add_pending' }
+  > {
+    const { store, client, outbox } = this.deps;
+    const held = await store.handoverRevokes(toCaseId);
+    if (held.length === 0) return { ok: false, error: 'no_pending_revoke' };
+    const ref = (c: Hex): Hex => keccak256(c.toLowerCase() as Hex);
+    const pending = held.filter((h) => h.status === 'pending');
+    // First the outbox, then the chain (see above).
+    const queuedAdds = new Set((await outbox.pending(KYC)).adds.map((c) => c.toLowerCase()));
+    const plan: { commitment: Hex; outcome: HandoverOutcome }[] = [];
+    for (const h of pending) {
+      const s = await client.status(KYC, h.commitment);
+      if (s.state === 'live') plan.push({ commitment: h.commitment, outcome: 'queued' });
+      else if (s.state === 'revoked') plan.push({ commitment: h.commitment, outcome: 'already_revoked' });
+      else if (queuedAdds.has(h.commitment.toLowerCase())) return { ok: false, error: 'old_leaf_add_pending' };
+      else plan.push({ commitment: h.commitment, outcome: 'not_on_chain' });
+    }
+    const confirmedNow: { commitmentRef: Hex; outcome: HandoverOutcome }[] = [];
+    for (const p of plan) {
+      if (p.outcome === 'queued') await client.enqueueRevoke(KYC, p.commitment);
+      if (await store.markHandoverSent(p.commitment, p.outcome, actor, this.now())) {
+        confirmedNow.push({ commitmentRef: ref(p.commitment), outcome: p.outcome });
+      }
+    }
+    const won = new Set(confirmedNow.map((c) => c.commitmentRef));
+    const already = (await store.handoverRevokes(toCaseId))
+      .filter((h) => h.status === 'sent' && !won.has(ref(h.commitment)))
+      .map((h) => ({ commitmentRef: ref(h.commitment), outcome: h.outcome ?? 'queued' }));
+    return { ok: true, fromSub: held[0]!.fromSub, toSub: held[0]!.toSub, confirmedNow, already };
   }
 
   /** Writes the outbox work a row implies, then marks the row synced. Idempotent. */

@@ -137,8 +137,15 @@ tbody tr:last-child td { border-bottom:0; }
     target_not_duplicate_person: 'This case is not waiting because its document matched an already verified member, so a move does not apply. Review it normally. Nothing was changed.',
     target_not_same_person: 'This case\\'s document does not belong to the same person as the old account. Nothing was changed.',
     rate_limited: 'Too many moves in the last hour. Nothing was changed; try again later.',
+    // Confirm the held revoke of the old account's member leaf (super admins only).
+    no_move_on_record: 'No verification move is recorded for this case, so there is no old leaf to revoke. Nothing was changed.',
+    no_pending_revoke: 'This move held no revoke: the old account had no member registration that could still be on chain. Nothing was changed.',
+    old_leaf_add_pending: 'The old account\\'s member leaf is still waiting to be added on chain. Try again after the next root post. Nothing was changed.',
+    attestor_unavailable: 'The member attestor is not running right now, so nothing can be queued. Nothing was changed; try again later.',
   };
   const FOLLOW_UP = {
+    registration_handed_over: 'The old account\\'s member registration was handed over: the new account can register its own member token.',
+    old_account_leaf_revoke_pending_confirm: 'The old account\\'s member leaf is still on chain (its standing has lapsed). Its revoke is held until you confirm it.',
     old_account_registration_kept_on_chain: 'The old account\\'s member registration stays on chain; its standing has lapsed because the old account is no longer verified. A revoke on chain is a separate step.',
     new_account_registration_held_by_old_account: 'The new account cannot register as a member until the old account\\'s registration record is handled.',
     old_account_token_mint_on_record: 'The old account has a member token mint on record.',
@@ -167,6 +174,8 @@ tbody tr:last-child td { border-bottom:0; }
             + '<button class="reject" data-id="' + esc(c.caseId) + '" data-d="rejected">Reject</button>'
             + (SUPER_ADMIN ? '<button class="move" data-move="' + esc(c.caseId) + '" data-sub="' + esc(c.externalUserId) + '" title="Super admin: move a member\\'s verification from their old account to this case.">Move verification here</button>' : '')
             + '</div>'
+          : (SUPER_ADMIN && c.heldRevoke)
+            ? '<div class="act"><button class="move" data-revoke="' + esc(c.caseId) + '" title="Super admin: after a verification move, send the held revoke of the old account\\'s member leaf.">Revoke old leaf</button></div>'
           : canReopen
             ? '<div class="act"><button class="reopen" data-reopen="' + esc(c.caseId) + '" title="Send this case back to capture. This does not approve it.">Reopen</button></div>'
             : '<span class="mono">—</span>';
@@ -237,11 +246,26 @@ tbody tr:last-child td { border-bottom:0; }
         ({ r, j } = await post({ fromSub: fromSub.trim(), toCaseId, toSub, reason }));
         if (!r.ok) { alert(REFUSALS[j.error] || ('Failed: ' + (j.reason || j.error || r.status))); break; }
       }
+      if (j.registrationHandover && j.registrationHandover.pendingRevokes > 0) await confirmRevoke(toCaseId);
       load();
     } catch (e) { alert('Error: ' + (e.message || e)); b.disabled = false; }
   }
 
+  // Super admin: send the held revoke of the old account's member leaf after a move. Confirm step.
+  async function confirmRevoke(toCaseId) {
+    const ok = confirm('Revoke the old account\\'s member leaf on chain now?\\n\\nThe revoke is queued once and the attestor posts it at its next run. The old account\\'s member token stops working at its next check. This cannot be undone. Cancel keeps it held; use "Revoke old leaf" on this case later.');
+    if (!ok) return;
+    try {
+      const r = await fetch('/admin/kyc/move-person/confirm-revoke', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify({ toCaseId }) });
+      const j = await r.json();
+      if (!r.ok && REFUSALS[j.error]) { alert(REFUSALS[j.error]); return; }
+      if (!r.ok) { alert('Failed: ' + (j.reason || j.error || r.status)); return; }
+      alert(j.alreadyConfirmed ? 'The revoke was already confirmed; nothing more was sent.' : 'Revoke queued. The attestor posts it at its next run.');
+    } catch (e) { alert('Error: ' + (e.message || e)); }
+  }
+
   rows.addEventListener('click', async (ev) => {
+    const rv = ev.target.closest('button[data-revoke]'); if (rv) { rv.disabled = true; await confirmRevoke(rv.getAttribute('data-revoke')); rv.disabled = false; return; }
     const ro = ev.target.closest('button[data-reopen]'); if (ro) { await reopen(ro); return; }
     const mv = ev.target.closest('button[data-move]'); if (mv) { await movePerson(mv); return; }
     const b = ev.target.closest('button[data-id]'); if (!b) return;
