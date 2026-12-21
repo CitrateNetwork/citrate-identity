@@ -246,10 +246,11 @@ describe('super-admin reset of a verification (KYC-RESET-065)', () => {
     // A link source that cannot be read refuses (fail closed).
     const down = { walletsOf: async () => { throw new Error('down'); }, ownerOf: async () => null };
     expect(await reset('sub-member', { linkage: down })).toEqual({ ok: false, error: 'self_reset_check_unavailable' });
+    // Newest first.
     expect((await audit.list({ caseId: id, limit: 1000 })).filter((e) => e.action === 'kyc.person.reset.refused').map((e) => e.detail?.['error'])).toEqual([
-      'self_reset_refused',
-      'self_reset_refused',
       'self_reset_check_unavailable',
+      'self_reset_refused',
+      'self_reset_refused',
     ]);
     expect((await memberGate('sub-member')).ok).toBe(true);
     // The same flag as the move (Rule 9) allows it, and the row says so.

@@ -1384,11 +1384,15 @@ export type ResetRefusal =
   | 'one_person_gate_unavailable'
   | 'case_busy_try_again'
   /** The account's cases changed between the first read and the lock; try again. */
-  | 'changed_meanwhile_try_again';
+  | 'changed_meanwhile_try_again'
+  /** The super admin is the account (by subject or a recorded link) and KYC_SUPER_ADMIN_SELF_MOVE is not on. */
+  | 'self_reset_refused'
+  /** A link source could not be read, so the own-account rule could not be checked. */
+  | 'self_reset_check_unavailable';
 
 /** How an identifier is resolved to an account (user store and wallet registry; read only). */
 export interface ResetLookup {
-  /** The account of a (verified) email, or null. */
+  /** The account an email belongs to (user store), or null. */
   subByEmail(email: string): Promise<string | null>;
   /** The account a wallet is linked to, or null. */
   ownerOfWallet(address: string): Promise<string | null>;
@@ -1523,6 +1527,10 @@ function resetFollowUpOf(m: OldAccountMember, h: RegistrationHandover, paid: Res
  *     {@link RESET_RATE_LIMIT} per window; the identifier must name exactly one account with a
  *     KYC record (email, identity subject, linked wallet, or case id) and the email itself is
  *     never returned or recorded;
+ *   - a super admin never resets their own account (by subject or a recorded link,
+ *     kyc-subject-link.ts sameMember) unless `allowSelfReset` (the move's flag,
+ *     KYC_SUPER_ADMIN_SELF_MOVE=on: one switch for both, Rule 9); a link source that cannot be
+ *     read refuses (`self_reset_check_unavailable`);
  *   - refused while any case of the account is on legal hold, and while the account's person is
  *     verified on ANOTHER account (releasing the person would leave that account unbound);
  *   - ONE transaction under the account's latest case lock, every other case row of the account
@@ -1553,6 +1561,10 @@ export async function resetVerification(
     webhookSecret: string;
     gate: DedupGate | undefined;
     lookup: ResetLookup;
+    /** The recorded links between subjects, for the own-account rule. */
+    linkage?: SubjectLinkage;
+    /** KYC_SUPER_ADMIN_SELF_MOVE=on: a super admin may reset their own account. */
+    allowSelfReset?: boolean;
     paid?: PaidMembershipClient | null;
     limiter?: { hit(key: string, limit: number, windowMs: number): Promise<boolean> };
     preview?: boolean;
@@ -1602,6 +1614,11 @@ export async function resetVerification(
   };
   const live = (c: KycCase) => c.status === 'verified' || c.status === 'pending' || c.status === 'created';
 
+  // Own-account rule (the move's, kyc-subject-link.ts): checked before anything else is read.
+  const self = await sameMember(opts.actor, sub, opts.linkage);
+  if (self === 'same' && !opts.allowSelfReset) return refused('self_reset_refused');
+  if (self === 'unknown' && !opts.allowSelfReset) return refused('self_reset_check_unavailable');
+  const selfReset = self === 'same';
   if (cases0.some((c) => c.legalHold)) return refused('legal_hold');
   const persons0 = await personsOf(gate, cases0);
   const own0 = new Set(cases0.map((c) => c.caseId));
@@ -1684,6 +1701,7 @@ export async function resetVerification(
           caseIds: cases.map((c) => c.caseId),
           casesReset,
           reason,
+          selfReset,
           personRefs: [...persons].map((p) => keccak256(toHex(p))),
           accountMember: memberNow,
           registrationHandover,

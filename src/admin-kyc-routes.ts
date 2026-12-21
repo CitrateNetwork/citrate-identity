@@ -268,6 +268,8 @@ const RESET_REFUSAL_STATUS: Record<string, number> = {
   rate_limited: 429,
   identity_lookup_unavailable: 503,
   one_person_gate_unavailable: 503,
+  self_reset_refused: 403,
+  self_reset_check_unavailable: 503,
 };
 
 /** The HTTP status of a reset refusal (400 unless listed). */
@@ -579,6 +581,9 @@ export function mountAdminKycRoutes(provider: Provider, routeOpts: AdminKycRoute
           webhookSecret,
           gate: (await adjudicationOnePerson(undefined, store, getDek)).gate,
           lookup: resetLookup(),
+          linkage: subjectLinkageOf({ registry: getWalletRegistry(), users: getUserStore() }),
+          // One switch for the own-account rule of the move and the reset (Rule 9).
+          allowSelfReset: superAdminSelfMoveEnabled(),
           paid: movePaidClient(),
           limiter: resetLimiter,
           preview,
