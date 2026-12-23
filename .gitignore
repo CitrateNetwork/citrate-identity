@@ -13,6 +13,11 @@ dist
 # built sub-package output
 packages/*/dist/
 
+# Playwright test artifacts
+test-results/
+playwright-report/
+blob-report/
+
 # ─────────────────────────────────────────────────────────────────────
 # Open-source hygiene — secret material & internal records (added 2026-09)
 # History was scrubbed of these; this block prevents re-introduction.
