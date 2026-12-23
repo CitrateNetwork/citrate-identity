@@ -281,11 +281,9 @@ async function toDocument(page: Page, idType: 'passport' | 'dl'): Promise<void> 
   page.el('zip').value = 'N1';
   page.el('country').value = 'GB';
   page.el('nationality').value = 'GB';
-  // The page refuses to continue until it has the case key; press Continue until it does.
-  for (let i = 0; i < 200 && !page.visible('step-document'); i++) {
-    await page.el('btn-consent').click();
-    await tick();
-  }
+  await until(() => !page.el('btn-consent').disabled, 'the case key');
+  await page.el('btn-consent').click();
+  await until(() => page.visible('step-document'), 'the document step');
   expect(page.visible('step-document')).toBe(true);
   await tick();
 }
@@ -720,5 +718,33 @@ describe('capture page: face photo', () => {
     await page.el('btn-live-retry-cam').click();
     await until(() => page.visible('live-actions'), 'the shutter');
     expect(page.el('btn-live-capture').disabled).toBe(false);
+  });
+});
+
+describe('capture page secure setup', () => {
+  it('disables all encryption actions during initial setup while leaving handoff available', async () => {
+    const page = new Page();
+    page.boot();
+    for (const id of ['btn-consent', 'btn-document', 'btn-id-use', 'btn-live-use']) expect(page.el(id).disabled).toBe(true);
+    expect(page.el('btn-handoff').disabled).toBe(false);
+    await until(() => !page.el('btn-consent').disabled, 'the case key');
+    expect(page.el('btn-document').disabled).toBe(true);
+    expect(page.evidence()).toHaveLength(0);
+  });
+
+  it('retains inputs and shares one in-flight retry when initial key setup fails', async () => {
+    const page = new Page();
+    page.fail.set('/verify/dek', [{ status: 503, body: {} }]);
+    page.boot();
+    page.el('name').value = 'Sample Name';
+    await until(() => page.hasError(), 'secure setup failure');
+    expect(page.el('btn-consent').disabled).toBe(true);
+    expect(page.visible('dek-retry')).toBe(true);
+    await Promise.all([page.el('btn-dek-retry').click(), page.el('btn-dek-retry').click()]);
+    await until(() => !page.el('btn-consent').disabled, 'successful key setup retry');
+    expect(page.calls.filter((c) => c.path === '/verify/dek')).toHaveLength(2);
+    expect(page.visible('dek-retry')).toBe(false);
+    expect(page.el('name').value).toBe('Sample Name');
+    expect(page.hasError()).toBe(false);
   });
 });

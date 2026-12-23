@@ -97,6 +97,7 @@ a { color:var(--success); }
 video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#0002; margin-top:.5rem; }
 .muted { color:var(--text-3); font-size:.82rem; }
 .err { color:var(--danger); } .ok { color:var(--success); }
+.dek-retry { margin:.5rem 0 0; }
 #alert { font-size:.82rem; font-weight:500; }
 .steps { display:flex; gap:.35rem; font-family:var(--font-mono); font-size:10px; letter-spacing:.06em; text-transform:uppercase; margin:1rem 0 .25rem; }
 .steps span { flex:1; text-align:center; padding:.4rem .25rem; border-radius:var(--r-1); background:var(--surface-sunk); color:var(--text-3); }
@@ -136,6 +137,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
 <div class="steps"><span id="s1" class="active">1 · Consent</span><span id="s2">2 · Document</span><span id="s3">3 · Face</span></div>
 <div id="status" class="muted" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="alert" class="err" role="alert" aria-live="assertive" aria-atomic="true"></div>
+<p id="dek-retry" class="dek-retry hidden"><button type="button" id="btn-dek-retry" class="secondary">Retry secure setup</button></p>
 
 <div id="step-consent" class="card">
   <h2 id="h-consent" tabindex="-1">Step 1: Consent and details</h2>
@@ -163,7 +165,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
     <label><input type="checkbox" id="c-bipa"> I consent to Citrate capturing a photo of my face for a one-time liveness/identity match. I understand it is <strong>deleted immediately after the match</strong>, never sold, and never reused. (Biometric consent, BIPA)</label>
     <label><input type="checkbox" id="c-terms"> I agree to the identity-verification <a href="/verify/terms" target="_blank">terms</a>.</label>
   </div>
-  <p style="margin-top:1rem"><button type="button" id="btn-consent">Continue</button></p>
+  <p style="margin-top:1rem"><button type="button" id="btn-consent" disabled>Continue</button></p>
 </div>
 
 <div id="step-document" class="card hidden">
@@ -174,7 +176,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
   <div class="actions" id="id-cam-actions"><button type="button" id="btn-id-capture" disabled>Take photo</button></div>
   <div id="id-review" class="hidden">
     <img id="id-review-img" class="preview" alt="">
-    <div class="actions"><button type="button" id="btn-id-use">Use this photo</button> <button type="button" id="btn-id-retake" class="secondary">Retake</button></div>
+    <div class="actions"><button type="button" id="btn-id-use" disabled>Use this photo</button> <button type="button" id="btn-id-retake" class="secondary">Retake</button></div>
   </div>
   <div class="actions hidden" id="id-cam-problem"><button type="button" id="btn-id-retry-cam" class="secondary">Try camera again</button></div>
   <p class="muted" id="id-upload-offer"><button type="button" class="link" id="id-upload-toggle">Trouble with the camera? Upload photos instead</button></p>
@@ -198,7 +200,7 @@ video,canvas,img.preview { width:100%; border-radius:var(--r-1); background:#000
   </div>
   <canvas id="shot" class="hidden"></canvas>
   <div class="actions center" id="live-actions"><button type="button" id="btn-live-capture" disabled>Take photo</button></div>
-  <div class="actions center hidden" id="live-review"><button type="button" id="btn-live-use">Use this photo</button> <button type="button" id="btn-live-retake" class="secondary">Retake</button></div>
+  <div class="actions center hidden" id="live-review"><button type="button" id="btn-live-use" disabled>Use this photo</button> <button type="button" id="btn-live-retake" class="secondary">Retake</button></div>
   <div class="actions center hidden" id="live-problem"><button type="button" id="btn-live-retry-cam" class="secondary">Try camera again</button></div>
 </div>
 
@@ -263,11 +265,23 @@ ${CITRATE_LOADER_SCRIPT}
   if (!session) { setStatus('Missing or invalid session link.', 'err'); return; }
 
   let dek = null;
+  let dekLoadInFlight = null;
   let needsBack = false;
+  const hasReadyDek = () => dek !== null && dek instanceof CryptoKey;
+  const NOT_READY = 'Secure encryption is not ready. Retry secure setup.';
+  function syncEncryptionControls() {
+    const ready = hasReadyDek();
+    qs('btn-consent').disabled = !ready;
+    qs('btn-id-use').disabled = !ready || docBusy;
+    qs('btn-live-use').disabled = !ready || liveBusy;
+    qs('btn-document').disabled = !ready || docBusy || !(frontBlob && (!needsBack || backBlob));
+  }
   async function importKey(raw) { return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt']); }
   async function sealBytes(bytes) {
+    if (!hasReadyDek()) throw new Error(NOT_READY);
+    const key = dek;
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const out = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv, tagLength:128 }, dek, bytes));
+    const out = new Uint8Array(await crypto.subtle.encrypt({ name:'AES-GCM', iv, tagLength:128 }, key, bytes));
     const ct = out.slice(0, out.length - 16), tag = out.slice(out.length - 16);
     const env = new Uint8Array(1 + 12 + 16 + ct.length);
     env[0] = 1; env.set(iv, 1); env.set(tag, 13); env.set(ct, 29);
@@ -319,15 +333,32 @@ ${CITRATE_LOADER_SCRIPT}
   // A captured frame must not stay behind in the scratch canvas.
   const wipeCanvas = (id) => { const c = qs(id); c.width = 0; c.height = 0; };
 
-  (async () => {
-    try {
-      const r = await fetch('/verify/dek?session=' + encodeURIComponent(session));
-      if (!r.ok) throw new Error(EXPIRED);
-      const { dek: b64 } = await r.json();
-      const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      dek = await importKey(raw);
-    } catch (e) { setStatus(String(e.message || e), 'err'); }
-  })();
+  function loadDek() {
+    if (dekLoadInFlight) return dekLoadInFlight;
+    dekLoadInFlight = (async () => {
+      dek = null;
+      qs('dek-retry').classList.add('hidden');
+      setStatus('Preparing secure encryption…');
+      syncEncryptionControls();
+      try {
+        const r = await fetch('/verify/dek?session=' + encodeURIComponent(session));
+        if (!r.ok) throw new Error(r.status === 401 ? EXPIRED : 'Try again in a moment.');
+        const { dek: b64 } = await r.json();
+        const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const key = await importKey(raw);
+        if (!(key instanceof CryptoKey)) throw new Error('invalid encryption key');
+        dek = key;
+        setStatus('');
+      } catch (e) {
+        dek = null;
+        setStatus('Secure setup failed: ' + String(e.message || e), 'err');
+        qs('dek-retry').classList.remove('hidden');
+      }
+      syncEncryptionControls();
+    })().finally(() => { dekLoadInFlight = null; });
+    return dekLoadInFlight;
+  }
+  qs('btn-dek-retry').onclick = () => { void loadDek(); };
 
   // Step 1: structured identity
   qs('btn-consent').onclick = async () => {
@@ -344,7 +375,7 @@ ${CITRATE_LOADER_SCRIPT}
     if (!identity.address.street || !identity.address.city || !identity.address.country) return setStatus('Street, city and country are required.', 'err');
     if (identity.address.country === 'US' && !identity.address.state) return setStatus('Please select your state.', 'err');
     if (!identity.nationality) return setStatus('Please select your nationality.', 'err');
-    if (!dek) return setStatus(EXPIRED, 'err');
+    if (!hasReadyDek()) return setStatus(NOT_READY, 'err');
     try {
       setStatus('Encrypting…');
       await api('/verify/consent', { consent:{ bipa:true, terms:true }, identityCt: await sealText(JSON.stringify(identity)) });
@@ -409,7 +440,7 @@ ${CITRATE_LOADER_SCRIPT}
     if (file) img.src = upUrl[side]; else img.removeAttribute('src');
     img.classList.toggle('hidden', !file);
     if (side === 'front') frontBlob = file || null; else backBlob = file || null;
-    qs('btn-document').disabled = docBusy || !(frontBlob && (!needsBack || backBlob));
+    syncEncryptionControls();
   }
   function clearUploadPhotos() {
     setUploadPhoto('front', null); setUploadPhoto('back', null);
@@ -470,13 +501,13 @@ ${CITRATE_LOADER_SCRIPT}
     }, 'image/jpeg', 0.92);
   }
   function setDocBusy(on) {
-    docBusy = on; qs('btn-id-use').disabled = on; qs('btn-id-retake').disabled = on;
-    qs('btn-document').disabled = on || !(frontBlob && (!needsBack || backBlob));
+    docBusy = on; qs('btn-id-retake').disabled = on;
+    syncEncryptionControls();
   }
   // Encrypt and send the accepted photo(s). Runs only from a "Use" button.
   async function submitDocument() {
     if (docBusy || !frontBlob || (needsBack && !backBlob)) return;
-    if (!dek) return setStatus(EXPIRED, 'err');
+    if (!hasReadyDek()) return setStatus(NOT_READY, 'err');
     setDocBusy(true);
     try {
       setStatus('Encrypting and sending…');
@@ -557,7 +588,7 @@ ${CITRATE_LOADER_SCRIPT}
       setStatus('Photo taken. Use it, or retake it.', 'ok'); focusOn('btn-live-use');
     }, 'image/jpeg', 0.9);
   }
-  function setLiveBusy(on) { liveBusy = on; qs('btn-live-use').disabled = on; qs('btn-live-retake').disabled = on; }
+  function setLiveBusy(on) { liveBusy = on; qs('btn-live-retake').disabled = on; syncEncryptionControls(); }
   qs('btn-live-capture').onclick = takeLivePhoto;
   qs('btn-live-retake').onclick = () => {
     if (liveBusy) return;
@@ -567,7 +598,7 @@ ${CITRATE_LOADER_SCRIPT}
   qs('btn-live-retry-cam').onclick = startLiveness;
   qs('btn-live-use').onclick = async () => {
     if (!livePending || liveBusy) return;
-    if (!dek) return setStatus(EXPIRED, 'err');
+    if (!hasReadyDek()) return setStatus(NOT_READY, 'err');
     setLiveBusy(true);
     try {
       setStatus('Encrypting and sending…');
@@ -641,6 +672,8 @@ ${CITRATE_LOADER_SCRIPT}
     qs('fin-retry').onclick = () => { location.reload(); };
     qs('fin-continue').onclick = () => { location.href = '/kyc/return'; };
   }
+  // Start only after all capture and busy state is initialized.
+  void loadDek();
 })();
 </script>
 </body></html>`;
