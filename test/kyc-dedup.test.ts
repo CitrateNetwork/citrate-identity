@@ -242,7 +242,7 @@ describe('DedupGate (one person, one credential)', () => {
 
   it('review H: a renewal that meets a tag bound since check() is refused and fully undone', async () => {
     const g = gate();
-    const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now());
+    const first = await g.commit(await g.check({ documents: [A_PASSPORT], newCommitment: commit('sA') }), Date.now(), 'case-first');
     const prior = (await index.getPerson(first.personId!))!.commitment;
     const nidTag = dedupTags([A_ID_CARD], KEY).find((t) => t.kind === 'national_id')!.tag;
     // A document number whose tag sorts BEFORE the national-id tag, so it is bound first.
@@ -257,9 +257,11 @@ describe('DedupGate (one person, one credential)', () => {
     expect(v.outcome).toBe('renewal');
     // Someone else binds the national id after the check.
     await g.commit(await g.check({ documents: [{ name: 'Other Testperson', dob: '1970-01-01', nationalId: A_ID_CARD.nationalId }] }), Date.now());
-    const r = await g.commit(v, Date.now());
+    const r = await g.commit(v, Date.now(), 'case-renewal');
     expect(r.outcome).toBe('refused');
     expect(r.reason).toBe('conflicting-records');
+    expect(await index.personForCase('case-renewal')).toBeNull();
+    expect(await index.personForCase('case-first')).toBe(first.personId);
     const docTag = dedupTags([{ document: { country: 'PL', number: docNo } }], KEY)[0].tag;
     expect((await index.lookup([docTag])).size).toBe(0); // the tag bound before the conflict was undone
     expect((await index.getPerson(first.personId!))?.commitment).toBe(prior); // the swap was undone
