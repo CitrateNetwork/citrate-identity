@@ -1096,6 +1096,17 @@ export async function buildConfiguration(
     findAccount,
     clients: [
       {
+        // Commons keeps authorization server-side. No refresh grant, wallet
+        // operations, privileged consent bypass or wildcard redirect.
+        client_id: 'citrate-commons',
+        token_endpoint_auth_method: 'none',
+        application_type: 'web',
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        redirect_uris: ['https://commons.citrate.ai/auth/callback'],
+        scope: 'openid',
+      },
+      {
         client_id: 'citrate-explorer',
         // Public client → no secret; PKCE carries the proof-of-possession.
         token_endpoint_auth_method: 'none',

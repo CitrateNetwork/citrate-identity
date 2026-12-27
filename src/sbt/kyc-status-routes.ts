@@ -44,6 +44,7 @@ import type { RedisLike } from '../redis.js';
 import { checkKycPerson, type KycPersonDeps } from './eligibility.js';
 import { accountSubjects, memberPaymentStanding, mountMembershipStandingRoute, type RegistrationStore } from './standing-routes.js';
 import type { PaidMembershipClient } from './paid-membership.js';
+import { mountCommonsMembershipRoute } from './commons-routes.js';
 import { pgPoolOptions } from '../pg-schema.js';
 import { PgStarkCommitmentStore } from '../attestor/stark-commitment-store.js';
 import { mountMemberWalletRoute, type MemberAccountBindings } from '../member-wallet-route.js';
@@ -260,6 +261,7 @@ export async function mountMembershipKycStatusFromEnv(
   const paid = paidMembershipFromEnv(env);
   mountMembershipKycStatusRoute(provider, { deps: current, paid });
   mountMembershipStandingRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis), paid });
+  mountCommonsMembershipRoute(provider, { deps: current, limiter: createRateLimiter(opts.redis), paid });
   // GET /membership/member-wallet (ONBOARD-FLOW-064 R1): same stores, its own secret list.
   mountMemberWalletRoute(provider, {
     env,

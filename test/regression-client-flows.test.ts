@@ -65,6 +65,7 @@ describe('every registered client completes the code flow', () => {
       'citrate-explorer',
       'citrate-dashboard',
       'citrate-comms-web',
+      'citrate-commons',
       'citrate-core',
       'citrate-orchard-web',
       'american-learning-federation',
@@ -75,6 +76,14 @@ describe('every registered client completes the code flow', () => {
     ]) {
       expect(ids, id).toContain(id);
     }
+  });
+
+  it('limits Commons to its exact production callback and a single code grant', () => {
+    expect(registered.filter((client) => client.client_id === 'citrate-commons')).toEqual([{
+      client_id: 'citrate-commons', token_endpoint_auth_method: 'none', application_type: 'web',
+      grant_types: ['authorization_code'], response_types: ['code'],
+      redirect_uris: ['https://commons.citrate.ai/auth/callback'], scope: 'openid',
+    }]);
   });
 
   it('signs in with SIWE, exchanges the code, reads userinfo and refreshes, for each client', async () => {
