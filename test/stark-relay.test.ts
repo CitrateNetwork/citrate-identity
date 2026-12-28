@@ -7,13 +7,25 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type Provider from 'oidc-provider';
-import { decodeFunctionData, encodeFunctionData, getAddress, type Address, type Hex } from 'viem';
+import {
+  CallExecutionError,
+  ExecutionRevertedError,
+  HttpRequestError,
+  RpcRequestError,
+  TimeoutError,
+  decodeFunctionData,
+  encodeFunctionData,
+  getAddress,
+  type Address,
+  type Hex,
+} from 'viem';
 
 import { InMemoryRateLimiter } from '../src/auth/rate-limit.js';
 import type { KycCase } from '../src/kyc-cases-pg.js';
 import { mountStarkRelayRoute } from '../src/attestor/stark-routes.js';
+import { clampToOpCap } from '../src/sbt/sponsored-op.js';
 import {
   MEMBER_SBT_RELAY_ABI,
   RELAY_REQUESTS_PER_USER_PER_HOUR,
@@ -42,6 +54,8 @@ interface World {
   bound: Address | null;
   owners: Map<bigint, Address>;
   reverts: boolean;
+  simulateError?: unknown;
+  sendError?: unknown;
   sent: { exec: Hex; nonceKey: bigint }[];
   simulated: Hex[];
   audit: { action: string; detail?: Record<string, unknown> }[];
@@ -69,10 +83,12 @@ function deps(w: World): StarkRelayDeps {
       async ownerOf(id) { return w.owners.get(id) ?? null; },
       async simulate(data) {
         w.simulated.push(data);
+        if (w.simulateError !== undefined) throw w.simulateError;
         if (w.reverts) throw new Error('execution reverted');
       },
     },
     async send(exec, nonceKey) {
+      if (w.sendError !== undefined) throw w.sendError;
       w.sent.push({ exec, nonceKey });
       return `0x${'ab'.repeat(32)}`;
     },
@@ -168,11 +184,70 @@ describe('StarkRelayService', () => {
     expect((await new StarkRelayService(deps(w)).relay('u1', 'reprove', reprove(9n))).kind).toBe('reprove');
   });
 
-  it('never sends a call that reverts in simulation', async () => {
-    const w = world();
-    w.reverts = true;
-    expect(await refusal(new StarkRelayService(deps(w)).relay('u1', 'mint', mint(MEMBER)))).toBe('would_revert');
-    expect(w.sent).toHaveLength(0);
+  it('never sends a call that reverts in simulation and logs the class without calldata', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const w = world();
+      const data = mint(MEMBER);
+      const rpc = new RpcRequestError({ body: { data }, error: { code: 3, message: 'execution reverted' }, url: 'https://rpc.example' });
+      w.simulateError = new CallExecutionError(new ExecutionRevertedError({ cause: rpc }), { data, to: SBT });
+      const err = await new StarkRelayService(deps(w)).relay('u1', 'mint', data).catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'would_revert', status: 422 });
+      expect(w.sent).toHaveLength(0);
+      const logged = spy.mock.calls.map((c) => c.map(String).join(' ')).join('\n');
+      expect(logged).toContain('ExecutionRevertedError');
+      expect(logged).not.toContain('33'.repeat(64));
+      expect(logged).not.toContain(data.slice(0, 40));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('reports RPC HTTP, timeout and connection errors during simulation as 502 chain_or_bundler_unavailable and logs class + HTTP status without calldata', async () => {
+    const data = mint(MEMBER);
+    const cases: { name: string; err: unknown; expectClass: string; expectStatus: string }[] = [
+      {
+        name: 'http 413',
+        err: new CallExecutionError(
+          new HttpRequestError({ body: { data }, status: 413, details: 'Payload Too Large', url: 'https://rpc.example' }),
+          { data, to: SBT },
+        ),
+        expectClass: 'HttpRequestError',
+        expectStatus: '413',
+      },
+      {
+        name: 'timeout',
+        err: new CallExecutionError(new TimeoutError({ body: { data }, url: 'https://rpc.example' }), { data, to: SBT }),
+        expectClass: 'TimeoutError',
+        expectStatus: 'none',
+      },
+      {
+        name: 'connection',
+        err: new CallExecutionError(
+          new HttpRequestError({ body: { data }, cause: new TypeError('fetch failed'), url: 'https://rpc.example' }),
+          { data, to: SBT },
+        ),
+        expectClass: 'HttpRequestError',
+        expectStatus: 'none',
+      },
+    ];
+    for (const c of cases) {
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const w = world();
+        w.simulateError = c.err;
+        const err = await new StarkRelayService(deps(w)).relay('u1', 'mint', data).catch((e: unknown) => e);
+        expect(err, c.name).toMatchObject({ code: 'chain_or_bundler_unavailable', status: 502 });
+        expect(w.sent, c.name).toHaveLength(0);
+        const logged = spy.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+        expect(logged, c.name).toContain(c.expectClass);
+        expect(logged, c.name).toContain(c.expectStatus);
+        expect(logged, c.name).not.toContain('33'.repeat(64));
+        expect(logged, c.name).not.toContain(data.slice(0, 40));
+      } finally {
+        spy.mockRestore();
+      }
+    }
   });
 
   it('refuses malformed calldata as invalid_calldata', async () => {
@@ -237,6 +312,77 @@ describe('POST /membership/stark/relay', () => {
     expect((await post({ kind: 'mint' })).status).toBe(400);
     const wrong = await post({ kind: 'mint', calldata: mint(OTHER) });
     expect(wrong).toEqual({ status: 409, json: { error: 'wrong_recipient' } });
+  });
+
+  it('answers 502 chain_or_bundler_unavailable when simulation hits an RPC HTTP 413 and 422 would_revert on a real revert', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const w = world();
+      await mount({ relay: new StarkRelayService(deps(w)) });
+      const data = mint(MEMBER);
+      w.simulateError = new CallExecutionError(
+        new HttpRequestError({ body: { data }, status: 413, details: 'Payload Too Large', url: 'https://rpc.example' }),
+        { data, to: SBT },
+      );
+      expect(await post({ kind: 'mint', calldata: data })).toEqual({
+        status: 502,
+        json: { error: 'chain_or_bundler_unavailable' },
+      });
+
+      const rpc = new RpcRequestError({ body: { data }, error: { code: 3, message: 'execution reverted' }, url: 'https://rpc.example' });
+      w.simulateError = new CallExecutionError(new ExecutionRevertedError({ cause: rpc }), { data, to: SBT });
+      expect(await post({ kind: 'mint', calldata: data })).toEqual({
+        status: 422,
+        json: { error: 'would_revert' },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('answers 422 over_gas_cap with least and the estimate fields, and logs them without calldata', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const w = world();
+      let overCap: unknown;
+      try {
+        clampToOpCap({
+          verification: 3_000_000n,
+          call: 22_000_000n,
+          preVerification: 11_500_000n,
+          paymasterGas: 1_250_000n,
+          callDataGas: 9_000_000n,
+        });
+      } catch (e) {
+        overCap = e;
+      }
+      w.sendError = overCap;
+      await mount({ relay: new StarkRelayService(deps(w)) });
+      const data = mint(MEMBER);
+      const res = await post({ kind: 'mint', calldata: data });
+      expect(res).toEqual({
+        status: 422,
+        json: {
+          error: 'over_gas_cap',
+          least: '28850000',
+          verification: '3000000',
+          call: '22000000',
+          preVerification: '11500000',
+          paymasterGas: '1250000',
+          callDataGas: '9000000',
+        },
+      });
+      const logged = spy.mock.calls.map((args) => args.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')).join('\n');
+      expect(logged).toContain('28850000');
+      expect(logged).toContain('3000000');
+      expect(logged).toContain('22000000');
+      expect(logged).toContain('11500000');
+      expect(logged).toContain('1250000');
+      expect(logged).not.toContain('33'.repeat(64));
+      expect(logged).not.toContain(data.slice(0, 40));
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('limits relays per member per hour (429)', async () => {

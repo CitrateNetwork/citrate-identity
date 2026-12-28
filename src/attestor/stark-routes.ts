@@ -66,7 +66,14 @@ import { probeCallFromAttestor, userOpAttestorRegistry } from './registry-userop
 import { starkAttestorMonitor, type StarkAttestorMonitor } from './stark-health.js';
 import { PgStarkCommitmentStore } from './stark-commitment-store.js';
 import { StarkMembershipService, StarkRefused } from './stark-membership.js';
-import { RELAY_REQUESTS_PER_USER_PER_HOUR, RelayRefused, STARK_RELAY_BODY_MAX_BYTES, STARK_RELAY_PATH, StarkRelayService } from './stark-relay.js';
+import {
+  RELAY_REQUESTS_PER_USER_PER_HOUR,
+  RelayRefused,
+  STARK_RELAY_BODY_MAX_BYTES,
+  STARK_RELAY_PATH,
+  StarkRelayService,
+  classifySimulationError,
+} from './stark-relay.js';
 import { pgPoolOptions } from '../pg-schema.js';
 
 type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
@@ -166,13 +173,31 @@ export function mountStarkRelayRoute(
     } catch (e) {
       if (e instanceof RelayRefused) return respond(ctx.res, e.status, { error: e.code });
       // A proof whose operation cannot fit the sponsor's per-op cap: nothing was signed or sent.
-      if (e instanceof OpOverGasCap) return respond(ctx.res, 422, { error: 'over_gas_cap' });
+      if (e instanceof OpOverGasCap) {
+        const est = e.estimate;
+        const detail = {
+          least: e.least.toString(),
+          ...(est
+            ? {
+                verification: est.verification.toString(),
+                call: est.call.toString(),
+                preVerification: est.preVerification.toString(),
+                paymasterGas: est.paymasterGas.toString(),
+                callDataGas: est.callDataGas.toString(),
+              }
+            : {}),
+        };
+        // eslint-disable-next-line no-console
+        console.error('[stark-relay] over_gas_cap', detail);
+        return respond(ctx.res, 422, { error: 'over_gas_cap', ...detail });
+      }
       if (e instanceof BodyTooLargeError) {
         ctx.res.setHeader('connection', 'close');
         return respond(ctx.res, 413, { error: 'body_too_large', maxBytes: e.maxBytes });
       }
+      const info = classifySimulationError(e);
       // eslint-disable-next-line no-console
-      console.error('[stark-relay] request failed');
+      console.error(`[stark-relay] request failed class=${info.errorClass} httpStatus=${info.httpStatus ?? 'none'}`);
       return respond(ctx.res, 502, { error: 'chain_or_bundler_unavailable' });
     }
   });

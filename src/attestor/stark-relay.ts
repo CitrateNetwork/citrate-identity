@@ -35,7 +35,22 @@
  *
  * Audit: one row per relayed op with hashes only (keccak of the account, the op hash, the kind).
  */
-import { decodeFunctionData, encodeFunctionData, getAddress, isAddressEqual, isHex, keccak256, toHex, type Address, type Hex } from 'viem';
+import {
+  ContractFunctionRevertedError,
+  ExecutionRevertedError,
+  HttpRequestError,
+  RawContractError,
+  TimeoutError,
+  decodeFunctionData,
+  encodeFunctionData,
+  getAddress,
+  isAddressEqual,
+  isHex,
+  keccak256,
+  toHex,
+  type Address,
+  type Hex,
+} from 'viem';
 
 import { checkKycPerson, type KycPersonDeps, type KycPersonRefusal } from '../sbt/eligibility.js';
 import { NOT_PAID, paidRefusal, type PaidMembershipClient } from '../sbt/paid-membership.js';
@@ -98,6 +113,7 @@ export type RelayRefusal =
   | 'wrong_attestor'
   | 'not_holder'
   | 'would_revert'
+  | 'chain_or_bundler_unavailable'
   | 'membership_not_paid'
   | 'payment_status_unavailable';
 
@@ -109,6 +125,73 @@ export class RelayRefused extends Error {
     super(code);
     this.name = 'RelayRefused';
   }
+}
+
+export interface SimulationFailure {
+  kind: 'revert' | 'transport';
+  errorClass: string;
+  httpStatus?: number;
+}
+
+/**
+ * Separates a real EVM execution revert (JSON-RPC execution-reverted error) from an RPC
+ * transport or node failure (HTTP status, timeout, connection). Returns only safe metadata
+ * (error class name and optional HTTP status) so callers can log without ever touching calldata.
+ */
+export function classifySimulationError(e: unknown): SimulationFailure {
+  const seen = new Set<unknown>();
+  const chain: unknown[] = [];
+  let cur: unknown = e;
+  while (cur !== undefined && cur !== null && !seen.has(cur) && chain.length < 16) {
+    seen.add(cur);
+    chain.push(cur);
+    cur = typeof cur === 'object' ? (cur as { cause?: unknown }).cause : undefined;
+  }
+
+  let httpStatus: number | undefined;
+  let transportClass: string | undefined;
+  let revertClass: string | undefined;
+
+  for (const x of chain) {
+    if (x instanceof HttpRequestError) {
+      if (typeof x.status === 'number') httpStatus = x.status;
+      transportClass ??= x.name || x.constructor.name;
+    } else if (x instanceof TimeoutError) {
+      transportClass = x.name || x.constructor.name;
+    } else if (x instanceof DOMException && (x.name === 'TimeoutError' || x.name === 'AbortError')) {
+      transportClass = x.name;
+    }
+    if (
+      x instanceof ExecutionRevertedError ||
+      x instanceof ContractFunctionRevertedError ||
+      x instanceof RawContractError
+    ) {
+      revertClass ??= x.name || x.constructor.name;
+    } else if (
+      typeof x === 'object' &&
+      x !== null &&
+      (x as { code?: unknown }).code === ExecutionRevertedError.code
+    ) {
+      revertClass ??= (x instanceof Error && x.name) || 'ExecutionRevertedError';
+    }
+  }
+
+  if (revertClass && !transportClass) {
+    return { kind: 'revert', errorClass: revertClass };
+  }
+
+  if (!transportClass && e instanceof Error && /\bexecution reverted\b/i.test(e.message)) {
+    return { kind: 'revert', errorClass: e.name || e.constructor.name || 'Error' };
+  }
+
+  const fallbackClass =
+    transportClass ??
+    (e instanceof Error ? e.name || e.constructor.name || 'Error' : typeof e);
+  return {
+    kind: 'transport',
+    errorClass: fallbackClass,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+  };
 }
 
 const GATE_STATUS = 403;
@@ -192,8 +275,14 @@ export class StarkRelayService {
     const data = calldata as Hex;
     try {
       await d.chain.simulate(data);
-    } catch {
-      throw new RelayRefused('would_revert', 422);
+    } catch (e) {
+      const info = classifySimulationError(e);
+      // eslint-disable-next-line no-console
+      console.error(
+        `[stark-relay] simulate failed kind=${info.kind} class=${info.errorClass} httpStatus=${info.httpStatus ?? 'none'}`,
+      );
+      if (info.kind === 'revert') throw new RelayRefused('would_revert', 422);
+      throw new RelayRefused('chain_or_bundler_unavailable', 502);
     }
     const exec = encodeFunctionData({ abi: EXECUTE_ABI, functionName: 'execute', args: [getAddress(d.sbt), 0n, data] });
     const userOpHash = await d.send(exec, relayNonceKey(account));
