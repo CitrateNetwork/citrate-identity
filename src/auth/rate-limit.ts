@@ -13,9 +13,17 @@
 import type { IncomingMessage } from 'node:http';
 import type { RedisLike } from '../redis.js';
 
+export interface RateLimitDecision {
+  allowed: boolean;
+  /** Seconds until the active window resets (always >= 1 when denied). */
+  retryAfterSec: number;
+}
+
 export interface RateLimiter {
   /** Count one hit on `key`; true when it is within `limit` for the current window. */
   hit(key: string, limit: number, windowMs: number): Promise<boolean>;
+  /** Count one hit on `key` and return whether it passed plus seconds until window reset. */
+  hitWithRetry?(key: string, limit: number, windowMs: number): Promise<RateLimitDecision>;
 }
 
 export class InMemoryRateLimiter implements RateLimiter {
@@ -23,15 +31,22 @@ export class InMemoryRateLimiter implements RateLimiter {
   private hits = 0;
 
   async hit(key: string, limit: number, windowMs: number): Promise<boolean> {
+    return (await this.hitWithRetry(key, limit, windowMs)).allowed;
+  }
+
+  async hitWithRetry(key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
     const now = Date.now();
     if (++this.hits % 1024 === 0) this.prune(now);
-    const w = this.windows.get(key);
+    let w = this.windows.get(key);
     if (!w || now >= w.resetAt) {
-      this.windows.set(key, { count: 1, resetAt: now + windowMs });
-      return 1 <= limit;
+      w = { count: 1, resetAt: now + windowMs };
+      this.windows.set(key, w);
+    } else {
+      w.count += 1;
     }
-    w.count += 1;
-    return w.count <= limit;
+    const allowed = w.count <= limit;
+    const retryAfterSec = allowed ? 0 : Math.max(1, Math.ceil((w.resetAt - now) / 1000));
+    return { allowed, retryAfterSec };
   }
 
   /** Live window count (observability; bounded by pruning). */
@@ -50,10 +65,23 @@ if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
 return n
 `;
 
+const HIT_WITH_TTL_LUA = `
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl < 0 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+  ttl = tonumber(ARGV[1])
+end
+return {n, ttl}
+`;
+
 declare module '../redis.js' {
   interface RedisLike {
     /** Registered Lua: atomic INCR + first-hit PEXPIRE (see HIT_LUA). */
     rateLimitHit?(key: string, windowMs: number): Promise<number>;
+    /** Registered Lua: atomic INCR + first-hit PEXPIRE + PTTL (see HIT_WITH_TTL_LUA). */
+    rateLimitHitWithTtl?(key: string, windowMs: number): Promise<[number, number]>;
   }
 }
 
@@ -62,11 +90,22 @@ export class RedisRateLimiter implements RateLimiter {
     if (typeof redis.rateLimitHit !== 'function') {
       redis.defineCommand('rateLimitHit', { numberOfKeys: 1, lua: HIT_LUA });
     }
+    if (typeof redis.rateLimitHitWithTtl !== 'function') {
+      redis.defineCommand('rateLimitHitWithTtl', { numberOfKeys: 1, lua: HIT_WITH_TTL_LUA });
+    }
   }
 
   async hit(key: string, limit: number, windowMs: number): Promise<boolean> {
     const n = await this.redis.rateLimitHit!(`ratelimit:${key}`, windowMs);
     return Number(n) <= limit;
+  }
+
+  async hitWithRetry(key: string, limit: number, windowMs: number): Promise<RateLimitDecision> {
+    const [n, ttlMs] = await this.redis.rateLimitHitWithTtl!(`ratelimit:${key}`, windowMs);
+    const allowed = Number(n) <= limit;
+    const ms = Number(ttlMs);
+    const retryAfterSec = allowed ? 0 : Math.max(1, Math.ceil((ms > 0 ? ms : windowMs) / 1000));
+    return { allowed, retryAfterSec };
   }
 }
 

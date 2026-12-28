@@ -709,7 +709,7 @@ export async function createProvider(
   // Owner decision 2026-12-09: the paymaster sponsor refuses a membership mint for a member whose
   // KYC is expired; it asks GET /membership/kyc-status (service secret, the same KYC person gate
   // as the two membership paths). 503 unless MEMBERSHIP_KYC_STATUS_SECRETS and DATABASE_URL.
-  await mountMembershipKycStatusFromEnv(provider, process.env);
+  await mountMembershipKycStatusFromEnv(provider, process.env, { ...(options.redis ? { redis: options.redis } : {}) });
 
   // Owner decision D1 (2026-12-14): starter SALT for testing the network (/faucet/starter), one
   // claim per verified person, sent from the faucet's own PQAccount as a sponsored UserOp. Off
