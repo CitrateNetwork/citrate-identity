@@ -471,4 +471,19 @@ describe('margins within the sponsor per-op cap (citrate-core clamp_to_op_cap)',
     expect(p).toBeGreaterThanOrEqual(est.p);
     expect(v).toBeGreaterThanOrEqual(est.v + 100_000n);
   });
+
+  it('OpOverGasCap carries least and the estimate fields for logging and 422 responses', async () => {
+    const { clampToOpCap, OpOverGasCap } = await import('../../src/sbt/sponsored-op.js');
+    const est = { verification: 3_000_000n, call: 22_000_000n, preVerification: 11_500_000n, paymasterGas: 1_250_000n, callDataGas: 9_000_000n };
+    let caught: unknown;
+    try {
+      clampToOpCap(est);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(OpOverGasCap);
+    const over = caught as InstanceType<typeof OpOverGasCap>;
+    expect(over.least).toBe(28_850_000n);
+    expect(over.estimate).toEqual(est);
+  });
 });
