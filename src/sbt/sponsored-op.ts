@@ -274,33 +274,17 @@ export async function buildServiceOp(deps: ServiceOpDeps, nonce: bigint, callDat
   const stub = await sponsored(() => transport.sponsorStub(toRpc(op), ctx));
   Object.assign(op, stub);
   const est = await transport.estimate(toRpc(op));
-  const pmVerification =
-    est.paymasterVerificationGasLimit !== undefined && est.paymasterVerificationGasLimit > stub.paymasterVerificationGasLimit
-      ? est.paymasterVerificationGasLimit
-      : stub.paymasterVerificationGasLimit;
-  op.paymasterVerificationGasLimit = pmVerification;
-  const gasEstimate: OpGasEstimate = {
-    verification: est.verificationGasLimit,
-    call: est.callGasLimit,
-    preVerification: est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData),
-    paymasterGas: pmVerification + stub.paymasterPostOpGasLimit,
-    callDataGas: intrinsicGas(callData),
-  };
-  Object.assign(op, clampToOpCap(gasEstimate));
-  const signed = await sponsored(() => transport.sponsorSign(toRpc(op), ctx));
-  Object.assign(op, signed);
-  const totalGas =
-    op.verificationGasLimit +
-    op.callGasLimit +
-    op.preVerificationGas +
-    signed.paymasterVerificationGasLimit +
-    signed.paymasterPostOpGasLimit;
-  if (totalGas > MAX_OP_GAS) {
-    throw new OpOverGasCap(totalGas, {
-      ...gasEstimate,
-      paymasterGas: signed.paymasterVerificationGasLimit + signed.paymasterPostOpGasLimit,
-    });
-  }
+  Object.assign(
+    op,
+    clampToOpCap({
+      verification: est.verificationGasLimit,
+      call: est.callGasLimit,
+      preVerification: est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData),
+      paymasterGas: stub.paymasterVerificationGasLimit + stub.paymasterPostOpGasLimit,
+      callDataGas: intrinsicGas(callData),
+    }),
+  );
+  Object.assign(op, await sponsored(() => transport.sponsorSign(toRpc(op), ctx)));
 
   const hash = userOpHash(op, config.entryPoint, config.chainId);
   const sig = await signAttestorUserOp(key, hash);
