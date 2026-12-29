@@ -290,13 +290,27 @@ const PROGRESS_LOG_MS = 30_000;
  * OIDC whatever the chain does. `ready` settles when the boot does (the service, or undefined
  * when it is off or refused) and never rejects. The boot is capped at STARK_ATTESTOR_SYNC_MAX_SEC.
  */
+/** Initial backoff before retrying a transient STARK attestor boot failure (issue #138). */
+export const BOOT_RETRY_BASE_MS = 30_000;
+/** Ceiling for exponential backoff between boot retries. */
+export const BOOT_RETRY_MAX_MS = 300_000;
+
 export async function mountStarkMembershipFromEnv(
   provider: Provider,
   env: NodeJS.ProcessEnv,
-  deps: { redis?: RedisLike; monitor?: StarkAttestorMonitor; boot?: StarkBoot; log?: Pick<Console, 'log' | 'error'> } = {},
+  deps: {
+    redis?: RedisLike;
+    monitor?: StarkAttestorMonitor;
+    boot?: StarkBoot;
+    log?: Pick<Console, 'log' | 'error'>;
+    bootRetryBaseMs?: number;
+    bootRetryMaxMs?: number;
+  } = {},
 ): Promise<{ state: StarkBootState; ready: Promise<StarkMembershipService | undefined> }> {
   const monitor = deps.monitor ?? starkAttestorMonitor;
   const log = deps.log ?? console;
+  const retryBaseMs = deps.bootRetryBaseMs ?? BOOT_RETRY_BASE_MS;
+  const retryMaxMs = Math.max(retryBaseMs, deps.bootRetryMaxMs ?? BOOT_RETRY_MAX_MS);
   const state: StarkBootState = { starting: false };
   mountStarkMembershipRoutes(provider, { boot: state, limiter: createRateLimiter(deps.redis), monitor });
   mountStarkRelayRoute(provider, { boot: state, limiter: createRateLimiter(deps.redis) });
@@ -323,7 +337,9 @@ export async function mountStarkMembershipFromEnv(
   state.enabled = true;
   state.starting = true;
   const boot = deps.boot ?? bootStarkMembership;
-  const ready = (async (): Promise<StarkMembershipService | undefined> => {
+
+  const attemptBoot = async (): Promise<{ svc: StarkMembershipService | undefined; retryable: boolean }> => {
+    state.starting = true;
     const ac = new AbortController();
     let cap: ReturnType<typeof setTimeout> | undefined;
     const began = Date.now();
@@ -350,14 +366,33 @@ export async function mountStarkMembershipFromEnv(
       ]);
       state.service = svc;
       log.log(`[stark-attestor] up after ${secs()} s`);
-      return svc;
+      return { svc, retryable: false };
     } catch (err) {
       ac.abort();
-      return disable(err, true);
+      await disable(err, true);
+      return { svc: undefined, retryable: !(err instanceof AttestorHalted) };
     } finally {
       if (cap) clearTimeout(cap);
       state.starting = false;
     }
+  };
+
+  const scheduleRetry = (attempt: number): void => {
+    if (retryBaseMs <= 0 || state.service) return;
+    const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(attempt, 10));
+    const t = setTimeout(() => {
+      if (state.service) return;
+      void attemptBoot().then(({ svc, retryable }) => {
+        if (!svc && retryable) scheduleRetry(attempt + 1);
+      });
+    }, delay);
+    t.unref?.();
+  };
+
+  const ready = (async (): Promise<StarkMembershipService | undefined> => {
+    const { svc, retryable } = await attemptBoot();
+    if (!svc && retryable) scheduleRetry(0);
+    return svc;
   })();
   return { state, ready };
 }

@@ -74,4 +74,73 @@ describe('registry history paging', () => {
     const { client } = nodeWithLimit(10n);
     expect(() => userOpAttestorRegistry(cfg(10_000n), { client, transport: {} as UserOpTransport, key: attestorKey() })).toThrow(AttestorConfigError);
   });
+
+  it('halves the page span on 504/timeout above N blocks and completes replay with no gap or overlap (#138)', async () => {
+    const head = 1_200n;
+    const okRanges: [bigint, bigint][] = [];
+    const seenSpans: bigint[] = [];
+    const client = {
+      getBlockNumber: async () => head,
+      async readContract(a: { functionName: string }) {
+        return a.functionName.endsWith('Count') ? 1n : `0x${'11'.repeat(32)}`;
+      },
+      async getContractEvents(a: { fromBlock: bigint; toBlock: bigint }) {
+        const size = a.toBlock - a.fromBlock + 1n;
+        seenSpans.push(size);
+        if (size > 125n) {
+          const err = Object.assign(new Error('HTTP request failed. Status: 504 Gateway Timeout'), { status: 504 });
+          throw err;
+        }
+        okRanges.push([a.fromBlock, a.toBlock]);
+        return [];
+      },
+    } as unknown as PublicClient;
+
+    const port = userOpAttestorRegistry(cfg(), { client, transport: {} as UserOpTransport, key: {} as never });
+    expect(await port.history(ATTESTOR, KYC)).toEqual([]);
+    expect(seenSpans[0]).toBe(1_000n);
+    expect(okRanges[0]?.[0]).toBe(0n);
+    expect(okRanges.at(-1)?.[1]).toBe(head);
+    for (let i = 1; i < okRanges.length; i++) {
+      expect(okRanges[i]![0]).toBe(okRanges[i - 1]![1] + 1n);
+    }
+  });
+
+  it('grows the page span back after consecutive successes and fails closed at minLogSpan (#138)', async () => {
+    const head = 2_000n;
+    let failFirst = true;
+    const okSpans: bigint[] = [];
+    const client = {
+      getBlockNumber: async () => head,
+      async readContract(a: { functionName: string }) {
+        return a.functionName.endsWith('Count') ? 1n : `0x${'11'.repeat(32)}`;
+      },
+      async getContractEvents(a: { fromBlock: bigint; toBlock: bigint }) {
+        const size = a.toBlock - a.fromBlock + 1n;
+        if (failFirst && size > 500n) {
+          failFirst = false;
+          throw new Error('Request timed out');
+        }
+        okSpans.push(size);
+        return [];
+      },
+    } as unknown as PublicClient;
+
+    const port = userOpAttestorRegistry(cfg(), { client, transport: {} as UserOpTransport, key: {} as never });
+    expect(await port.history(ATTESTOR, KYC)).toEqual([]);
+    expect(okSpans[0]).toBe(500n);
+    expect(okSpans[1]).toBe(500n);
+    // Grew back to 1000n after two clean 500-block pages.
+    expect(okSpans[2]).toBe(1_000n);
+
+    // Fails closed once already at minLogSpan.
+    const alwaysTimeout = {
+      ...client,
+      async getContractEvents() {
+        throw new Error('504 Gateway Timeout');
+      },
+    } as unknown as PublicClient;
+    const floorPort = userOpAttestorRegistry({ ...cfg(4n), minLogSpan: 2n }, { client: alwaysTimeout, transport: {} as UserOpTransport, key: {} as never });
+    await expect(floorPort.history(ATTESTOR, KYC)).rejects.toThrow(/504/);
+  });
 });
