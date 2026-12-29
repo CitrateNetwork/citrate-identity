@@ -235,6 +235,25 @@ export interface BuiltServiceOp {
 }
 
 /**
+ * Each paymaster gas limit takes `max(stub, bundler estimate)` (citrate-identity#135, matching
+ * citrate-core `pq_member_account.rs`).
+ */
+export function mergePaymasterGas(
+  stub: Pick<SponsorFields, 'paymasterVerificationGasLimit' | 'paymasterPostOpGasLimit'>,
+  est: { paymasterVerificationGasLimit?: bigint; paymasterPostOpGasLimit?: bigint },
+): { paymasterVerificationGasLimit: bigint; paymasterPostOpGasLimit: bigint } {
+  const paymasterVerificationGasLimit =
+    est.paymasterVerificationGasLimit !== undefined && est.paymasterVerificationGasLimit > stub.paymasterVerificationGasLimit
+      ? est.paymasterVerificationGasLimit
+      : stub.paymasterVerificationGasLimit;
+  const paymasterPostOpGasLimit =
+    est.paymasterPostOpGasLimit !== undefined && est.paymasterPostOpGasLimit > stub.paymasterPostOpGasLimit
+      ? est.paymasterPostOpGasLimit
+      : stub.paymasterPostOpGasLimit;
+  return { paymasterVerificationGasLimit, paymasterPostOpGasLimit };
+}
+
+/**
  * Builds, sponsors and signs `callData` (an `execute(...)` of the service account) with the full
  * 2D `nonce` the caller read from its EntryPoint lane. Sends nothing. Throws {@link SponsorBusy}
  * when the sponsor is limiting the account.
@@ -265,17 +284,27 @@ export async function buildServiceOp(deps: ServiceOpDeps, nonce: bigint, callDat
   const stub = await sponsored(() => transport.sponsorStub(toRpc(op), ctx));
   Object.assign(op, stub);
   const est = await transport.estimate(toRpc(op));
+  const pm = mergePaymasterGas(stub, est);
+  Object.assign(op, pm);
   Object.assign(
     op,
     clampToOpCap({
       verification: est.verificationGasLimit,
       call: est.callGasLimit,
       preVerification: est.preVerificationGas + ZERO_BYTE_GAS_GAP * zeroBytes(stub.paymasterData),
-      paymasterGas: stub.paymasterVerificationGasLimit + stub.paymasterPostOpGasLimit,
+      paymasterGas: pm.paymasterVerificationGasLimit + pm.paymasterPostOpGasLimit,
       callDataGas: intrinsicGas(callData),
     }),
   );
-  Object.assign(op, await sponsored(() => transport.sponsorSign(toRpc(op), ctx)));
+  const signed = await sponsored(() => transport.sponsorSign(toRpc(op), ctx));
+  Object.assign(op, signed);
+  const totalGas =
+    op.verificationGasLimit +
+    op.callGasLimit +
+    op.preVerificationGas +
+    signed.paymasterVerificationGasLimit +
+    signed.paymasterPostOpGasLimit;
+  if (totalGas > MAX_OP_GAS) throw new OpOverGasCap(totalGas);
 
   const hash = userOpHash(op, config.entryPoint, config.chainId);
   const sig = await signAttestorUserOp(key, hash);
