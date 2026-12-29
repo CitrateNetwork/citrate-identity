@@ -196,6 +196,8 @@ export interface GasEstimate {
   callGasLimit: bigint;
   verificationGasLimit: bigint;
   preVerificationGas: bigint;
+  paymasterVerificationGasLimit?: bigint;
+  paymasterPostOpGasLimit?: bigint;
 }
 
 export interface UserOpReceipt {
@@ -298,6 +300,12 @@ export function rpcUserOpTransport(args: {
         callGasLimit: big(r?.callGasLimit, 'callGasLimit'),
         verificationGasLimit: big(r?.verificationGasLimit, 'verificationGasLimit'),
         preVerificationGas: big(r?.preVerificationGas, 'preVerificationGas'),
+        ...(r?.paymasterVerificationGasLimit !== undefined
+          ? { paymasterVerificationGasLimit: big(r.paymasterVerificationGasLimit, 'paymasterVerificationGasLimit') }
+          : {}),
+        ...(r?.paymasterPostOpGasLimit !== undefined
+          ? { paymasterPostOpGasLimit: big(r.paymasterPostOpGasLimit, 'paymasterPostOpGasLimit') }
+          : {}),
       };
     },
     async send(op) {

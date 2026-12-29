@@ -471,4 +471,52 @@ describe('margins within the sponsor per-op cap (citrate-core clamp_to_op_cap)',
     expect(p).toBeGreaterThanOrEqual(est.p);
     expect(v).toBeGreaterThanOrEqual(est.v + 100_000n);
   });
+
+  it('citrate-identity#135: paymaster gas takes max(stub, bundler estimate) and still refuses above MAX_OP_GAS', async () => {
+    const { mergePaymasterGas, clampToOpCap, OpOverGasCap } = await import('../../src/sbt/sponsored-op.js');
+    const { rpcUserOpTransport } = await import('../../src/sbt/chain.js');
+
+    const stub = { paymasterVerificationGasLimit: 200_000n, paymasterPostOpGasLimit: 50_000n };
+    // Higher bundler estimate wins for each field.
+    expect(mergePaymasterGas(stub, { paymasterVerificationGasLimit: 1_250_000n, paymasterPostOpGasLimit: 80_000n })).toEqual({
+      paymasterVerificationGasLimit: 1_250_000n,
+      paymasterPostOpGasLimit: 80_000n,
+    });
+    // Lower or absent bundler estimate keeps the stub.
+    expect(mergePaymasterGas(stub, { paymasterVerificationGasLimit: 100_000n, paymasterPostOpGasLimit: 10_000n })).toEqual(stub);
+    expect(mergePaymasterGas(stub, {})).toEqual(stub);
+
+    // Merged higher paymaster gas is enforced against MAX_OP_GAS before signing.
+    const merged = mergePaymasterGas(stub, { paymasterVerificationGasLimit: 1_500_000n });
+    expect(() =>
+      clampToOpCap({
+        verification: 2_000_000n,
+        call: 12_000_000n,
+        preVerification: 12_500_000n,
+        paymasterGas: merged.paymasterVerificationGasLimit + merged.paymasterPostOpGasLimit,
+        callDataGas: 0n,
+      }),
+    ).toThrow(OpOverGasCap);
+
+    // rpcUserOpTransport parses optional paymaster gas fields from eth_estimateUserOperationGas.
+    const transport = rpcUserOpTransport({
+      bundler: async () => ({
+        callGasLimit: '0x1000',
+        verificationGasLimit: '0x2000',
+        preVerificationGas: '0x3000',
+        paymasterVerificationGasLimit: '0x1312d0',
+        paymasterPostOpGasLimit: '0xc350',
+      }),
+      sponsor: async () => ({}),
+      entryPoint: ENTRY_POINT,
+      chainId: CHAIN_ID,
+    });
+    expect(await transport.estimate({})).toEqual({
+      callGasLimit: 0x1000n,
+      verificationGasLimit: 0x2000n,
+      preVerificationGas: 0x3000n,
+      paymasterVerificationGasLimit: 1_250_000n,
+      paymasterPostOpGasLimit: 50_000n,
+    });
+  });
 });
