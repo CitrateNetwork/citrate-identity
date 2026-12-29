@@ -6,12 +6,16 @@
  * Driven over real HTTP on a minimal Koa-shaped provider (the membership-kyc-status.test.ts
  * harness). The verified branch is the real `checkKycPerson`; the stores are in-memory doubles.
  */
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import RedisMock from 'ioredis-mock';
 import type Provider from 'oidc-provider';
 
-import { InMemoryRateLimiter } from '../src/auth/rate-limit.js';
+import { InMemoryRateLimiter, createRateLimiter, type RateLimiter } from '../src/auth/rate-limit.js';
+import type { RedisLike } from '../src/redis.js';
 import type { PaidMembershipClient } from '../src/sbt/paid-membership.js';
 import { InMemoryWalletRegistry } from '../src/identity-registry.js';
 import type { KycCase } from '../src/kyc-cases-pg.js';
@@ -69,7 +73,7 @@ function verified(w: World, sub: string, expiresAt = NOW + 86_400_000): void {
 }
 
 /** A bearer names its subject and client directly: `<client>|<sub>`. */
-async function mount(opts: { w?: World | null; limiter?: InMemoryRateLimiter; paid?: PaidMembershipClient | null; registrations?: MembershipStandingDeps['registrations'] } = {}): Promise<void> {
+async function mount(opts: { w?: World | null; limiter?: RateLimiter; paid?: PaidMembershipClient | null; registrations?: MembershipStandingDeps['registrations'] } = {}): Promise<void> {
   const mws: Mw[] = [];
   const w = opts.w === undefined ? world() : opts.w;
   mountMembershipStandingRoute({ use: (fn: Mw) => { mws.push(fn); } } as unknown as Provider, {
@@ -98,7 +102,12 @@ async function get(sub: string | null, tail = '', client = 'citrate-core', metho
     method,
     headers: sub === null ? {} : { authorization: `Bearer ${client}|${sub}` },
   });
-  return { status: res.status, json: (await res.json()) as Record<string, unknown>, cache: res.headers.get('cache-control') };
+  return {
+    status: res.status,
+    json: (await res.json()) as Record<string, unknown>,
+    cache: res.headers.get('cache-control'),
+    retryAfter: res.headers.get('retry-after'),
+  };
 }
 
 afterEach(async () => {
@@ -150,14 +159,41 @@ describe('GET /membership/standing: the member\'s own session only', () => {
     expect((await get('u2', '?sub=u1')).status).toBe(400);
   });
 
-  it('limits requests per member per hour (429), one member never spending another\'s budget', async () => {
+  it('fits Core\'s hourly polling pattern, shares the counter via Redis, and returns Retry-After on 429', async () => {
+    // Core's member-token loop (30s clamp = 120/h) plus active onboarding UI polls (~240/h)
+    // must stay comfortably under the per-member hourly ceiling (#139).
+    expect(STANDING_REQUESTS_PER_USER_PER_HOUR).toBeGreaterThanOrEqual(360);
     const w = world();
     verified(w, 'u1');
     verified(w, 'u2');
-    await mount({ w, limiter: new InMemoryRateLimiter() });
-    for (let i = 0; i < STANDING_REQUESTS_PER_USER_PER_HOUR; i++) expect((await get('u1')).status).toBe(200);
-    expect((await get('u1')).status).toBe(429);
+    const sharedRedis = new RedisMock() as unknown as RedisLike;
+    const limiterA = createRateLimiter(sharedRedis);
+    await mount({ w, limiter: limiterA });
+
+    // Simulate Core polling 360 times across an hour — every call succeeds.
+    for (let i = 0; i < 360; i++) expect((await get('u1')).status).toBe(200);
+
+    // Simulate a process restart (new server + new limiter instance pointing at the same Redis).
+    await new Promise<void>((r) => server!.close(() => r()));
+    server = null;
+    const limiterB = createRateLimiter(sharedRedis);
+    await mount({ w, limiter: limiterB });
+    for (let i = 360; i < STANDING_REQUESTS_PER_USER_PER_HOUR; i++) expect((await get('u1')).status).toBe(200);
+
+    const denied = await get('u1');
+    expect(denied.status).toBe(429);
+    expect(denied.retryAfter).not.toBeNull();
+    const sec = Number(denied.retryAfter);
+    expect(Number.isInteger(sec)).toBe(true);
+    expect(sec).toBeGreaterThanOrEqual(1);
+    expect(sec).toBeLessThanOrEqual(3600);
+    // One member never spends another's budget.
     expect((await get('u2')).status).toBe(200);
+  });
+
+  it('server.ts wires the shared Redis client into mountMembershipKycStatusFromEnv (#139)', () => {
+    const serverSrc = readFileSync(fileURLToPath(new URL('../src/server.ts', import.meta.url)), 'utf8');
+    expect(serverSrc).toMatch(/mountMembershipKycStatusFromEnv\(provider,\s*process\.env,\s*\{[^}]*redis:\s*options\.redis/);
   });
 
   it('a store failure answers 502 with no detail', async () => {

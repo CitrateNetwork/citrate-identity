@@ -54,8 +54,13 @@ type Ctx = Parameters<Parameters<Provider['use']>[0]>[0];
 type Next = Parameters<Parameters<Provider['use']>[0]>[1];
 
 export const MEMBERSHIP_STANDING_PATH = '/membership/standing';
-/** The app reads this when a refusal is shown and for a status line; 60 an hour is ample. */
-export const STANDING_REQUESTS_PER_USER_PER_HOUR = 60;
+/**
+ * Core polls standing from the member-token loop (up to every 30 s while held) and onboarding
+ * views; 600/h (10/min) leaves comfortable headroom for active onboarding while bounding abuse
+ * (#139).
+ */
+export const STANDING_REQUESTS_PER_USER_PER_HOUR = 600;
+export const STANDING_WINDOW_MS = 60 * 60 * 1000;
 
 export type MemberKycStanding =
   | 'not_started'
@@ -199,7 +204,15 @@ export function mountMembershipStandingRoute(provider: Provider, opts: Membershi
     if (Object.keys(ctx.query as Record<string, unknown>).length > 0 || (tail !== undefined && !isAddress(tail, { strict: false }))) {
       return respond(ctx.res, 400, { error: 'invalid_request', reason: 'GET /membership/standing or /membership/standing/0x<account>, no parameters' });
     }
-    if (!(await limiter.hit(`membership-standing:${caller.accountId}`, STANDING_REQUESTS_PER_USER_PER_HOUR, 60 * 60 * 1000))) {
+    const key = `membership-standing:${caller.accountId}`;
+    const decision = limiter.hitWithRetry
+      ? await limiter.hitWithRetry(key, STANDING_REQUESTS_PER_USER_PER_HOUR, STANDING_WINDOW_MS)
+      : {
+          allowed: await limiter.hit(key, STANDING_REQUESTS_PER_USER_PER_HOUR, STANDING_WINDOW_MS),
+          retryAfterSec: Math.ceil(STANDING_WINDOW_MS / 1000),
+        };
+    if (!decision.allowed) {
+      ctx.res.setHeader('retry-after', String(decision.retryAfterSec));
       return respond(ctx.res, 429, { error: 'too_many_requests' });
     }
     try {

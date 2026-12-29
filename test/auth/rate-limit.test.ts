@@ -37,6 +37,17 @@ for (const [name, make] of backends) {
     it('a limit of 0 refuses the first hit', async () => {
       expect(await make().hit('z', 0, 60_000)).toBe(false);
     });
+    it('hitWithRetry reports retryAfterSec within the active window on denial', async () => {
+      const l = make();
+      expect(l.hitWithRetry).toBeTypeOf('function');
+      const ok = await l.hitWithRetry!('r', 1, 60_000);
+      expect(ok.allowed).toBe(true);
+      const denied = await l.hitWithRetry!('r', 1, 60_000);
+      expect(denied.allowed).toBe(false);
+      expect(Number.isInteger(denied.retryAfterSec)).toBe(true);
+      expect(denied.retryAfterSec).toBeGreaterThanOrEqual(1);
+      expect(denied.retryAfterSec).toBeLessThanOrEqual(60);
+    });
   });
 }
 
@@ -74,6 +85,17 @@ describe('redis window expiry', () => {
     expect(ttl1).toBeLessThanOrEqual(60_000);
     await l.hit('k', 5, 120_000);
     expect(await r.pttl('ratelimit:k')).toBeLessThanOrEqual(60_000);
+  });
+  it('two instances sharing Redis agree on the counter and Retry-After', async () => {
+    const r = new RedisMock() as unknown as RedisLike;
+    const a = new RedisRateLimiter(r);
+    const b = new RedisRateLimiter(r);
+    expect((await a.hitWithRetry('shared', 2, 60_000)).allowed).toBe(true);
+    expect((await b.hitWithRetry('shared', 2, 60_000)).allowed).toBe(true);
+    const third = await a.hitWithRetry('shared', 2, 60_000);
+    expect(third.allowed).toBe(false);
+    expect(third.retryAfterSec).toBeGreaterThanOrEqual(1);
+    expect(third.retryAfterSec).toBeLessThanOrEqual(60);
   });
   it('createRateLimiter picks the backend from the redis option', () => {
     expect(createRateLimiter()).toBeInstanceOf(InMemoryRateLimiter);
