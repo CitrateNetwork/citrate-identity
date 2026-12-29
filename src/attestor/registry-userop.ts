@@ -110,6 +110,31 @@ export class AttestorConfigError extends Error {
  * (identity live 2026-12-13, chain at ~130k).
  */
 export const MAX_LOG_SPAN = 1_000n;
+/** Smallest eth_getLogs block span adaptive paging will shrink to before giving up. */
+export const MIN_LOG_SPAN = 1n;
+const GROW_SPAN_AFTER_OK = 2;
+
+/** True when an eth_getLogs error looks like a gateway timeout / 504 / range-limit failure. */
+export function isRetryableLogSpanError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur != null; depth++) {
+    if (typeof cur === 'object') {
+      const obj = cur as { status?: unknown; code?: unknown; shortMessage?: unknown; details?: unknown; message?: unknown; cause?: unknown };
+      if (obj.status === 504 || obj.status === 502 || obj.status === 408 || obj.status === 429) return true;
+      for (const field of [obj.shortMessage, obj.details, obj.message]) {
+        if (typeof field === 'string' && /\b(504|502|408|429)\b|gateway time-?out|timed?\s*out|timeout|etimedout|econnreset|socket hang up|request exceeds defined limit|response.*too large|query returned more than/i.test(field)) {
+          return true;
+        }
+      }
+      cur = obj.cause;
+    } else if (typeof cur === 'string') {
+      return /\b(504|502|408|429)\b|gateway time-?out|timed?\s*out|timeout|etimedout|econnreset|socket hang up|request exceeds defined limit|response.*too large|query returned more than/i.test(cur);
+    } else {
+      break;
+    }
+  }
+  return false;
+}
 
 export interface RegistryUserOpConfig extends AttestorOpConfig {
   registry: Address;
@@ -117,6 +142,8 @@ export interface RegistryUserOpConfig extends AttestorOpConfig {
   fromBlock: bigint;
   /** Block span per eth_getLogs request (default and ceiling: {@link MAX_LOG_SPAN}). */
   logSpan?: bigint;
+  /** Smallest block span adaptive paging shrinks to on 504/timeout (default: {@link MIN_LOG_SPAN}). */
+  minLogSpan?: bigint;
   /** Stops a history read between pages (the boot cap, STARK_ATTESTOR_SYNC_MAX_SEC). */
   signal?: AbortSignal;
   /** Called after each history page with the last block read and the head being read to. */
@@ -143,6 +170,8 @@ export function userOpAttestorRegistry(
   const attestor = getAddress(cfg.attestor);
   const span = cfg.logSpan ?? MAX_LOG_SPAN;
   if (span < 1n || span > MAX_LOG_SPAN) throw new AttestorConfigError(`logSpan must be 1..${MAX_LOG_SPAN}`);
+  const minSpan = cfg.minLogSpan ?? MIN_LOG_SPAN;
+  if (minSpan < 1n || minSpan > span) throw new AttestorConfigError(`minLogSpan must be 1..${span}`);
   const read = <T>(functionName: string, args: readonly unknown[], blockNumber?: bigint) =>
     pub.readContract({ address, abi: ATTESTOR_REGISTRY_ABI, functionName, args, ...(blockNumber !== undefined ? { blockNumber } : {}) } as never) as Promise<T>;
   const chain = {
@@ -205,10 +234,24 @@ export function userOpAttestorRegistry(
         return [];
       }
       const out: { e: TreeEvent; block: bigint; index: number }[] = [];
-      for (let from = cfg.fromBlock; from <= head; from += span) {
+      let currentSpan = span;
+      let consecutiveOk = 0;
+      for (let from = cfg.fromBlock; from <= head; ) {
         if (cfg.signal?.aborted) throw new AttestorConfigError('registry history read stopped (STARK_ATTESTOR_SYNC_MAX_SEC)');
-        const to = from + span - 1n < head ? from + span - 1n : head;
-        const logs = await pub.getContractEvents({ address, abi: ATTESTOR_REGISTRY_ABI, args: { attestor: a, scope }, fromBlock: from, toBlock: to, strict: true });
+        const to = from + currentSpan - 1n < head ? from + currentSpan - 1n : head;
+        let logs;
+        try {
+          logs = await pub.getContractEvents({ address, abi: ATTESTOR_REGISTRY_ABI, args: { attestor: a, scope }, fromBlock: from, toBlock: to, strict: true });
+        } catch (err) {
+          if (cfg.signal?.aborted) throw new AttestorConfigError('registry history read stopped (STARK_ATTESTOR_SYNC_MAX_SEC)');
+          if (currentSpan > minSpan && isRetryableLogSpanError(err)) {
+            const halved = currentSpan / 2n;
+            currentSpan = halved >= minSpan ? halved : minSpan;
+            consecutiveOk = 0;
+            continue;
+          }
+          throw err;
+        }
         for (const l of logs) {
           const lower = (xs: readonly Hex[]) => xs.map((x) => x.toLowerCase() as Hex);
           const e: TreeEvent =
@@ -218,6 +261,13 @@ export function userOpAttestorRegistry(
           out.push({ e, block: l.blockNumber, index: l.logIndex });
         }
         cfg.onHistoryProgress?.(to, head);
+        from = to + 1n;
+        consecutiveOk++;
+        if (consecutiveOk >= GROW_SPAN_AFTER_OK && currentSpan < span) {
+          const doubled = currentSpan * 2n;
+          currentSpan = doubled < span ? doubled : span;
+          consecutiveOk = 0;
+        }
       }
       out.sort((x, y) => (x.block === y.block ? x.index - y.index : x.block < y.block ? -1 : 1));
       return out.map((x) => x.e);

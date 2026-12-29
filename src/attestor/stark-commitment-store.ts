@@ -325,6 +325,14 @@ export class PgStarkCommitmentStore {
     return (r.rows as Raw[]).map(row);
   }
 
+  /** Active rows marked synced (oldest first), for verifying the chain or outbox still holds them (#138). */
+  async syncedActive(limit: number): Promise<StarkCommitmentRow[]> {
+    const r = await this.pool.query(
+      `SELECT ${COLS} FROM stark_member_commitments WHERE status = 'active' AND synced = true ORDER BY updated_at LIMIT ${Math.max(1, Math.floor(limit))}`,
+    );
+    return (r.rows as Raw[]).map(row);
+  }
+
   /** Active rows whose deduplicated person is no longer live (kyc-dedup.ts `kyc_dedup_persons`). */
   async activeWithRevokedPerson(limit: number): Promise<StarkCommitmentRow[]> {
     const r = await this.pool.query(

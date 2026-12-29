@@ -207,6 +207,21 @@ export class StarkMembershipService {
     }
     for (const r of await store.unsynced(limit)) await this.sync(r);
 
+    // Issue #138: guard against a row marked synced=true whose outbox entry was dropped before
+    // landing on chain. Re-enqueue any active synced commitment that is absent from both the
+    // on-chain tree and the outbox.
+    const pendingNow = await outbox.pending(KYC);
+    const queuedAdds = new Set(pendingNow.adds.map((c) => c.toLowerCase()));
+    for (const r of await store.syncedActive(limit)) {
+      const key = r.commitment.toLowerCase();
+      if (queuedAdds.has(key)) continue;
+      const s = await client.status(KYC, r.commitment);
+      if (s.state === 'absent') {
+        await client.enqueueCommit(KYC, r.commitment);
+        queuedAdds.add(key);
+      }
+    }
+
     const p = await outbox.pending(KYC);
     if (p.revokes.length === 0 && p.adds.length === 0) return null;
     const oldest = await outbox.oldest(KYC, 'commit');

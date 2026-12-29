@@ -168,4 +168,61 @@ describe('background boot: cap, outcome and routes', () => {
     expect(booted).toBe(false);
     expect(state).toEqual({ starting: false });
   });
+
+  it('retries with backoff after a transient boot_refused and recovers when boot succeeds (#138)', async () => {
+    vi.useFakeTimers();
+    const provider = fakeProvider('http://127.0.0.1', () => undefined);
+    const monitor = new StarkAttestorMonitor(async () => undefined);
+    const svc = { status: async () => null };
+    let attempts = 0;
+    const { state, ready } = await mountStarkMembershipFromEnv(provider as never, STARK_ENV, {
+      monitor,
+      bootRetryBaseMs: 1_000,
+      bootRetryMaxMs: 4_000,
+      boot: async () => {
+        attempts++;
+        if (attempts < 3) throw new Error('504 Gateway Timeout');
+        return svc as never;
+      },
+      log: quiet,
+    });
+    expect(await ready).toBeUndefined();
+    expect(attempts).toBe(1);
+    expect(state.service).toBeUndefined();
+    expect(monitor.snapshot()).toMatchObject({ state: 'disabled', reason: 'boot_refused' });
+
+    // First retry after 1 s still fails; schedules 2 s backoff.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(attempts).toBe(2);
+    expect(state.service).toBeUndefined();
+
+    // Second retry after 2 s succeeds and mounts the service.
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(attempts).toBe(3);
+    expect(state.service).toBe(svc);
+    expect(state.starting).toBe(false);
+  });
+
+  it('does not auto-retry when boot fails with AttestorHalted (#138)', async () => {
+    vi.useFakeTimers();
+    const { AttestorHalted } = await import('../../src/attestor/attestor-client.js');
+    const provider = fakeProvider('http://127.0.0.1', () => undefined);
+    const monitor = new StarkAttestorMonitor(async () => undefined);
+    let attempts = 0;
+    const { state, ready } = await mountStarkMembershipFromEnv(provider as never, STARK_ENV, {
+      monitor,
+      bootRetryBaseMs: 500,
+      boot: async () => {
+        attempts++;
+        throw new AttestorHalted('diverged', 'root mismatch');
+      },
+      log: quiet,
+    });
+    expect(await ready).toBeUndefined();
+    expect(attempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempts).toBe(1);
+    expect(state.service).toBeUndefined();
+    expect(monitor.snapshot()).toMatchObject({ state: 'disabled', reason: 'halted_at_boot: diverged' });
+  });
 });
