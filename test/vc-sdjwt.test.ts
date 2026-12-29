@@ -95,8 +95,41 @@ describe('issueKycAttestation', () => {
     const salts = decoded.map(([s]) => s);
     expect(new Set(salts).size).toBe(salts.length);
     for (const s of salts) expect(Buffer.from(s, 'base64url').length).toBeGreaterThanOrEqual(16);
-    const all = JSON.stringify({ payload, claims }).toLowerCase();
-    for (const pii of ['name', 'birth', 'dob', 'document', 'nationality', 'email', 'address']) expect(all).not.toContain(pii);
+
+    // Check decoded keys and values only — random base64url _sd digests and JWK coordinates
+    // can legitimately contain short ASCII sequences such as "dob" by chance (#136).
+    const payloadWithoutRandom = {
+      ...payload,
+      _sd: undefined,
+      cnf: payload.cnf
+        ? {
+            ...payload.cnf,
+            jwk: payload.cnf.jwk ? { ...payload.cnf.jwk, x: undefined, y: undefined } : undefined,
+          }
+        : undefined,
+    };
+    const tokens: string[] = [];
+    const collect = (v: unknown): void => {
+      if (typeof v === 'string') {
+        tokens.push(v.toLowerCase());
+      } else if (Array.isArray(v)) {
+        for (const item of v) collect(item);
+      } else if (v && typeof v === 'object') {
+        for (const [key, val] of Object.entries(v)) {
+          if (val === undefined) continue;
+          tokens.push(key.toLowerCase());
+          collect(val);
+        }
+      }
+    };
+    collect(payloadWithoutRandom);
+    for (const [, name, value] of decoded) {
+      tokens.push(name.toLowerCase());
+      collect(value);
+    }
+    for (const pii of ['name', 'birth', 'dob', 'document', 'nationality', 'email', 'address']) {
+      for (const t of tokens) expect(t).not.toContain(pii);
+    }
   });
 
   it('the holder library view verifies and recovers the claims', async () => {
